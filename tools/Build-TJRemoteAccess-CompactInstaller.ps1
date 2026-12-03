@@ -41,6 +41,9 @@ function Run-Checked([string]$label,[string]$executable,[string[]]$arguments) {
     if ($PSVersionTable.PSVersion.Major -ge 7) {
         $startInfo = [System.Diagnostics.ProcessStartInfo]::new($executable)
         $startInfo.UseShellExecute = $false
+        # Push-Location changes the PowerShell provider location, not necessarily
+        # the .NET process CWD. Go must resolve the isolated copied go.mod.
+        $startInfo.WorkingDirectory = (Get-Location).ProviderPath
         foreach ($argument in $arguments) {
             if ([string]::IsNullOrWhiteSpace($argument)) { throw "Empty argument for $label" }
             [void]$startInfo.ArgumentList.Add([string]$argument)
@@ -157,6 +160,10 @@ try {
     $env:GOWORK = 'off'; $env:GOPROXY = 'https://proxy.golang.org'
     $env:GOSUMDB = 'sum.golang.org'; $env:GONOSUMDB = ''; $env:GOPRIVATE = ''
     $env:GONOPROXY = ''; $env:GOFLAGS = ''; $env:GOINSECURE = ''; $env:GOENV = 'off'
+    $modulePath = & go env GOMOD
+    if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath([string]$modulePath) -ne (Join-Path $p2pBuild 'go.mod')) {
+        throw 'Go module isolation failed: expected copied go.mod'
+    }
     Run-Checked 'Resolve Pion module graph' 'go' @('mod','tidy')
     Run-Checked 'Verify Go module checksums' 'go' @('mod','verify')
     Run-Checked 'Vendor complete P2P dependencies' 'go' @('mod','vendor')
@@ -167,17 +174,21 @@ try {
     $p2pTestProject = Join-Path $root 'tests\TJ.RemoteAccess.P2p.Tests.csproj'
     $p2pTestResults = Join-Path $root 'out\test-results'
     Require-File $p2pTestProject
-    Run-Checked 'Actual P2P subprocess + HTTPS rendezvous + STUN + pinned TLS integration' 'dotnet' @(
-        'test', $p2pTestProject, '-c', 'Release', '--nologo',
-        '-p:TargetFramework=net10.0', "-p:P2pCarrierPath=$p2pExe",
-        '--logger', 'trx;LogFileName=compact-p2p.trx', '--results-directory', $p2pTestResults)
+    $p2pTestObj = (Join-Path $root 'out\compact-p2p-test-obj').Replace('\','/') + '/'
+    $p2pTestOptions = @('-p:TjraIdTargetFramework=net10.0', "-p:P2pCarrierPath=$p2pExe",
+        "-p:BaseIntermediateOutputPath=$p2pTestObj", "-p:MSBuildProjectExtensionsPath=$p2pTestObj")
+    Run-Checked 'Isolated .NET 10 P2P test restore' 'dotnet' (
+        @('restore', $p2pTestProject, '--force', '--nologo') + $p2pTestOptions)
+    Run-Checked 'Actual P2P subprocess + HTTPS rendezvous + STUN + pinned TLS integration' 'dotnet' (
+        @('test', $p2pTestProject, '-c', 'Release', '--nologo', '--no-restore',
+          '--logger', 'trx;LogFileName=compact-p2p.trx', '--results-directory', $p2pTestResults) + $p2pTestOptions)
     Require-File (Join-Path $p2pTestResults 'compact-p2p.trx')
     [xml]$p2pTestReport = Get-Content -LiteralPath (Join-Path $p2pTestResults 'compact-p2p.trx') -Raw
     $p2pCounters = $p2pTestReport.TestRun.ResultSummary.Counters
     if ([int]$p2pCounters.total -lt 2 -or [int]$p2pCounters.passed -ne [int]$p2pCounters.total) {
         throw 'Real P2P integration did not execute and pass all expected tests.'
     }
-    $modules = & go list -mod=vendor -m -json
+    $modules = & go list -mod=readonly -m -json all
     if ($LASTEXITCODE -ne 0) { throw 'P2P module identity query failed.' }
     [IO.File]::WriteAllLines((Join-Path $p2pBuild 'module-identity.json'),[string[]]$modules)
     $buildInfo = & go version -m $p2pExe

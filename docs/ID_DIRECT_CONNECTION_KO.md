@@ -20,7 +20,7 @@ ID Directory와 STUN을 같은 공인 접속 가능 서버에 구성할 수 있�
 id-directory.yml CI에서 .NET 10 LTS self-contained Linux x64/arm64 publish를 수행한다. 직접 빌드 예시(.NET 10 SDK 필요):
 
 ```bash
-dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TargetFramework=net10.0 -r linux-arm64 --self-contained true -o out/id-directory/linux-arm64
+dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TjraIdTargetFramework=net10.0 -r linux-arm64 --self-contained true -o out/id-directory/linux-arm64
 ```
 
 x64 VM은 linux-x64를 지정한다. 비관리자 서비스 계정과 보호된 설정 파일을 사용한다. 공인 인증서의 개인키/비밀번호는 소스나 로그에 넣지 않는다. 설정 예시:
@@ -60,7 +60,7 @@ no-cli
 - Compact Installer는 Go carrier 시험 및 빌드와 신규 실제 프로세스 통합시험(TJ.RemoteAccess.P2p.Tests.csproj)이 모두 성공한 경우에만 설치본을 생성한다. 신규 시험은 실제 carrier 프로세스 두 개와 로컬 HTTPS Directory, 로컬 STUN Binding 응답기, 서명된 offer/answer, 인증서/비밀번호용 TLS 경로, 양방향 1 MiB 이상 데이터 비교를 수행한다. 테스트 바이너리 누락 또는 TRX 테스트 수 부족/실패 시 설치본 생성을 차단한다. 비밀번호 모드는 TLS 전송 경로 시험이며 실제 GUI 비밀번호 로그인 검증과는 구분한다. Server/Viewer 양쪽의 P2p.exe, SHA-256 및 대응 소스/의존성 산출물을 확인한다.
 - 개발 PC의 .NET SDK는 9.0.318이며 .NET 10 빌드는 NETSDK1045로 실패했다. Go 모듈 서버의 DNS/네트워크 접근이 불가능하여 go.sum 생성 및 Go 컴파일/실행 검증도 남아 있다. 인터넷 연결 가능한 승인된 CI에서 p2p-transport-probe.yml, id-directory.yml, compact-installer.yml을 실행하고 결과를 확인한다.
 - 2026-12-03 후속 검증: .NET Release build 및 P2p.Tests 프로젝트 compile 0 warnings/0 errors, Lab 238/238, Preview 62/62, Directory 18/18(공유 시험 별도 재실행), Python 회귀 PASS, git diff --check PASS. P2p.Tests에서 실제 carrier 누락 시 의도한 빌드 차단 오류를 확인했다. Go 바이너리 미생성으로 실제 프로세스 통합시험 2건은 미실행이다. 실제 외부망 화면 전송 PASS를 의미하지 않는다.
-- 기능 브랜치는 커밋/푸시 전이다. 신규 설치 EXE 및 Linux 운영 산출물 미생성. CI 성공 후 해당 커밋 SHA의 산출물만 사용한다. 기존 설치와 설정을 보존한다.
+- 최초 CI(26e5f97): Windows/Linux Core CI 및 Linux P2P 시험/빌드 PASS, Windows Go P2P 시험/빌드 PASS. .NET 10 Directory/Windows 통합 시험 실패, Compact Installer Go module 복원 실패. .NET 10 대상 프레임워크 선택 및 별도 복원 경로를 명시하고, 패키징 Go 실행 작업 디렉터리를 명시하는 후속 수정으로 재검증한다. 신규 설치 EXE 및 Linux 운영 산출물은 CI 성공 전까지 사용하지 않는다. 실제 외부망 접속 인수 시험은 별도다.
 
 ## 4. 외부망 최종 검증 (가장 중요한 인수 시험)
 

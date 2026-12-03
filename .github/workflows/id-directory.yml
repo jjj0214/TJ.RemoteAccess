@@ -28,14 +28,41 @@ jobs:
             10.0.x
       - name: Validate signed leases and local HTTPS endpoints
         run: dotnet test tests/TJ.RemoteAccess.Directory.Tests.csproj -c Release
-      - name: Validate .NET 10 LTS host and tests
-        run: dotnet test tests/TJ.RemoteAccess.Directory.Tests.csproj -c Release -p:TargetFramework=net10.0
-      - name: Publish Linux x64 directory
+      - name: Validate .NET 10 LTS host and tests with isolated restore
+        shell: pwsh
+        run: |
+          $project = 'tests/TJ.RemoteAccess.Directory.Tests.csproj'
+          $obj = (Join-Path $PWD 'out/directory-test-obj/net10').Replace('\','/') + '/'
+          $options = @('-p:TjraIdTargetFramework=net10.0', "-p:BaseIntermediateOutputPath=$obj", "-p:MSBuildProjectExtensionsPath=$obj")
+          dotnet restore $project --force @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test $project -c Release --no-restore @options --logger 'trx;LogFileName=directory-net10.trx' --results-directory out/directory-test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$trx = Get-Content out/directory-test-results/directory-net10.trx -Raw
+          $counts = $trx.TestRun.ResultSummary.Counters
+          if ([int]$counts.total -lt 18 -or [int]$counts.passed -ne [int]$counts.total) { throw '.NET 10 Directory suite did not execute and pass all expected tests.' }
+      - name: Publish Linux x64 and arm64 directory from isolated restores
         if: runner.os == 'Linux'
-        run: dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TargetFramework=net10.0 -r linux-x64 --self-contained true -o out/id-directory/linux-x64
-      - name: Publish Linux arm64 directory
-        if: runner.os == 'Linux'
-        run: dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TargetFramework=net10.0 -r linux-arm64 --self-contained true -o out/id-directory/linux-arm64
+        shell: pwsh
+        run: |
+          $project = 'src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj'
+          foreach ($rid in @('linux-x64','linux-arm64')) {
+            $obj = (Join-Path $PWD "out/directory-publish-obj/$rid").Replace('\','/') + '/'
+            $options = @('-p:TjraIdTargetFramework=net10.0', "-p:BaseIntermediateOutputPath=$obj", "-p:MSBuildProjectExtensionsPath=$obj")
+            dotnet restore $project -r $rid --force @options -p:SelfContained=true
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet publish $project -c Release -r $rid --self-contained true --no-restore @options -o "out/id-directory/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $config = Get-Content "out/id-directory/$rid/TJ.RemoteAccess.Directory.runtimeconfig.json" -Raw | ConvertFrom-Json
+            if ($config.runtimeOptions.tfm -ne 'net10.0') { throw 'Published Directory framework mismatch' }
+          }
+      - name: Retain .NET 10 Directory test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: directory-net10-tests-${{ matrix.os }}
+          path: out/directory-test-results/
+          if-no-files-found: warn
       - name: Upload x64 and arm64 artifacts
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4

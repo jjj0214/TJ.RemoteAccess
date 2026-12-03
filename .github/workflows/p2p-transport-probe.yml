@@ -50,7 +50,12 @@ jobs:
         shell: pwsh
         run: |
           $carrier = (Resolve-Path '.\TJ.RemoteAccess.P2p.exe').Path
-          dotnet test tests/TJ.RemoteAccess.P2p.Tests.csproj -c Release -p:TargetFramework=net10.0 "-p:P2pCarrierPath=$carrier" --logger 'trx;LogFileName=p2p-integration.trx' --results-directory out/p2p-test-results
+          $project = 'tests/TJ.RemoteAccess.P2p.Tests.csproj'
+          $obj = (Join-Path $PWD 'out/p2p-test-obj/net10').Replace('\','/') + '/'
+          $options = @('-p:TjraIdTargetFramework=net10.0', "-p:BaseIntermediateOutputPath=$obj", "-p:MSBuildProjectExtensionsPath=$obj", "-p:P2pCarrierPath=$carrier")
+          dotnet restore $project --force @options
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test $project -c Release --no-restore @options --logger 'trx;LogFileName=p2p-integration.trx' --results-directory out/p2p-test-results
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/p2p-test-results/p2p-integration.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
