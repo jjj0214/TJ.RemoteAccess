@@ -12,7 +12,7 @@ using Xunit;
 
 public class LabIdDirectoryTests
 {
-    private static X509Certificate2 TestServerCertificate()
+    private static X509Certificate2 TestServerCertificate(string eku = LabCertificates.ServerEku)
     {
         // Temporary user keys: no certificate store registration or PersistKeySet.
         using var rsa = RSA.Create(2048);
@@ -22,7 +22,7 @@ public class LabIdDirectoryTests
         request.CertificateExtensions.Add(new X509KeyUsageExtension(
             X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-            new OidCollection { new Oid(LabCertificates.ServerEku) }, true));
+            new OidCollection { new Oid(eku) }, true));
         var san = new SubjectAlternativeNameBuilder();
         san.AddDnsName("localhost");
         san.AddIpAddress(IPAddress.Loopback);
@@ -108,6 +108,82 @@ public class LabIdDirectoryTests
         Assert.Throws<InvalidOperationException>(()=>box.Answer(answer,later));
         Assert.Throws<InvalidDataException>(()=>LabIdDirectory.CreateLease(server,"192.168.1.20",15544,0,later,
             challenge:new string('A',32),externalP2p:true));
+    }
+
+    [Fact]
+    public void InteractiveModeRequiresSignedCapabilityAndClientIdentityWithoutPasswordPort()
+    {
+        using var server = TestServerCertificate();
+        using var viewer = TestServerCertificate(LabCertificates.ClientEku);
+        var now = DateTimeOffset.UtcNow;
+        string pin = LabP2pWire.Pin(server), id = LabIdDirectory.IdFromPin(pin);
+        string vp = LabP2pWire.Pin(viewer), sid = LabP2pWire.NewSession();
+        string sdp = DirectSdp.Replace("192.0.2.1", "8.8.8.8");
+        var store = new LabIdLeaseStore();
+        var lease = LabIdDirectory.CreateLease(server, "192.168.1.20", 15544, 0, now,
+            externalP2p: true, interactive: true);
+        Assert.True(store.Register(lease, now).Interactive);
+        Assert.Throws<CryptographicException>(() => LabIdDirectory.Verify(lease with { Interactive = false }, now));
+        var box = new LabP2pMailbox(store);
+        var offer = LabP2pWire.Sign(viewer, "offer", sid, id, vp, false, sdp, now, interactive: true);
+        Assert.Throws<CryptographicException>(() => LabP2pWire.Verify(offer with { Interactive = false }, now));
+        Assert.Throws<InvalidDataException>(() => LabP2pWire.Verify(offer with { Password = true }, now));
+        box.Offer(offer, now);
+        Assert.Equal(offer, box.Poll(LabP2pWire.Sign(server, "poll", LabP2pWire.NewSession(), id,
+            pin, false, "", now), now));
+        var oldAnswer = LabP2pWire.Sign(server, "answer", sid, id, vp, false, sdp, now);
+        Assert.Throws<InvalidDataException>(() => box.Answer(oldAnswer, now));
+        var answer = LabP2pWire.Sign(server, "answer", sid, id, vp, false, sdp, now, interactive: true);
+        box.Answer(answer, now);
+        Assert.Equal(answer, box.Fetch(LabP2pWire.Sign(viewer, "fetch", sid, id, vp, false, "", now,
+            interactive: true), now));
+        Assert.Throws<InvalidDataException>(() => box.Fetch(LabP2pWire.Sign(viewer, "fetch", sid, id,
+            vp, false, "", now), now));
+        Assert.Throws<CryptographicException>(() => LabP2pWire.Sign(server, "offer", sid, id, pin,
+            false, sdp, now, interactive: true));
+    }
+
+    [Theory]
+    [InlineData("10.0.0.1")]
+    [InlineData("172.16.0.1")]
+    [InlineData("192.168.0.1")]
+    [InlineData("100.64.0.1")]
+    [InlineData("198.18.0.1")]
+    [InlineData("192.0.2.1")]
+    public void InteractiveSdpDropsPrivateAndSpecialAddressCandidates(string address)
+    {
+        Assert.False(LabP2pWire.PublicCandidate(address));
+        string only = DirectSdp.Replace("192.0.2.1", address);
+        Assert.Throws<InvalidDataException>(() => LabP2pWire.RestrictInteractiveSdp(only));
+        string mixed = only + "a=candidate:2 1 udp 123 8.8.8.8 12345 typ srflx\r\n";
+        string filtered = LabP2pWire.RestrictInteractiveSdp(mixed);
+        Assert.Contains("8.8.8.8", filtered);
+        Assert.DoesNotContain(address, filtered);
+    }
+
+    [Fact]
+    public void InteractiveOfferRateLimitIncludesAnsweredRequests()
+    {
+        using var server = TestServerCertificate();
+        using var viewer = TestServerCertificate(LabCertificates.ClientEku);
+        var now = DateTimeOffset.UtcNow;
+        string pin = LabP2pWire.Pin(server), id = LabIdDirectory.IdFromPin(pin), vp = LabP2pWire.Pin(viewer);
+        string sdp = DirectSdp.Replace("192.0.2.1", "8.8.8.8");
+        var store = new LabIdLeaseStore();
+        store.Register(LabIdDirectory.CreateLease(server, "192.168.1.20", 15544, 0, now,
+            externalP2p: true, interactive: true), now);
+        var box = new LabP2pMailbox(store);
+        for (int i = 0; i < 6; i++)
+        {
+            string sid = LabP2pWire.NewSession();
+            var offer = LabP2pWire.Sign(viewer, "offer", sid, id, vp, false, sdp, now, interactive: true);
+            box.Offer(offer, now);
+            Assert.Equal(offer, box.Poll(LabP2pWire.Sign(server, "poll", LabP2pWire.NewSession(),
+                id, pin, false, "", now), now));
+            box.Answer(LabP2pWire.Sign(server, "reject", sid, id, vp, false, "", now, interactive: true), now);
+        }
+        Assert.Throws<InvalidOperationException>(() => box.Offer(LabP2pWire.Sign(viewer, "offer",
+            LabP2pWire.NewSession(), id, vp, false, sdp, now, interactive: true), now));
     }
 
     [Theory]

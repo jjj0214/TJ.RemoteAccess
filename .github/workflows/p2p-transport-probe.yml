@@ -8,6 +8,8 @@ on:
       - 'tools/p2p_sidecar.go'
       - 'tools/p2p_transport_probe_test.go'
       - 'src/TJRemoteAccess.Core/LabP2p*.cs'
+      - 'src/TJRemoteAccess.Core/LabInteractiveAuth.cs'
+      - 'src/TJRemoteAccess.Core/LabProtocol.cs'
       - 'src/TJRemoteAccess.Core/LabIdDirectory*.cs'
       - 'tests/TJ.RemoteAccess.P2p.Tests.csproj'
       - 'tests/lab_p2p_integration_tests.cs'
@@ -59,7 +61,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/p2p-test-results/p2p-integration.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 2 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Real P2P integration was not fully executed.' }
+          if ([int]$counts.total -lt 4 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Real P2P integration was not fully executed.' }
       - name: Retain Windows P2P integration result
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4

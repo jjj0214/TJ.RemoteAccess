@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+-preview$')]
-    [string]$Version = '0.5.4-preview',
+    [string]$Version = '0.5.5-preview',
     [ValidatePattern('^10\.0\.[0-9]+$')]
     [string]$RuntimeVersion = '10.0.15'
 )
@@ -112,8 +112,8 @@ foreach ($app in @('Server','Viewer','Setup')) {
         "-p:MSBuildProjectExtensionsPath=$obj",
         '-p:AppHostDotNetSearch=AppRelative',
         '-p:AppHostRelativeDotNet=../Runtime',
-        "-p:Version=$Version",'-p:AssemblyVersion=0.5.4.0',
-        '-p:FileVersion=0.5.4.0'
+        "-p:Version=$Version",'-p:AssemblyVersion=0.5.5.0',
+        '-p:FileVersion=0.5.5.0'
     )
     Run-Checked "$app isolated .NET 10/win-x64 NuGet restore" 'dotnet' (
         @('restore',$project,'-r','win-x64','--force','--nologo') + $msbuild
@@ -185,7 +185,7 @@ try {
     Require-File (Join-Path $p2pTestResults 'compact-p2p.trx')
     [xml]$p2pTestReport = Get-Content -LiteralPath (Join-Path $p2pTestResults 'compact-p2p.trx') -Raw
     $p2pCounters = $p2pTestReport.TestRun.ResultSummary.Counters
-    if ([int]$p2pCounters.total -lt 2 -or [int]$p2pCounters.passed -ne [int]$p2pCounters.total) {
+    if ([int]$p2pCounters.total -lt 4 -or [int]$p2pCounters.passed -ne [int]$p2pCounters.total) {
         throw 'Real P2P integration did not execute and pass all expected tests.'
     }
     $modules = & go list -mod=readonly -m -json all

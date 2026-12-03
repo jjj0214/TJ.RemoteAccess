@@ -41,6 +41,9 @@
     <Compile Include="lab_client_tls_authorization_tests.cs" />
     <Compile Include="lab_shared_frames_tests.cs" />
     <Compile Include="lab_password_mode_tests.cs" />
+    <Compile Include="lab_interactive_auth_tests.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabInteractiveAuth.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabP2pTransport.cs" />
     <Compile Include="lab_viewer_launch_tests.cs" />
     <Compile Include="m3_ipc_security_tests.cs" />
     <Compile Include="m3_agent_bootstrap_tests.cs" />

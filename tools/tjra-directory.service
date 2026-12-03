@@ -1,0 +1,37 @@
+[Unit]
+Description=TJ.RemoteAccess HTTPS ID Directory (direct connections only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tjra-directory
+Group=tjra-directory
+WorkingDirectory=/opt/tjra-directory/current
+EnvironmentFile=/etc/tjra-directory/directory.env
+ExecStartPre=/usr/bin/test -r /etc/tjra-directory/tls/directory.pfx
+ExecStart=/opt/tjra-directory/current/TJ.RemoteAccess.Directory
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+TasksMax=128
+LimitNOFILE=4096
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

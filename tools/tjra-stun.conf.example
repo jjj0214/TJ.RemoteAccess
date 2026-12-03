@@ -1,0 +1,11 @@
+# Dedicated coturn instance: STUN binding only. Do not merge into a TURN config.
+# Verify installed coturn supports these settings before activation.
+listening-port=3478
+stun-only
+no-tcp
+no-tls
+no-dtls
+no-cli
+# stun-only disables TURN. Coturn rejects no-udp-relay and no-tcp-relay together.
+# Restrict listening-ip and public firewall scope for the approved deployment.
+# Do not enable alternate-server, TURN credentials, or relay-port exposure.

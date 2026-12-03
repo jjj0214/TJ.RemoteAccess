@@ -172,17 +172,28 @@ internal static class LabP2pConnect
 {
     // First-use password connections use a temporary signing identity for
     // signaling only; access is granted exclusively by existing inner TLS.
-    internal static X509Certificate2 CreateViewerIdentity()
+    internal static X509Certificate2 CreateViewerIdentity(bool interactive = false)
     {
         using var rsa = RSA.Create(2048);
         var req = new CertificateRequest("CN=TJRA P2P request", rsa,
             HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        return req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow.AddHours(1));
+        if (!interactive) return req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow.AddHours(1));
+        req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") }, true));
+        req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        using var original = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow.AddHours(1));
+        // Schannel needs a temporary user key rather than an ephemeral RSA handle.
+        // Never persist this identity or enroll it in the paired Viewer roster.
+        string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        byte[] pfx = original.Export(X509ContentType.Pfx, secret);
+        try { return X509CertificateLoader.LoadPkcs12(pfx, secret, X509KeyStorageFlags.UserKeySet); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
     internal static async Task<LabP2pPipe> ConnectAsync(string directory, string stun,
         string id, string serverPin, X509Certificate2 viewer, bool password,
-        CancellationToken token, HttpMessageHandler? testHandler = null)
+        CancellationToken token, HttpMessageHandler? testHandler = null, bool interactive = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(75));
@@ -195,21 +206,23 @@ internal static class LabP2pConnect
         try
         {
             string offer = await pipe.CreateOffer(stun, stop).ConfigureAwait(false);
+            if (interactive) offer = LabP2pWire.RestrictInteractiveSdp(offer);
             await client.SendAsync(LabP2pWire.Sign(viewer, "offer", session, id,
-                viewerPin, password, offer, DateTimeOffset.UtcNow), stop).ConfigureAwait(false);
+                viewerPin, password, offer, DateTimeOffset.UtcNow, interactive), stop).ConfigureAwait(false);
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), stop).ConfigureAwait(false);
                 var reply = await client.SendAsync(LabP2pWire.Sign(viewer, "fetch", session, id,
-                    viewerPin, password, "", DateTimeOffset.UtcNow), stop).ConfigureAwait(false);
+                    viewerPin, password, "", DateTimeOffset.UtcNow, interactive), stop).ConfigureAwait(false);
                 if (reply is null) continue;
                 var signer = LabP2pWire.Verify(reply, DateTimeOffset.UtcNow);
                 if (signer.Pin != serverPin || reply.Session != session || reply.ServerId != id ||
-                    reply.ViewerPin != viewerPin || reply.Password != password ||
+                    reply.ViewerPin != viewerPin || reply.Password != password || reply.Interactive != interactive ||
                     reply.Kind is not ("answer" or "reject"))
                     throw new CryptographicException("Rendezvous reply identity mismatch.");
                 if (reply.Kind == "reject") throw new IOException("Server rejected external connection.");
-                await pipe.ApplyAnswer(reply.Sdp, stop).ConfigureAwait(false);
+                await pipe.ApplyAnswer(interactive ? LabP2pWire.RestrictInteractiveSdp(reply.Sdp) : reply.Sdp,
+                    stop).ConfigureAwait(false);
                 stop.ThrowIfCancellationRequested();
                 return pipe;
             }
@@ -276,16 +289,18 @@ internal static class LabP2pConnect
                 if (!await approve(offer,limit.Token).ConfigureAwait(false))
                 {
                     await client.SendAsync(LabP2pWire.Sign(server,"reject",offer.Session,id,
-                        offer.ViewerPin,offer.Password,"",DateTimeOffset.UtcNow),limit.Token).ConfigureAwait(false);
+                        offer.ViewerPin,offer.Password,"",DateTimeOffset.UtcNow,offer.Interactive),limit.Token).ConfigureAwait(false);
                     return;
                 }
                 limit.Token.ThrowIfCancellationRequested();
                 using var pipe = new LabP2pPipe();
                 using (limit.Token.Register(pipe.Dispose))
                 {
-                    string answer = await pipe.CreateAnswer(offer.Sdp,stun,limit.Token).ConfigureAwait(false);
+                    string answer = await pipe.CreateAnswer(offer.Interactive ?
+                        LabP2pWire.RestrictInteractiveSdp(offer.Sdp) : offer.Sdp, stun, limit.Token).ConfigureAwait(false);
+                    if (offer.Interactive) answer = LabP2pWire.RestrictInteractiveSdp(answer);
                     await client.SendAsync(LabP2pWire.Sign(server,"answer",offer.Session,id,
-                        offer.ViewerPin,offer.Password,answer,DateTimeOffset.UtcNow),limit.Token).ConfigureAwait(false);
+                        offer.ViewerPin,offer.Password,answer,DateTimeOffset.UtcNow,offer.Interactive),limit.Token).ConfigureAwait(false);
                     await pipe.WaitReady(limit.Token).ConfigureAwait(false);
                     limit.Token.ThrowIfCancellationRequested();
                 }

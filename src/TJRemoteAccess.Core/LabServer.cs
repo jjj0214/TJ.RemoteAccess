@@ -502,7 +502,7 @@ internal sealed class LabServerForm : Form
                         await directory.PublishAsync(_serverCert, idSettings.AdvertisedAddress,
                             _settings.Port, passwordEnabled ? _settings.Port + 1 : 0, message => {
                                 if (!token.IsCancellationRequested) Log(message);
-                            }, token, externalP2p: externalP2p);
+                            }, token, externalP2p: externalP2p, interactive: externalP2p);
                     }, token);
                 }
                 else if (idSettings.Enabled)
@@ -517,9 +517,9 @@ internal sealed class LabServerForm : Form
                         _ = Task.Run(() => LabP2pConnect.PollAsync(idSettings.DirectoryUrl, stun,
                             _serverCert, ApproveExternalP2pAsync,
                             (pipe, offer, stop) => HandleStreamAsync(pipe, "External P2P / " + offer.ViewerPin,
-                                "external-p2p", frames, offer.Password, stop, offer.ViewerPin),
+                                "external-p2p", frames, offer.Password, stop, offer.ViewerPin, offer.Interactive),
                             Log, token), token);
-                        Log("External direct P2P enabled (local approval required, relay disabled).");
+                        Log("External direct P2P enabled (approval or password on authenticated TLS; no relay).");
                     }
                 }
             }
@@ -537,8 +537,19 @@ internal sealed class LabServerForm : Form
 
 #if TJRA_STANDALONE_PREVIEW
     private int _externalPrompt;
+    private long _lastInteractiveRequest;
     private async Task<bool> ApproveExternalP2pAsync(LabP2pSignal offer, CancellationToken stop)
     {
+        if (offer.Interactive)
+        {
+            // Signed offer admits ONLY a bounded TLS negotiation, never desktop access.
+            if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
+                Volatile.Read(ref _externalPrompt) != 0) return false;
+            long now = Environment.TickCount64;
+            long previous = Interlocked.Read(ref _lastInteractiveRequest);
+            if (previous != 0 && now - previous < 5000) return false;
+            return Interlocked.CompareExchange(ref _lastInteractiveRequest, now, previous) == previous;
+        }
         if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
             (offer.Password ? !_passwordAccess.Current().Enabled :
                 _clientRoster.GetAuthorized(offer.ViewerPin) is null)) return false;
@@ -581,6 +592,58 @@ internal sealed class LabServerForm : Form
         { Interlocked.Exchange(ref _externalPrompt, 0); return false; }
         try { return await reply.Task.WaitAsync(stop).ConfigureAwait(false); }
         catch (OperationCanceledException) { return false; }
+    }
+    private void PromptInteractive(string viewerPin, LabInteractiveDecision decision, CancellationToken stop)
+    {
+        if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
+            Interlocked.CompareExchange(ref _externalPrompt, 1, 0) != 0)
+        { decision.TryLocal(null); return; }
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (IsDisposed || stop.IsCancellationRequested ||
+                        !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                    { decision.TryLocal(null); return; }
+                    using var prompt = new Form { Text = "Incoming remote connection", Width = 650,
+                        Height = 265, StartPosition = FormStartPosition.CenterScreen, TopMost = true,
+                        MinimizeBox = false, MaximizeBox = false, AutoScaleMode = AutoScaleMode.Dpi };
+                    var description = new Label { Dock = DockStyle.Fill, Padding = new Padding(16),
+                        Text = "A Viewer requests access to this computer.\nViewer SHA-256: " + viewerPin +
+                            "\n\nAllow only an expected request. A correct configured password also permits access.\nThis request expires automatically." };
+                    var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 55,
+                        FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
+                    var reject = new Button { Text = "Reject", AutoSize = true, DialogResult = DialogResult.No };
+                    var allow = new Button { Text = "Allow control", AutoSize = true, DialogResult = DialogResult.Yes };
+                    var view = new Button { Text = "View only", AutoSize = true, DialogResult = DialogResult.OK };
+                    void Choose(LabRole? role)
+                    {
+                        if (stop.IsCancellationRequested ||
+                            !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()) role = null;
+                        decision.TryLocal(role);
+                    }
+                    reject.Click += (_, _) => Choose(null);
+                    view.Click += (_, _) => Choose(LabRole.ViewOnly);
+                    allow.Click += (_, _) => Choose(LabRole.Controller);
+                    prompt.FormClosing += (_, _) => decision.TryLocal(null);
+                    bar.Controls.Add(reject); bar.Controls.Add(view); bar.Controls.Add(allow);
+                    prompt.Controls.Add(description); prompt.Controls.Add(bar); prompt.CancelButton = reject;
+                    using var timer = new System.Windows.Forms.Timer { Interval = 100 };
+                    timer.Tick += (_, _) => { if (stop.IsCancellationRequested || decision.Completion.IsCompleted ||
+                        !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                        { decision.TryLocal(null); prompt.Close(); } };
+                    timer.Start();
+                    prompt.ShowDialog(this);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                { decision.TryLocal(null); }
+                finally { decision.TryLocal(null); Interlocked.Exchange(ref _externalPrompt, 0); }
+            }));
+        }
+        catch (InvalidOperationException)
+        { Interlocked.Exchange(ref _externalPrompt, 0); decision.TryLocal(null); }
     }
 #endif
 
@@ -647,7 +710,7 @@ internal sealed class LabServerForm : Form
 
     private async Task HandleStreamAsync(Stream transport, string peer, string rateKey,
         LabSharedFrameStore frames, bool passwordMode, CancellationToken shutdown,
-        string? expectedViewerPin = null)
+        string? expectedViewerPin = null, bool interactiveMode = false)
     {
         Guid session = Guid.NewGuid();
         bool registered = false;
@@ -664,6 +727,8 @@ internal sealed class LabServerForm : Form
                     TimeSpan.FromSeconds(2), token);
                 if (!handshakePermit) return;
                 using var tls = new SslStream(transport, leaveInnerStreamOpen: false);
+                if (interactiveMode && (passwordMode || expectedViewerPin is null))
+                    throw new AuthenticationException("Interactive authentication requires signed P2P identity.");
                 var tlsOptions = new SslServerAuthenticationOptions
                 {
                     ServerCertificate = _serverCert,
@@ -671,6 +736,7 @@ internal sealed class LabServerForm : Form
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                        interactiveMode ? LabCertificates.ValidatePinned(cert, expectedViewerPin!, LabCertificates.ClientEku) :
                         passwordMode || _clientRoster.IsCertificateAllowed(cert)
                 };
                 await tls.AuthenticateAsServerAsync(tlsOptions, token)
@@ -684,7 +750,32 @@ internal sealed class LabServerForm : Form
                     throw new AuthenticationException("P2P and TLS Viewer identities differ.");
                 string passwordVerifier = "";
                 bool mayControl;
-                if (passwordMode)
+                bool approvedSession = false;
+                LabPacket? authenticatedHello = null;
+                if (interactiveMode)
+                {
+#if TJRA_STANDALONE_PREVIEW
+                    var admission = await LabInteractiveAuth.AuthenticateServerAsync(tls,
+                        _passwordAccess.Current().Enabled && _passwordLimiter.MayAttempt(rateKey),
+                        (decision, ct) => PromptInteractive(clientPin, decision, ct), candidate => {
+                            if (!_passwordLimiter.MayAttempt(rateKey)) return null;
+                            if (!_passwordAccess.TryAuthenticate(candidate, out var access))
+                            { _passwordLimiter.Failed(rateKey); Log("External password rejected."); return null; }
+                            _passwordLimiter.Succeeded(rateKey);
+                            return new LabInteractiveGrant(access.CanControl ? LabRole.Controller : LabRole.ViewOnly,
+                                access.VerifierBase64);
+                        }, token);
+                    authenticatedHello = admission.Hello;
+                    approvedSession = admission.Grant.PasswordVerifier is null;
+                    passwordMode = !approvedSession;
+                    passwordVerifier = admission.Grant.PasswordVerifier ?? "";
+                    mayControl = admission.Grant.Role == LabRole.Controller;
+                    Log((approvedSession ? "External request approved locally: " : "External password authenticated: ") + clientPin);
+#else
+                    throw new AuthenticationException("Interactive mode is unavailable.");
+#endif
+                }
+                else if (passwordMode)
                 {
                     string peerIp = rateKey;
                     if (!_passwordLimiter.MayAttempt(peerIp) || !_passwordAccess.Current().Enabled)
@@ -722,7 +813,7 @@ internal sealed class LabServerForm : Form
 
                 // A TLS-authenticated channel still needs an application-level
                 // protocol/version check before reserving one of three slots.
-                var hello = await LabWire.ReadAsync(tls, token, LabWire.MaxControlPacketBytes)
+                var hello = authenticatedHello ?? await LabWire.ReadAsync(tls, token, LabWire.MaxControlPacketBytes)
                                          .WaitAsync(TimeSpan.FromSeconds(5), token);
                 if (hello.Type != LabMessage.Hello ||
                     hello.Payload.Length is not (1 or 2) || hello.Payload[0] != LabWire.Version ||
@@ -736,13 +827,17 @@ internal sealed class LabServerForm : Form
                         throw new AuthenticationException("Password access was revoked.");
                     mayControl = _passwordAccess.Current().CanControl;
                 }
-                else
+                else if (!approvedSession)
                 {
                     var admission = _clientRoster.GetAuthorized(clientPin) ??
                         throw new AuthenticationException("Client was revoked during admission.");
                     mayControl = admission.CanControl;
                 }
                 if (requestedViewOnly) mayControl = false;
+#if TJRA_STANDALONE_PREVIEW
+                if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                    throw new AuthenticationException("Cannot admit on a locked or protected desktop.");
+#endif
                 lock (_guard)
                 {
                     if (!_running || token.IsCancellationRequested)
@@ -760,7 +855,7 @@ internal sealed class LabServerForm : Form
                 // semaphore to limit pending/unauthenticated sessions.
                 _handshakeLimit.Release();
                 handshakePermit = false;
-                Log($"{(passwordMode ? "Password TLS" : "Mutual TLS")} client connected ({role}).");
+                Log($"{(approvedSession ? "Approved TLS" : passwordMode ? "Password TLS" : "Mutual TLS")} client connected ({role}).");
                 using var writeMutex = new SemaphoreSlim(1, 1);
                 await LabWire.WriteAsync(tls, writeMutex, LabMessage.Welcome,
                     LabWire.Welcome(new LabWelcome(role, _desktop.Width, _desktop.Height,
@@ -817,7 +912,7 @@ internal sealed class LabServerForm : Form
                     }, shareStore, sharePolicy);
                 transfers.SetRemoteFiles(fileBrowser);
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
-                                         passwordMode, passwordVerifier, role, token);
+                                         passwordMode, passwordVerifier, role, token, approvedSession);
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
@@ -841,7 +936,7 @@ internal sealed class LabServerForm : Form
                             if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
                                 throw new AuthenticationException("Password access revoked or downgraded.");
                         }
-                        else
+                        else if (!approvedSession)
                         {
                             var rights = _clientRoster.GetAuthorized(clientPin);
                             if (rights is null || (role == LabRole.Controller && !rights.CanControl))
@@ -1008,7 +1103,7 @@ internal sealed class LabServerForm : Form
                                    LabSharedFrameStore frames,
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
-                                   LabRole role, CancellationToken token)
+                                    LabRole role, CancellationToken token, bool approvedSession = false)
     {
         long lastSequence = 0;
         while (!token.IsCancellationRequested)
@@ -1018,13 +1113,17 @@ internal sealed class LabServerForm : Form
                 if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
                     throw new AuthenticationException("Password session disabled or reconfigured.");
             }
-            else
+            else if (!approvedSession)
             {
                 var rights = _clientRoster.GetAuthorized(clientPin);
                 if (!_clientRoster.IsCertificateAllowed(clientCertificate) ||
                     rights is null || (role == LabRole.Controller && !rights.CanControl))
                     throw new AuthenticationException("Viewer authorization disabled or downgraded.");
             }
+#if TJRA_STANDALONE_PREVIEW
+            if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                throw new AuthenticationException("Protected desktop; frame transmission denied.");
+#endif
             // A slow Viewer sends only the newest shared frame; no queue.
             var frame = frames.Latest;
             if (frame is not null && frame.Sequence != lastSequence)

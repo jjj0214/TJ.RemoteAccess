@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.3-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.5-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -48,7 +48,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.4-preview compact offline installer (new parallel delivery):**
+- **0.5.5-preview compact offline installer (new parallel delivery):**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -57,10 +57,18 @@ for concrete implementation blockers. The static audit never approves deployment
   Component choices: Server+Setup, Viewer+Setup, Both; GPL corresponding
   source.zip is embedded in the EXE. Per-user install, update/uninstall, and
   LocalAppData TLS/profile preservation are tested in a dedicated Windows
-  compact-installer.yml CI job. The old 0.5.3 installer is retained as fallback.
+  compact-installer.yml CI job. The separately built GUI installer remains a direct-IP fallback.
   New compact CI requires .NET 10 SDK/Inno Setup 6; the existing local machine
   currently only has SDK 9.0.318, so it validates legacy paths separately.
   Instructions: docs/COMPACT_INSTALLER_0_5_4_20261116_KO.md.
+  For external ID access, install the Compact package on both PCs and update
+  the HTTPS Directory to the same verified revision. Server ID requests use
+  an identity-bound TLS channel: local approval OR the configured password
+  (minimum six characters). Explicit denial is terminal; no desktop, input
+  or file access before authorization. Direct UDP only, no TURN/relay.
+  Public IPv4 candidate restrictions may prevent same-NAT connections.
+  Use direct IP for the LAN fallback. See docs/ID_DIRECT_CONNECTION_KO.md.
+  This is not yet accepted for unrestricted Internet deployment.
 - **Current feature work (development branch, not yet two-PC accepted):**
   authenticated Controller-only bidirectional file transfer over existing TLS,
   with individual on-device Server consent, per-user 64 MiB file cap, 48 KiB
@@ -73,7 +81,7 @@ for concrete implementation blockers. The static audit never approves deployment
   signed-in user Server; Windows locked desktop, Winlogon and UAC remain blocked.
   See docs/PRODUCT_UX_M3_FOLLOWUP_20261118_KO.md and the isolated Windows
   service-preview-ci.yml gates. Do not enable this in production.
-- Standalone **0.5.3-preview graphical installer**:
+- Standalone **0.5.5-preview graphical installer**:
   `TJ.RemoteAccess.Installer.exe` is self-contained for Windows x64,
   double-clickable (no PowerShell or .NET SDK needed on the target PC).
   It accepts an offline ZIP and SHA-256, shows progress/logs/active

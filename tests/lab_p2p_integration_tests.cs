@@ -88,9 +88,14 @@ public class LabP2pIntegrationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ActualCarrierSignedRendezvousPinnedTlsAndDataIntegrity(bool passwordMode)
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    [InlineData(false, 2)]
+    public async Task ActualCarrierSignedRendezvousPinnedTlsAndDataIntegrity(bool passwordMode, int interactiveAuth)
+    // Local CI uses the existing signed carrier negotiation for all four cases.
+    // Public-candidate filtering and signed Interactive capability are tested separately.
+    // Cases 1 and 2 run the real pre-admission protocol inside pinned mutual TLS.
     {
         Assert.True(LabP2pPipe.IsAvailable,"Actual production carrier must be installed in test output.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(110));
@@ -99,7 +104,8 @@ public class LabP2pIntegrationTests
             throw new InvalidOperationException("Integration requires an active IPv4 interface.");
         await using var stun = new LocalStun(subnet.Local);
         using var server=Certificate("1.3.6.1.5.5.7.3.1");
-        using var viewer=Certificate("1.3.6.1.5.5.7.3.2");
+        using var viewer=interactiveAuth == 0 ? Certificate("1.3.6.1.5.5.7.3.2") :
+            LabP2pConnect.CreateViewerIdentity(interactive: true);
         string pin=LabP2pWire.Pin(server), id=LabIdDirectory.IdFromPin(pin);
         string viewerPin=LabP2pWire.Pin(viewer);
         await using var host=LabIdDirectoryHost.Create(Array.Empty<string>(),builder =>
@@ -139,6 +145,22 @@ public class LabP2pIntegrationTests
                         EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
                         CertificateRevocationCheckMode=X509RevocationMode.NoCheck
                     },token);
+                    if (interactiveAuth != 0)
+                    {
+                        var admission = await LabInteractiveAuth.AuthenticateServerAsync(tls,
+                            interactiveAuth == 2,
+                            (decision, _) => {
+                                if (interactiveAuth == 1) decision.TryLocal(LabRole.ViewOnly);
+                            },
+                            candidate => candidate == "test-123456" ?
+                                new LabInteractiveGrant(LabRole.Controller, "test-verifier") : null,
+                            token);
+                        Assert.Equal(interactiveAuth == 1 ? LabRole.ViewOnly : LabRole.Controller,
+                            admission.Grant.Role);
+                        Assert.Equal(interactiveAuth == 1 ? null : "test-verifier", admission.Grant.PasswordVerifier);
+                        Assert.Equal(LabMessage.Hello, admission.Hello.Type);
+                        Assert.Equal(new byte[] { LabWire.Version }, admission.Hello.Payload);
+                    }
                     byte[] received=new byte[outgoing.Length];
                     await tls.ReadExactlyAsync(received,token);
                     Assert.Equal(outgoing,received);
@@ -166,6 +188,26 @@ public class LabP2pIntegrationTests
                 EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
                 CertificateRevocationCheckMode=X509RevocationMode.NoCheck
             },stop);
+            if (interactiveAuth != 0)
+            {
+                using var writes = new SemaphoreSlim(1, 1);
+                await LabWire.WriteAsync(tls, writes, LabMessage.InteractiveStart, ReadOnlyMemory<byte>.Empty, stop);
+                var challenge = await LabWire.ReadAsync(tls, stop, LabWire.MaxControlPacketBytes);
+                Assert.Equal(LabMessage.InteractiveChallenge, challenge.Type);
+                Assert.Equal(new byte[] { interactiveAuth == 2 ? (byte)1 : (byte)0 }, challenge.Payload);
+                if (interactiveAuth == 2)
+                {
+                    await LabWire.WriteAsync(tls, writes, LabMessage.PasswordLogin, LabWire.PasswordLogin("wrong1"), stop);
+                    var retry = await LabWire.ReadAsync(tls, stop, LabWire.MaxControlPacketBytes);
+                    Assert.Equal(LabMessage.InteractiveResult, retry.Type);
+                    Assert.Equal(new byte[] { LabInteractiveAuth.Retry }, retry.Payload);
+                    await LabWire.WriteAsync(tls, writes, LabMessage.PasswordLogin, LabWire.PasswordLogin("test-123456"), stop);
+                }
+                var grant = await LabWire.ReadAsync(tls, stop, LabWire.MaxControlPacketBytes);
+                Assert.Equal(LabMessage.InteractiveResult, grant.Type);
+                Assert.Equal(new byte[] { LabInteractiveAuth.Accept }, grant.Payload);
+                await LabWire.WriteAsync(tls, writes, LabMessage.Hello, new byte[] { LabWire.Version }, stop);
+            }
             await tls.WriteAsync(outgoing,stop);
             await tls.FlushAsync(stop);
             byte[] received=new byte[returning.Length];

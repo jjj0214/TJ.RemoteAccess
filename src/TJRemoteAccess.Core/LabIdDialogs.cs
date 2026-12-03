@@ -6,6 +6,8 @@ namespace TJ.RemoteAccess.Lab;
 
 internal static class LabIdDialogs
 {
+    private const string DefaultDirectory = "https://161.33.174.88:8443";
+    private const string DefaultStun = "stun:161.33.174.88:3478";
     private static string ServerSettingsPath => Path.Combine(LabCertificates.ConfigDirectory,
         "id-server.json");
     private static string ViewerSettingsPath => Path.Combine(LabCertificates.ConfigDirectory,
@@ -13,7 +15,7 @@ internal static class LabIdDialogs
 
     internal static LabIdAccessSettings LoadServer()
     {
-        if (!File.Exists(ServerSettingsPath)) return new();
+        if (!File.Exists(ServerSettingsPath)) return new(DirectoryUrl: DefaultDirectory, StunServer: DefaultStun);
         var settings = LabCertificates.LoadSettings<LabIdAccessSettings>(ServerSettingsPath);
         if (settings.Enabled)
         {
@@ -68,7 +70,7 @@ internal static class LabIdDialogs
         Row(table, "Discovery", modes, 3);
         Row(table, "Approved STUN", stun, 4);
         AddNote(table, "External P2P needs an HTTPS directory and an approved STUN server. " +
-            "Each incoming external request needs local approval plus existing TLS authentication. " +
+            "New ID requests allow local approval or the configured Password access password. " +
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
             "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
             "Stop/start Server after saving.");
@@ -88,7 +90,7 @@ internal static class LabIdDialogs
         }
         if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
             "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
-            "to the approved network/directory. Remote authentication still requires the configured TLS certificate or password.",
+            "to the approved network/directory. New external requests can be approved locally or use the configured password. TLS remains mandatory.",
             "Enable ID discovery", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         LabCertificates.WriteSettings(ServerSettingsPath,
@@ -97,21 +99,21 @@ internal static class LabIdDialogs
     }
 
     internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
-        bool P2p, string Stun);
+        bool P2p, string Stun, bool Interactive = false);
 
     internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode)
     {
-        string lastDirectory = "";
+        string lastDirectory = DefaultDirectory;
         bool tryLan = false, external = true;
-        string stunServer = "";
+        string stunServer = DefaultStun;
         if (File.Exists(ViewerSettingsPath))
         {
             try {
                 var saved = LabCertificates.LoadSettings<LabIdAccessSettings>(ViewerSettingsPath);
-                lastDirectory = saved.DirectoryUrl;
+                lastDirectory = string.IsNullOrWhiteSpace(saved.DirectoryUrl) ? DefaultDirectory : saved.DirectoryUrl;
                 tryLan = saved.LanEnabled;
                 external = saved.P2pEnabled || string.IsNullOrWhiteSpace(lastDirectory);
-                stunServer = saved.StunServer;
+                stunServer = string.IsNullOrWhiteSpace(saved.StunServer) ? DefaultStun : saved.StunServer;
             }
             catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { }
         }
@@ -125,7 +127,8 @@ internal static class LabIdDialogs
             Dock = DockStyle.Fill };
         method.Items.Add("Saved paired identity");
         method.Items.Add("Password TLS (verify Server fingerprint)");
-        method.SelectedIndex = certificateMode ? 0 : 1;
+        method.Items.Add("ID access (approval or password)");
+        method.SelectedIndex = 2;
         var lan = new CheckBox { Text = "Search local LAN before HTTPS directory",
             Checked = tryLan, AutoSize = true };
         var externalBox = new CheckBox { Text = "External direct P2P (no relay)", Checked = external, AutoSize = true };
@@ -133,6 +136,13 @@ internal static class LabIdDialogs
             PlaceholderText = "stun:your-approved-host:3478" };
         var modes = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true };
         modes.Controls.Add(externalBox); modes.Controls.Add(lan);
+        void UpdateMethod() {
+            bool interactive = method.SelectedIndex == 2;
+            if (interactive) { externalBox.Checked = true; lan.Checked = false; }
+            externalBox.Enabled = lan.Enabled = !interactive;
+        }
+        method.SelectedIndexChanged += (_, _) => UpdateMethod();
+        UpdateMethod();
         var table = NewTable();
         Row(table, "HTTPS directory", directory, 0);
         Row(table, "Server ID", id, 1);
@@ -140,7 +150,7 @@ internal static class LabIdDialogs
         Row(table, "Connection mode", modes, 3);
         Row(table, "Approved STUN", stun, 4);
         AddNote(table, "For external access, select P2P and enter the same HTTPS directory and an approved STUN endpoint. " +
-            "If LAN is selected it is attempted first. P2P requests require approval on the Server. " +
+            "ID access permits a local approval or the configured password after TLS. Legacy paired/password modes remain available. " +
             "No relay fallback or router changes. Uncheck P2P only when you explicitly want ordinary IP lookup/TLS.");
         AddButtons(dialog, table, "Resolve & connect");
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
@@ -154,7 +164,7 @@ internal static class LabIdDialogs
             new LabIdAccessSettings(false, url, LanEnabled: lan.Checked,
                 P2pEnabled: externalBox.Checked, StunServer: stun.Text.Trim()));
         return new(url, normalized, method.SelectedIndex == 1, lan.Checked,
-            externalBox.Checked, stun.Text.Trim());
+            externalBox.Checked, stun.Text.Trim(), method.SelectedIndex == 2);
     }
 
     private static void CopyText(IWin32Window owner, string text)

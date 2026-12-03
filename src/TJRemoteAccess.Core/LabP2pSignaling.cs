@@ -10,7 +10,7 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabP2pSignal(string Kind, string Session, string ServerId,
     string ViewerPin, string Certificate, bool Password, long IssuedUnix,
-    string Sdp, string Signature);
+    string Sdp, string Signature, bool Interactive = false);
 internal sealed record LabP2pIdentity(string Pin, string Id);
 
 internal static class LabP2pWire
@@ -56,17 +56,59 @@ internal static class LabP2pWire
         }
     }
 
+    // An unapproved external peer must not direct connectivity checks at the
+    // receiving PC's private LAN. Legacy explicitly paired/LAN modes are unchanged.
+    internal static bool PublicCandidate(string value)
+    {
+        if (!System.Net.IPAddress.TryParse(value, out var ip) ||
+            ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+        byte[] b = ip.GetAddressBytes();
+        return b[0] is > 0 and < 224 &&
+            b[0] is not (10 or 127) &&
+            !(b[0] == 100 && b[1] is >= 64 and <= 127) &&
+            !(b[0] == 169 && b[1] == 254) &&
+            !(b[0] == 172 && b[1] is >= 16 and <= 31) &&
+            !(b[0] == 192 && (b[1] == 168 || b[1] == 0 && b[2] is 0 or 2 ||
+                b[1] == 88 && b[2] == 99)) &&
+            !(b[0] == 198 && (b[1] is 18 or 19 || b[1] == 51 && b[2] == 100)) &&
+            !(b[0] == 203 && b[1] == 0 && b[2] == 113);
+    }
+
+    internal static string RestrictInteractiveSdp(string sdp)
+    {
+        ValidateSdp(sdp);
+        var lines = new List<string>();
+        int count = 0;
+        foreach (string raw in sdp.Split('\n'))
+        {
+            string line = raw.TrimEnd('\r');
+            if (line.StartsWith("a=remote-candidates:", StringComparison.Ordinal))
+                continue;
+            if (line.StartsWith("a=candidate:", StringComparison.Ordinal))
+            {
+                var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (!PublicCandidate(fields[4])) continue;
+                if (++count > 8) throw new InvalidDataException("Too many public ICE candidates.");
+            }
+            lines.Add(line);
+        }
+        if (count == 0) throw new InvalidDataException("No public IPv4 candidate; use the authorized LAN mode or another network.");
+        string filtered = string.Join("\r\n", lines);
+        ValidateSdp(filtered);
+        return filtered;
+    }
+
     private static byte[] Signed(LabP2pSignal x) => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[]
     {
         "TJRA-P2P-v1", x.Kind, x.Session, x.ServerId, x.ViewerPin, x.Certificate,
         x.Password ? "1" : "0", x.IssuedUnix.ToString(CultureInfo.InvariantCulture), x.Sdp
-    }));
+    }.Concat(x.Interactive ? new[] { "TJRA-INTERACTIVE-v1" } : Array.Empty<string>()).ToArray()));
 
     internal static LabP2pSignal Sign(X509Certificate2 cert, string kind, string session,
-        string serverId, string viewerPin, bool password, string sdp, DateTimeOffset now)
+        string serverId, string viewerPin, bool password, string sdp, DateTimeOffset now, bool interactive = false)
     {
         var x = new LabP2pSignal(kind, session, serverId, viewerPin,
-            Convert.ToBase64String(cert.RawData), password, now.ToUnixTimeSeconds(), sdp, "");
+            Convert.ToBase64String(cert.RawData), password, now.ToUnixTimeSeconds(), sdp, "", interactive);
         using var key = cert.GetRSAPrivateKey() ?? throw new CryptographicException("RSA identity required.");
         x = x with { Signature = Convert.ToBase64String(key.SignData(Signed(x),
             HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)) };
@@ -79,12 +121,17 @@ internal static class LabP2pWire
         if (x.Kind is not ("offer" or "answer" or "reject" or "poll" or "fetch") ||
             !Hex(x.Session,64) || !Hex(x.ServerId,32) || !Hex(x.ViewerPin,64) ||
             x.Certificate is not { Length: > 0 and <= 6144 } ||
-            x.Signature is not { Length: > 0 and <= 1024 } || x.Sdp is null)
+            x.Signature is not { Length: > 0 and <= 1024 } || x.Sdp is null ||
+            (x.Interactive && (x.Password || x.Kind == "poll")))
             throw new InvalidDataException("Invalid rendezvous envelope.");
         long time = now.ToUnixTimeSeconds();
         if (x.IssuedUnix < time - Lifetime || x.IssuedUnix > time + 10)
             throw new InvalidDataException("Expired rendezvous envelope.");
-        if (x.Kind is "offer" or "answer") ValidateSdp(x.Sdp);
+        if (x.Kind is "offer" or "answer")
+        {
+            ValidateSdp(x.Sdp);
+            if (x.Interactive) _ = RestrictInteractiveSdp(x.Sdp);
+        }
         else if (x.Sdp.Length != 0) throw new InvalidDataException("Unexpected SDP.");
         using var cert = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(x.Certificate));
         if (now.UtcDateTime < cert.NotBefore.ToUniversalTime() ||
@@ -93,6 +140,10 @@ internal static class LabP2pWire
         string pin = Pin(cert), id = LabIdDirectory.IdFromPin(pin);
         if (x.Kind is "offer" or "fetch" ? pin != x.ViewerPin : id != x.ServerId)
             throw new CryptographicException("Rendezvous signer does not own this identity.");
+        if (x.Interactive && x.Kind is "offer" or "fetch" &&
+            !cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(e =>
+                e.EnhancedKeyUsages.Cast<Oid>().Any(o => o.Value == "1.3.6.1.5.5.7.3.2")))
+            throw new CryptographicException("Interactive Viewer client authentication EKU required.");
         if (x.Kind is "answer" or "reject" or "poll" &&
             !cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(e =>
                 e.EnhancedKeyUsages.Cast<Oid>().Any(o => o.Value == "1.3.6.1.5.5.7.3.1")))
@@ -129,6 +180,8 @@ internal sealed class LabP2pMailbox
         var endpoint = LabIdDirectory.Verify(lease, now, offer.ServerId);
         if (!endpoint.ExternalP2p)
             throw new InvalidOperationException("External P2P is not enabled on this Server.");
+        if (offer.Interactive && !endpoint.Interactive)
+            throw new InvalidOperationException("Interactive authentication unavailable.");
         if (offer.Password && endpoint.PasswordPort == 0)
             throw new InvalidOperationException("Password access unavailable.");
         lock (_gate)
@@ -139,6 +192,9 @@ internal sealed class LabP2pMailbox
             if (_entries.Count >= 256 || _entries.Values.Count(x =>
                 x.Offer.ServerId == offer.ServerId && x.Answer is null) >= 3)
                 throw new InvalidOperationException("Rendezvous capacity reached.");
+            if (offer.Interactive && _entries.Values.Count(x => x.Offer.Interactive &&
+                    x.Offer.ServerId == offer.ServerId && x.Offer.IssuedUnix >= now.ToUnixTimeSeconds() - 60) >= 6)
+                throw new InvalidOperationException("Interactive request rate limit reached.");
             _entries.Add(offer.Session, new(offer, endpoint.Pin,
                 offer.IssuedUnix + LabP2pWire.Lifetime));
         }
@@ -155,7 +211,8 @@ internal sealed class LabP2pMailbox
         {
             Prune(now.ToUnixTimeSeconds());
             var pair = _entries.FirstOrDefault(x => x.Value.Offer.ServerId == proof.ServerId &&
-                x.Value.ServerPin == signer.Pin && !x.Value.Delivered && x.Value.Answer is null);
+                x.Value.ServerPin == signer.Pin && !x.Value.Delivered && x.Value.Answer is null &&
+                (!x.Value.Offer.Interactive || lease.Interactive));
             if (pair.Key is null) return null;
             _entries[pair.Key] = pair.Value with { Delivered = true };
             return pair.Value.Offer;
@@ -167,7 +224,8 @@ internal sealed class LabP2pMailbox
         if (answer.Kind is not ("answer" or "reject")) throw new InvalidDataException("Answer required.");
         var signer = LabP2pWire.Verify(answer, now);
         var lease = _leases.Resolve(answer.ServerId, now);
-        if (lease is null || !lease.ExternalP2p || LabIdDirectory.Verify(lease, now).Pin != signer.Pin)
+        if (lease is null || !lease.ExternalP2p || (answer.Interactive && !lease.Interactive) ||
+            LabIdDirectory.Verify(lease, now).Pin != signer.Pin)
             throw new InvalidOperationException("External P2P is offline.");
         lock (_gate)
         {
@@ -175,7 +233,7 @@ internal sealed class LabP2pMailbox
             if (!_entries.TryGetValue(answer.Session, out var item) || !item.Delivered ||
                 item.Answer is not null || item.ServerPin != signer.Pin ||
                 item.Offer.ServerId != answer.ServerId || item.Offer.ViewerPin != answer.ViewerPin ||
-                item.Offer.Password != answer.Password)
+                item.Offer.Password != answer.Password || item.Offer.Interactive != answer.Interactive)
                 throw new InvalidDataException("Unsolicited or conflicting answer.");
             _entries[answer.Session] = item with { Answer = answer };
         }
@@ -190,7 +248,7 @@ internal sealed class LabP2pMailbox
             Prune(now.ToUnixTimeSeconds());
             if (!_entries.TryGetValue(proof.Session, out var item) ||
                 signer.Pin != item.Offer.ViewerPin || proof.ServerId != item.Offer.ServerId ||
-                proof.Password != item.Offer.Password)
+                proof.Password != item.Offer.Password || proof.Interactive != item.Offer.Interactive)
                 throw new InvalidDataException("Unknown session or viewer.");
             return item.Answer;
         }
