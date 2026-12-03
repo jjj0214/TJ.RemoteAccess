@@ -1,0 +1,45 @@
+name: TJ.RemoteAccess ID Directory
+on:
+  push:
+    branches:
+      - main
+      - feature/chatgpt-id-relay-connection
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/id-directory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  directory:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            9.0.x
+            10.0.x
+      - name: Validate signed leases and local HTTPS endpoints
+        run: dotnet test tests/TJ.RemoteAccess.Directory.Tests.csproj -c Release
+      - name: Validate .NET 10 LTS host and tests
+        run: dotnet test tests/TJ.RemoteAccess.Directory.Tests.csproj -c Release -p:TargetFramework=net10.0
+      - name: Publish Linux x64 directory
+        if: runner.os == 'Linux'
+        run: dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TargetFramework=net10.0 -r linux-x64 --self-contained true -o out/id-directory/linux-x64
+      - name: Publish Linux arm64 directory
+        if: runner.os == 'Linux'
+        run: dotnet publish src/TJRemoteAccess.Core/TJ.RemoteAccess.Directory.csproj -c Release -p:TargetFramework=net10.0 -r linux-arm64 --self-contained true -o out/id-directory/linux-arm64
+      - name: Upload x64 and arm64 artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tjra-id-directory-linux
+          path: out/id-directory/
+          if-no-files-found: error

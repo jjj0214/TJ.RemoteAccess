@@ -1,0 +1,73 @@
+name: TJ.RemoteAccess direct P2P carrier tests
+on:
+  push:
+    branches: [main, feature/chatgpt-id-relay-connection]
+    paths:
+      - 'tools/go.mod'
+      - 'tools/go.sum'
+      - 'tools/p2p_sidecar.go'
+      - 'tools/p2p_transport_probe_test.go'
+      - 'src/TJRemoteAccess.Core/LabP2p*.cs'
+      - 'src/TJRemoteAccess.Core/LabIdDirectory*.cs'
+      - 'tests/TJ.RemoteAccess.P2p.Tests.csproj'
+      - 'tests/lab_p2p_integration_tests.cs'
+      - '.github/workflows/p2p-transport-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  direct-transport:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Resolve pinned Pion dependency and verify module hashes
+        run: |
+          go mod tidy
+          go mod verify
+      - name: Exercise actual carrier local ICE, ordered reliable channel and byte-stream integrity
+        run: go test -race -count=3 -timeout=120s -v .
+      - name: Compile actual carrier
+        run: go build -mod=readonly -trimpath -buildvcs=false -o ../TJ.RemoteAccess.P2p.exe .
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Real .NET subprocess HTTPS/STUN/TLS data integration (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: |
+          $carrier = (Resolve-Path '.\TJ.RemoteAccess.P2p.exe').Path
+          dotnet test tests/TJ.RemoteAccess.P2p.Tests.csproj -c Release -p:TargetFramework=net10.0 "-p:P2pCarrierPath=$carrier" --logger 'trx;LogFileName=p2p-integration.trx' --results-directory out/p2p-test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$trx = Get-Content out/p2p-test-results/p2p-integration.trx -Raw
+          $counts = $trx.TestRun.ResultSummary.Counters
+          if ([int]$counts.total -lt 2 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Real P2P integration was not fully executed.' }
+      - name: Retain Windows P2P integration result
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-windows-integration-results
+          path: out/p2p-test-results/
+          if-no-files-found: warn
+      - name: Retain resolved dependency evidence (not a shipping binary)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-probe-dependencies-${{ matrix.os }}
+          path: |
+            tools/go.mod
+            tools/go.sum
+          if-no-files-found: error

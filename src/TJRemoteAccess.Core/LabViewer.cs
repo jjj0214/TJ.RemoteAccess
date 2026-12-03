@@ -48,6 +48,9 @@ internal sealed class LabViewerForm : Form
     private readonly Button _quickConnect = new() {
         Text = "Quick connect (IP + password)", AutoSize = true
     };
+    private readonly Button _idConnect = new() { Text = "Connect by ID...", AutoSize = true };
+    private CancellationTokenSource? _idLookup;
+    private LabIdDialogs.ConnectRequest? _lastIdRequest;
 #endif
     private readonly Button _editProfile = new() { Text = "Edit", AutoSize = true };
     private readonly Button _removeProfile = new() { Text = "Remove", AutoSize = true };
@@ -85,6 +88,8 @@ internal sealed class LabViewerForm : Form
     private Guid? _clipboardWriteId;
     private Guid? _clipboardReadId;
     private bool _manualDisconnect;
+    private bool _idSession;
+    private string _connectionRoute = "IP / direct TLS";
     private bool _fullScreen;
     private volatile bool _displayPaused;
     private LabTransferFilesForm? _transferFilesWindow;
@@ -102,6 +107,7 @@ internal sealed class LabViewerForm : Form
     private readonly HashSet<ushort> _heldKeys = new();
     private CancellationTokenSource? _stop;
     private TcpClient? _tcp;
+    private Stream? _externalTransport;
     private SslStream? _tls;
     private LabRole _role;
     private int _desktopWidth = 1, _desktopHeight = 1;
@@ -146,6 +152,8 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_addPassword);
 #if TJRA_STANDALONE_PREVIEW
         toolbar.Controls.Add(_quickConnect);
+        toolbar.Controls.Add(_idConnect);
+        _idConnect.Click += async (_, _) => await ConnectByIdAsync();
         _quickConnect.Click += async (_, _) => {
             var request = LabViewerQuickPasswordDialog.Prompt(this, _host.Text);
             if (request is not null) await ConnectAsync(request);
@@ -196,7 +204,12 @@ internal sealed class LabViewerForm : Form
             _manualDisconnect = true;
             Disconnect();
             _manualDisconnect = false;
-            await ConnectAsync();
+#if TJRA_STANDALONE_PREVIEW
+            if (_idSession && _lastIdRequest is not null)
+                await ConnectByIdAsync(reuseLast: true);
+            else
+#endif
+                await ConnectAsync();
         };
         _connectionOptionsButton.Click += async (_, _) => await ConfigureConnectionOptionsAsync();
         _connectionInfo.Click += (_, _) => ShowConnectionInfo();
@@ -260,6 +273,9 @@ internal sealed class LabViewerForm : Form
         var menu = new MenuStrip { Dock = DockStyle.Top };
         var session = new ToolStripMenuItem("&Connection");
         session.DropDownItems.Add("Connection &info...", null, (_, _) => ShowConnectionInfo());
+#if TJRA_STANDALONE_PREVIEW
+        session.DropDownItems.Add("Connect by Server &ID...", null, async (_, _) => await ConnectByIdAsync());
+#endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
         session.DropDownItems.Add("&New connection...", null, (_, _) => {
             _manualDisconnect = true; Disconnect(); _profilePicker.Focus();
@@ -478,6 +494,7 @@ internal sealed class LabViewerForm : Form
         }
         string details = string.Join(Environment.NewLine,
             "Endpoint: " + profile.Host + ":" + profile.Port,
+            "Connection route: " + _connectionRoute + " (no relay)",
             "Profile: " + profile.Name,
             "Access: " + profile.AuthMode + " / " + _role,
             "TLS: " + _tls.SslProtocol,
@@ -787,6 +804,7 @@ private LabViewerProfile? SelectedProfile =>
         _addPassword.Enabled = !busy;
 #if TJRA_STANDALONE_PREVIEW
         _quickConnect.Enabled = !busy;
+        _idConnect.Enabled = !busy;
 #endif
         _editProfile.Enabled = !busy && SelectedProfile is not null;
         _removeProfile.Enabled = !busy && SelectedProfile is not null;
@@ -796,7 +814,12 @@ private LabViewerProfile? SelectedProfile =>
         _port.Enabled = !busy && SelectedProfile is not null;
         _connect.Enabled = !busy && SelectedProfile is not null;
         _disconnect.Enabled = busy;
+#if TJRA_STANDALONE_PREVIEW
+        _reconnect.Enabled = !_connecting && (_idSession ?
+            _lastIdRequest is not null : SelectedProfile is not null);
+#else
         _reconnect.Enabled = !_connecting && SelectedProfile is not null;
+#endif
         _transferFiles.Enabled = CanControl;
         _sendFile.Enabled = CanControl;
         _receiveFile.Enabled = CanControl;
@@ -855,9 +878,130 @@ private LabViewerProfile? SelectedProfile =>
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
-    private async Task ConnectAsync(LabQuickPasswordRequest? quick = null)
+#if TJRA_STANDALONE_PREVIEW
+    private async Task ConnectByIdAsync(bool reuseLast = false)
     {
         if (_connecting || _connected || _tcp is not null) return;
+        LabIdDialogs.ConnectRequest? request = null;
+        LabIdEndpoint? endpoint = null;
+        LabP2pPipe? p2p = null;
+        LabViewerProfile? selected = null;
+        string? password = null;
+        string route = "ID / LAN / direct TLS";
+        _connecting = true;
+        using var lookup = new CancellationTokenSource();
+        _idLookup = lookup;
+        try
+        {
+            request = reuseLast ? _lastIdRequest :
+                LabIdDialogs.PromptViewer(this, SelectedProfile?.ServerSha256,
+                    SelectedProfile?.AuthMode == "Certificate");
+            if (request is null || lookup.IsCancellationRequested) return;
+            _lastIdRequest = request;
+            _idSession = true;
+            UpdateProfileControls();
+            string? expectedPin = null;
+            if (!request.Password)
+            {
+                selected = SelectedProfile;
+                if (selected is null || LabIdDirectory.IdFromPin(selected.ServerSha256) != request.Id)
+                    throw new AuthenticationException(
+                        "Select a saved paired Server identity matching this ID, or choose password TLS.");
+                expectedPin = selected.ServerSha256;
+            }
+            lookup.CancelAfter(TimeSpan.FromSeconds(15));
+            if (request.TryLan)
+            {
+                _status.Text = "Searching local LAN for signed Server ID...";
+                try
+                {
+                    endpoint = await LabLanDiscovery.FindAsync(request.Id, expectedPin,
+                        request.Password || selected?.AuthMode == "Password", lookup.Token);
+                }
+                catch (Exception ex) when (ex is System.Net.Sockets.SocketException or
+                    System.Net.NetworkInformation.NetworkInformationException)
+                { endpoint = null; }
+            }
+            if (endpoint is null)
+            {
+                if (string.IsNullOrEmpty(request.Directory))
+                    throw new IOException("Server ID not found on the local IPv4 LAN. Check its discovery setting and firewall.");
+                route = "ID / Directory / direct TLS";
+                _status.Text = "Resolving signed Server ID via HTTPS directory...";
+                using var directory = new LabIdDirectoryClient(request.Directory);
+                endpoint = await directory.ResolveAsync(request.Id, expectedPin, lookup.Token);
+            }
+            lookup.Token.ThrowIfCancellationRequested();
+            lookup.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (request.P2p && route == "ID / Directory / direct TLS" && !endpoint.ExternalP2p)
+                throw new IOException("This Server has not enabled external P2P, or its P2P engine is missing.");
+            if (request.Password)
+            {
+                if (endpoint.PasswordPort == 0)
+                    throw new AuthenticationException("Server has not enabled password TLS.");
+                password = LabViewerPasswordDialogs.PromptPassword(this);
+                if (password is null || lookup.IsCancellationRequested) return;
+            }
+            else
+            {
+                selected = selected!.Copy();
+                selected.Host = endpoint.Address;
+                selected.Port = selected.AuthMode == "Password" ? endpoint.PasswordPort : endpoint.Port;
+                if (selected.Port == 0)
+                    throw new AuthenticationException("Server has not enabled the selected authentication method.");
+            }
+            if (request.P2p && route == "ID / Directory / direct TLS")
+            {
+                bool passwordMode = request.Password || selected?.AuthMode == "Password";
+                if (passwordMode && !request.Password)
+                {
+                    password = LabViewerPasswordDialogs.PromptPassword(this);
+                    if (password is null || lookup.IsCancellationRequested) return;
+                }
+                if (request.Password && !LabViewerQuickPasswordDialog.ConfirmFirstUse(
+                    this, endpoint.Address, endpoint.PasswordPort, endpoint.Pin))
+                    throw new AuthenticationException("Server identity not approved. Password was NOT sent.");
+                using var signing = passwordMode ? LabP2pConnect.CreateViewerIdentity() :
+                    LabCertificates.LoadPrivateCertificate(selected!.ClientCertificateThumbprint);
+                route = "ID / External P2P / direct TLS";
+                _status.Text = "Negotiating direct external P2P; approve the request on the Server (no relay)...";
+                p2p = await LabP2pConnect.ConnectAsync(request.Directory, request.Stun,
+                    request.Id, endpoint.Pin, signing, passwordMode, lookup.Token);
+            }
+        }
+        catch (Exception ex)
+        {
+            p2p?.Dispose();
+            if (!IsDisposed) _status.Text = "ID connection failed: " + ex.Message;
+            return;
+        }
+        finally
+        {
+            _idLookup = null;
+            _connecting = false;
+            if (!IsDisposed) UpdateProfileControls();
+        }
+        if (IsDisposed || lookup.IsCancellationRequested || request is null || endpoint is null)
+        { p2p?.Dispose(); return; }
+        if (request.Password)
+            await ConnectAsync(new LabQuickPasswordRequest(endpoint.Address,
+                endpoint.PasswordPort, password!), directoryPin: endpoint.Pin, idRoute: route,
+                externalTransport: p2p);
+        else
+            await ConnectAsync(resolvedProfile: selected, directoryPin: endpoint.Pin, idRoute: route,
+                externalTransport: p2p, suppliedPassword: password);
+    }
+#endif
+
+    private async Task ConnectAsync(LabQuickPasswordRequest? quick = null,
+        LabViewerProfile? resolvedProfile = null, string? directoryPin = null,
+        string? idRoute = null, Stream? externalTransport = null, string? suppliedPassword = null)
+    {
+        if (_connecting || _connected || _tcp is not null || _externalTransport is not null)
+        { externalTransport?.Dispose(); return; }
+        _externalTransport = externalTransport;
+        _idSession = directoryPin is not null;
+        _connectionRoute = _idSession ? idRoute ?? "ID / direct TLS" : "IP / direct TLS";
         _connecting = true;
         try
         {
@@ -869,29 +1013,40 @@ private LabViewerProfile? SelectedProfile =>
             {
                 if (!LabWire.ValidPassword(quick.Password))
                     throw new InvalidDataException("Enter a valid Server password (6..128 printable characters).");
-                var existing = _profileStore.FindPasswordEndpoint(quick.Host, quick.Port);
-                firstUse = existing is null;
+                // P2P already confirmed the full directory pin with the local operator.
+                // Never persist or reuse a NAT endpoint as a direct-IP password profile.
+                var existing = externalTransport is null ?
+                    _profileStore.FindPasswordEndpoint(quick.Host, quick.Port) : null;
+                firstUse = existing is null && externalTransport is null;
+                if (existing is not null && directoryPin is not null &&
+                    !string.Equals(existing.ServerSha256, directoryPin, StringComparison.OrdinalIgnoreCase))
+                    throw new AuthenticationException("ID endpoint conflicts with the saved Server identity.");
                 profile = existing ?? new LabViewerProfile {
                     Id = Guid.NewGuid().ToString("N"),
                     Name = ("Password " + quick.Host)[..Math.Min(80, 9 + quick.Host.Length)],
                     Host = quick.Host, Port = quick.Port,
                     AuthMode = "Password", ClientCertificateThumbprint = "",
-                    ServerSha256 = ""
+                    ServerSha256 = externalTransport is null ? "" :
+                        directoryPin ?? throw new AuthenticationException("Missing P2P identity pin.")
                 };
                 loginPassword = quick.Password;
             }
             else
             {
-                var selected = SelectedProfile ?? throw new InvalidOperationException(
+                var selected = resolvedProfile ?? SelectedProfile ?? throw new InvalidOperationException(
                     "Select or pair a saved server before connecting.");
-                // Editing a saved endpoint never disables pinned certificate verification.
-                var host = _host.Text.Trim();
-                var port = (int)_port.Value;
-                profile = (host != selected.Host || port != selected.Port)
-                    ? _profileStore.Edit(selected.Id, selected.Name, host, port)
-                    : selected;
+                // A resolved endpoint is transient. Never rewrite the user's original IP profile.
+                if (resolvedProfile is not null) profile = resolvedProfile;
+                else
+                {
+                    var host = _host.Text.Trim();
+                    var port = (int)_port.Value;
+                    profile = (host != selected.Host || port != selected.Port)
+                        ? _profileStore.Edit(selected.Id, selected.Name, host, port)
+                        : selected;
+                }
                 loginPassword = profile.AuthMode == "Password" ?
-                    LabViewerPasswordDialogs.PromptPassword(this) : null;
+                    suppliedPassword ?? LabViewerPasswordDialogs.PromptPassword(this) : null;
                 if (profile.AuthMode == "Password" && loginPassword is null) return;
             }
             _status.Text = $"Authenticating TLS: {profile.Name}...";
@@ -905,6 +1060,9 @@ private LabViewerProfile? SelectedProfile =>
                 // operator compares SHA-256 on the actual Server computer.
                 string presentedSha = await LabQuickPasswordTrust.ProbeServerIdentityAsync(
                     profile.Host, profile.Port, CancellationToken.None);
+                if (directoryPin is not null &&
+                    !string.Equals(presentedSha, directoryPin, StringComparison.OrdinalIgnoreCase))
+                    throw new AuthenticationException("Resolved ID and TLS certificate disagree. Password was NOT sent.");
                 _status.Text = "Verify Server identity before sending password.";
                 firstUseApproved = LabViewerQuickPasswordDialog.ConfirmFirstUse(
                     this, profile.Host, profile.Port, presentedSha);
@@ -918,6 +1076,9 @@ private LabViewerProfile? SelectedProfile =>
                 throw new AuthenticationException("First-use trust is not available in Lab.");
 #endif
             }
+            if (directoryPin is not null &&
+                !string.Equals(profile.ServerSha256, directoryPin, StringComparison.OrdinalIgnoreCase))
+                throw new AuthenticationException("ID endpoint did not match the trusted Server pin.");
             string? observedServerPin = null;
             using var clientCert = passwordMode ? null :
                 LabCertificates.LoadPrivateCertificate(profile.ClientCertificateThumbprint);
@@ -928,11 +1089,17 @@ private LabViewerProfile? SelectedProfile =>
 
             _stop = new CancellationTokenSource();
             var token = _stop.Token;
-            _tcp = new TcpClient();
-            _tcp.NoDelay = true;
-            await _tcp.ConnectAsync(profile.Host, profile.Port, token)
-                      .AsTask().WaitAsync(TimeSpan.FromSeconds(12), token);
-            _tls = new SslStream(_tcp.GetStream(), leaveInnerStreamOpen: false);
+            Stream transport;
+            if (externalTransport is null)
+            {
+                _tcp = new TcpClient();
+                _tcp.NoDelay = true;
+                await _tcp.ConnectAsync(profile.Host, profile.Port, token)
+                          .AsTask().WaitAsync(TimeSpan.FromSeconds(12), token);
+                transport = _tcp.GetStream();
+            }
+            else transport = externalTransport;
+            _tls = new SslStream(transport, leaveInnerStreamOpen: false);
             var options = new SslClientAuthenticationOptions
             {
                 TargetHost = "localhost", // exact DER pin, not DNS-based PKI trust
@@ -1005,7 +1172,7 @@ private LabViewerProfile? SelectedProfile =>
             _reconnectTimer.Stop();
             if (_options.FullScreen) SetFullScreen(true);
             _status.Text = $"Connected to {profile.Name} ({_role}), desktop {_desktopWidth}x{_desktopHeight}. " +
-                           "Secure desktop/UAC not supported.";
+                _connectionRoute + " (no relay). Secure desktop/UAC not supported.";
             // JPEG decode runs off UI thread; only final bitmap swap uses UI.
             var activeStream = _tls;
             _ = Task.Run(() => ReadFramesAsync(activeStream, token), token);
@@ -1014,7 +1181,7 @@ private LabViewerProfile? SelectedProfile =>
         {
             Disconnect();
             _status.Text = "Connection failed: " + ex.Message;
-            if (_reconnectAttempts > 0 && _reconnectAttempts < 3 &&
+            if (!_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
                 _options.MayAutoReconnect(SelectedProfile?.AuthMode == "Certificate", _manualDisconnect))
             {
                 _reconnectAttempts++;
@@ -1022,6 +1189,11 @@ private LabViewerProfile? SelectedProfile =>
             }
         }
         finally {
+            if (!_connected && _externalTransport is not null)
+            {
+                _externalTransport.Dispose();
+                _externalTransport = null;
+            }
             _connecting = false;
             UpdateProfileControls();
         }
@@ -1098,7 +1270,7 @@ private LabViewerProfile? SelectedProfile =>
                             {
 #if TJRA_STANDALONE_PREVIEW
                                 _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
-                                               $"{_desktopWidth}x{_desktopHeight} | TLS Preview";
+                                               $"{_desktopWidth}x{_desktopHeight} | {_connectionRoute} | no relay";
 #else
                                 _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
                                                $"{_desktopWidth}x{_desktopHeight} | LAB ONLY";
@@ -1133,7 +1305,7 @@ private LabViewerProfile? SelectedProfile =>
                         // An old reader must never close a newly connected session.
                         if (ReferenceEquals(_tls, stream))
                         {
-                            bool retry = _options.MayAutoReconnect(
+                            bool retry = !_idSession && _options.MayAutoReconnect(
                                 SelectedProfile?.AuthMode == "Certificate", _manualDisconnect);
                             Disconnect();
                             if (retry && _reconnectAttempts < 3)
@@ -1257,6 +1429,9 @@ private LabViewerProfile? SelectedProfile =>
 
     private void Disconnect()
     {
+#if TJRA_STANDALONE_PREVIEW
+        _idLookup?.Cancel();
+#endif
         _connected = false;
         _activeProfile = null;
         _reconnectTimer.Stop();
@@ -1267,6 +1442,8 @@ private LabViewerProfile? SelectedProfile =>
         _managerExpectedFile = null;
         _stop?.Cancel();
         _tcp?.Dispose();
+        _externalTransport?.Dispose();
+        _externalTransport = null;
         _tls?.Dispose();
         _tcp = null;
         _tls = null;

@@ -120,6 +120,9 @@ internal sealed class LabServerForm : Form
     private readonly Button _start = new() { Text = "Start (interactive session)" };
     private readonly Button _stopButton = new() { Text = "Stop", Enabled = false };
     private readonly Button _clientsButton = new() { Text = "Access & transfers", AutoSize = true };
+#if TJRA_STANDALONE_PREVIEW
+    private readonly Button _idAccessButton = new() { Text = "Server ID...", AutoSize = true };
+#endif
     private readonly object _guard = new();
     private readonly HashSet<Guid> _sessions = new();
     private Guid? _controller;
@@ -163,6 +166,18 @@ internal sealed class LabServerForm : Form
         controls.Controls.Add(_start);
         controls.Controls.Add(_stopButton);
         controls.Controls.Add(_clientsButton);
+#if TJRA_STANDALONE_PREVIEW
+        controls.Controls.Add(_idAccessButton);
+        _idAccessButton.Click += (_, _) => {
+            try {
+                LabIdDialogs.ConfigureServer(this, LabCertificates.Hash(_serverCert));
+                Log("ID access settings checked. Stop/start Server to apply changes.");
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or
+                UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+            { MessageBox.Show(this, ex.Message, "ID access settings", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        };
+#endif
         Controls.Add(_events);
         Controls.Add(_summary);
         Controls.Add(controls);
@@ -401,6 +416,10 @@ internal sealed class LabServerForm : Form
                 $"Controller {(_controller is null ? "none" : "1")}  |  " +
                 $"Desktop {_desktop.Width} x {_desktop.Height}";
 #if TJRA_STANDALONE_PREVIEW
+            _summary.Text += Environment.NewLine + "Server ID: " +
+                LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert)));
+#endif
+#if TJRA_STANDALONE_PREVIEW
             _tray?.Update(new ServerTraySnapshot(_running && _listener is not null,
                                                   _sessions.Count,
                                                   _controller is not null,
@@ -463,6 +482,51 @@ internal sealed class LabServerForm : Form
             _ = Task.Run(() => AcceptLoop(certListener, frames, false, token), token);
             if (_passwordListener is { } passListener)
                 _ = Task.Run(() => AcceptLoop(passListener, frames, true, token), token);
+#if TJRA_STANDALONE_PREVIEW
+            // Registration is opt-in and only runs while the interactive listener is active.
+            // Optional LAN discovery adds a subnet-scoped UDP responder, not a firewall rule.
+            try
+            {
+                var idSettings = LabIdDialogs.LoadServer();
+                bool externalP2p = idSettings.Enabled && idSettings.P2pEnabled &&
+                    !IPAddress.IsLoopback(_address) && LabP2pPipe.IsAvailable;
+                if (externalP2p) LabP2pPipe.ValidateStun(idSettings.StunServer);
+                if (idSettings.LanEnabled)
+                    _ = Task.Run(() => LabLanDiscovery.RunAsync(_serverCert, _address,
+                        _settings.Port, passwordEnabled ? _settings.Port + 1 : 0,
+                        message => { if (!token.IsCancellationRequested) Log(message); }, token), token);
+                if (idSettings.Enabled && !IPAddress.IsLoopback(_address))
+                {
+                    _ = Task.Run(async () => {
+                        using var directory = new LabIdDirectoryClient(idSettings.DirectoryUrl);
+                        await directory.PublishAsync(_serverCert, idSettings.AdvertisedAddress,
+                            _settings.Port, passwordEnabled ? _settings.Port + 1 : 0, message => {
+                                if (!token.IsCancellationRequested) Log(message);
+                            }, token, externalP2p: externalP2p);
+                    }, token);
+                }
+                else if (idSettings.Enabled)
+                    Log("ID registration skipped: listener is loopback-only.");
+                if (idSettings.Enabled && idSettings.P2pEnabled && !IPAddress.IsLoopback(_address))
+                {
+                    if (!LabP2pPipe.IsAvailable)
+                        Log("External P2P unavailable: verified sidecar not installed.");
+                    else
+                    {
+                        string stun = LabP2pPipe.ValidateStun(idSettings.StunServer);
+                        _ = Task.Run(() => LabP2pConnect.PollAsync(idSettings.DirectoryUrl, stun,
+                            _serverCert, ApproveExternalP2pAsync,
+                            (pipe, offer, stop) => HandleStreamAsync(pipe, "External P2P / " + offer.ViewerPin,
+                                "external-p2p", frames, offer.Password, stop, offer.ViewerPin),
+                            Log, token), token);
+                        Log("External direct P2P enabled (local approval required, relay disabled).");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or
+                UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+            { Log("ID registration disabled: " + ex.GetType().Name + ". Direct IP remains available."); }
+#endif
         }
         catch (Exception ex)
         {
@@ -470,6 +534,55 @@ internal sealed class LabServerForm : Form
             StopServer();
         }
     }
+
+#if TJRA_STANDALONE_PREVIEW
+    private int _externalPrompt;
+    private async Task<bool> ApproveExternalP2pAsync(LabP2pSignal offer, CancellationToken stop)
+    {
+        if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
+            (offer.Password ? !_passwordAccess.Current().Enabled :
+                _clientRoster.GetAuthorized(offer.ViewerPin) is null)) return false;
+        if (Interlocked.CompareExchange(ref _externalPrompt, 1, 0) != 0) return false;
+        var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (IsDisposed || stop.IsCancellationRequested ||
+                        !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                    { reply.TrySetResult(false); return; }
+                    using var prompt = new Form { Text = "External P2P connection request",
+                        StartPosition = FormStartPosition.CenterParent, Width = 620, Height = 250,
+                        MinimizeBox = false, MaximizeBox = false };
+                    var description = new Label { Dock = DockStyle.Fill, Padding = new Padding(16),
+                        Text = "An external Viewer requests direct remote access.\n" +
+                            "Viewer SHA-256: " + offer.ViewerPin + "\n" +
+                            "Authentication: " + (offer.Password ? "Password TLS" : "Paired certificate") +
+                            "\nOnly approve an expected request. Existing TLS and access permissions still apply." };
+                    var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48,
+                        FlowDirection = FlowDirection.RightToLeft };
+                    var allow = new Button { Text = "Allow once", AutoSize = true, DialogResult = DialogResult.Yes };
+                    var deny = new Button { Text = "Reject", AutoSize = true, DialogResult = DialogResult.No };
+                    bar.Controls.Add(deny); bar.Controls.Add(allow); prompt.Controls.Add(description); prompt.Controls.Add(bar);
+                    prompt.CancelButton = deny;
+                    using var timer = new System.Windows.Forms.Timer { Interval = 250 };
+                    timer.Tick += (_, _) => { if (stop.IsCancellationRequested) prompt.Close(); };
+                    timer.Start();
+                    reply.TrySetResult(prompt.ShowDialog(this) == DialogResult.Yes && !stop.IsCancellationRequested);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                { reply.TrySetResult(false); }
+                finally { Interlocked.Exchange(ref _externalPrompt, 0); }
+            }));
+        }
+        catch (InvalidOperationException)
+        { Interlocked.Exchange(ref _externalPrompt, 0); return false; }
+        try { return await reply.Task.WaitAsync(stop).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return false; }
+    }
+#endif
 
     private void StopServer()
     {
@@ -526,13 +639,23 @@ internal sealed class LabServerForm : Form
     private async Task HandleClientAsync(TcpClient tcp, LabSharedFrameStore frames,
                                          bool passwordMode, CancellationToken shutdown)
     {
+        using (tcp)
+            await HandleStreamAsync(tcp.GetStream(), tcp.Client.RemoteEndPoint?.ToString() ?? "unknown",
+                (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown",
+                frames, passwordMode, shutdown);
+    }
+
+    private async Task HandleStreamAsync(Stream transport, string peer, string rateKey,
+        LabSharedFrameStore frames, bool passwordMode, CancellationToken shutdown,
+        string? expectedViewerPin = null)
+    {
         Guid session = Guid.NewGuid();
         bool registered = false;
         LabRole role = LabRole.ViewOnly;
         bool handshakePermit = false;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         var token = lifetime.Token;
-        using (tcp)
+        using (transport)
         {
             try
             {
@@ -540,7 +663,7 @@ internal sealed class LabServerForm : Form
                 handshakePermit = await _handshakeLimit.WaitAsync(
                     TimeSpan.FromSeconds(2), token);
                 if (!handshakePermit) return;
-                using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+                using var tls = new SslStream(transport, leaveInnerStreamOpen: false);
                 var tlsOptions = new SslServerAuthenticationOptions
                 {
                     ServerCertificate = _serverCert,
@@ -557,11 +680,13 @@ internal sealed class LabServerForm : Form
                 X509Certificate? remoteCert = passwordMode ? null : tls.RemoteCertificate ??
                     throw new AuthenticationException("Missing Viewer certificate.");
                 string clientPin = passwordMode ? "" : LabCertificates.Hash(remoteCert!);
+                if (!passwordMode && expectedViewerPin is not null && clientPin != expectedViewerPin)
+                    throw new AuthenticationException("P2P and TLS Viewer identities differ.");
                 string passwordVerifier = "";
                 bool mayControl;
                 if (passwordMode)
                 {
-                    string peerIp = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
+                    string peerIp = rateKey;
                     if (!_passwordLimiter.MayAttempt(peerIp) || !_passwordAccess.Current().Enabled)
                         throw new AuthenticationException("Password access temporarily unavailable.");
                     var login = await LabWire.ReadAsync(tls, token, LabWire.MaxPasswordPacketBytes)
@@ -647,7 +772,7 @@ internal sealed class LabServerForm : Form
                 var shareStore = new LabRemoteFileStore(sharePolicy.Root);
                 // Only the active controller may request an on-device approved file transfer.
                 using var transfers = new LabServerTransferSession(this, tls, writeMutex,
-                    tcp.Client.RemoteEndPoint?.ToString() ?? "unknown",
+                    peer,
                     () => {
                         bool allowed;
                         lock (_guard)
@@ -663,10 +788,10 @@ internal sealed class LabServerForm : Form
                         // FileComplete and retain an unfinished temporary file.
                         Log("File download failed: " + failure.Message);
                         try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
-                        tcp.Dispose();
+                        transport.Dispose();
                     }, shareStore, sharePolicy);
                 var clipboard = new LabServerClipboardSession(this, tls, writeMutex,
-                    tcp.Client.RemoteEndPoint?.ToString() ?? "unknown",
+                    peer,
                     () => {
                         bool permitted;
                         lock (_guard)
@@ -679,7 +804,7 @@ internal sealed class LabServerForm : Form
 #endif
                     });
                 var fileBrowser = new LabServerRemoteFiles(this, tls, writeMutex,
-                    tcp.Client.RemoteEndPoint?.ToString() ?? "unknown",
+                    peer,
                     () => {
                         bool permitted;
                         lock (_guard) permitted = _running && _controller == session &&
@@ -700,7 +825,7 @@ internal sealed class LabServerForm : Form
                         Log("Desktop capture or client authorization ended: " +
                             task.Exception?.GetBaseException().Message);
                     try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
-                    tcp.Dispose(); // Unblock the read loop.
+                    transport.Dispose(); // Unblock the read loop.
                 }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
                 long lastRefreshAt = 0; // per-viewer refresh throttling

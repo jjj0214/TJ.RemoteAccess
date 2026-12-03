@@ -68,6 +68,7 @@ Source: "{#RepoRoot}\out\compact-publish\Setup\*"; DestDir: "{app}\Setup"; Flags
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}\Licenses"; Flags: ignoreversion
 Source: "{#RepoRoot}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\Licenses"; Flags: ignoreversion
 Source: "{#RepoRoot}\out\compact-dist\source.zip"; DestDir: "{app}\GPL-Source"; Flags: ignoreversion
+Source: "{#RepoRoot}\out\compact-dist\p2p-dependencies.zip"; DestDir: "{app}\GPL-Source"; Flags: ignoreversion
 Source: "{#RepoRoot}\out\compact-dist\runtime-provenance.json"; DestDir: "{app}\Licenses"; Flags: ignoreversion
 
 [Icons]

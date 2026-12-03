@@ -131,6 +131,72 @@ foreach ($app in @('Server','Viewer','Setup')) {
         throw "$app publish targeted wrong .NET framework."
     }
 }
+Write-Host '[P2P] Resolve, test, vendor and build the direct-only carrier...'
+# Never run go mod tidy in the tracked checkout. The exact dependency graph,
+# checksums and vendored source/third-party licenses accompany the package.
+$p2pBuild = Join-Path $root 'out\compact-p2p-build'
+if (Test-Path -LiteralPath $p2pBuild) { Remove-Item -LiteralPath $p2pBuild -Recurse -Force }
+[IO.Directory]::CreateDirectory($p2pBuild) | Out-Null
+foreach ($name in @('go.mod','p2p_sidecar.go','p2p_transport_probe_test.go')) {
+    $file = Join-Path $PSScriptRoot $name
+    Require-File $file
+    Copy-Item -LiteralPath $file -Destination $p2pBuild
+}
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'go.sum')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'go.sum') -Destination $p2pBuild
+}
+$p2pExe = Join-Path $p2pBuild 'TJ.RemoteAccess.P2p.exe'
+$p2pSources = Join-Path $dist 'p2p-dependencies.zip'
+$priorGo = @{}
+foreach ($name in @('GOOS','GOARCH','CGO_ENABLED','GOWORK','GOPROXY','GOSUMDB','GONOSUMDB','GOPRIVATE','GONOPROXY','GOFLAGS','GOINSECURE','GOENV')) {
+    $priorGo[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+}
+Push-Location -LiteralPath $p2pBuild
+try {
+    $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+    $env:GOWORK = 'off'; $env:GOPROXY = 'https://proxy.golang.org'
+    $env:GOSUMDB = 'sum.golang.org'; $env:GONOSUMDB = ''; $env:GOPRIVATE = ''
+    $env:GONOPROXY = ''; $env:GOFLAGS = ''; $env:GOINSECURE = ''; $env:GOENV = 'off'
+    Run-Checked 'Resolve Pion module graph' 'go' @('mod','tidy')
+    Run-Checked 'Verify Go module checksums' 'go' @('mod','verify')
+    Run-Checked 'Vendor complete P2P dependencies' 'go' @('mod','vendor')
+    Run-Checked 'Test actual P2P carrier (local ICE only)' 'go' @('test','-mod=vendor','-count=3','-timeout=120s','.')
+    Run-Checked 'Build direct-only P2P executable' 'go' @('build','-mod=vendor','-trimpath','-buildvcs=false','-o',$p2pExe,'.')
+    Require-File $p2pExe
+    Require-File (Join-Path $p2pBuild 'go.sum')
+    $p2pTestProject = Join-Path $root 'tests\TJ.RemoteAccess.P2p.Tests.csproj'
+    $p2pTestResults = Join-Path $root 'out\test-results'
+    Require-File $p2pTestProject
+    Run-Checked 'Actual P2P subprocess + HTTPS rendezvous + STUN + pinned TLS integration' 'dotnet' @(
+        'test', $p2pTestProject, '-c', 'Release', '--nologo',
+        '-p:TargetFramework=net10.0', "-p:P2pCarrierPath=$p2pExe",
+        '--logger', 'trx;LogFileName=compact-p2p.trx', '--results-directory', $p2pTestResults)
+    Require-File (Join-Path $p2pTestResults 'compact-p2p.trx')
+    [xml]$p2pTestReport = Get-Content -LiteralPath (Join-Path $p2pTestResults 'compact-p2p.trx') -Raw
+    $p2pCounters = $p2pTestReport.TestRun.ResultSummary.Counters
+    if ([int]$p2pCounters.total -lt 2 -or [int]$p2pCounters.passed -ne [int]$p2pCounters.total) {
+        throw 'Real P2P integration did not execute and pass all expected tests.'
+    }
+    $modules = & go list -mod=vendor -m -json
+    if ($LASTEXITCODE -ne 0) { throw 'P2P module identity query failed.' }
+    [IO.File]::WriteAllLines((Join-Path $p2pBuild 'module-identity.json'),[string[]]$modules)
+    $buildInfo = & go version -m $p2pExe
+    if ($LASTEXITCODE -ne 0) { throw 'P2P binary module provenance missing.' }
+    [IO.File]::WriteAllLines((Join-Path $p2pBuild 'binary-build-info.txt'),[string[]]$buildInfo)
+    foreach ($app in @('Server','Viewer')) {
+        Copy-Item -LiteralPath $p2pExe -Destination (Join-Path $stage $app)
+    }
+    $p2pSha256 = Get-TJRemoteAccessFileSha256 -LiteralPath $p2pExe
+    Remove-Item -LiteralPath $p2pExe
+    if (Test-Path -LiteralPath $p2pSources) { Remove-Item -LiteralPath $p2pSources -Force }
+    [IO.Compression.ZipFile]::CreateFromDirectory($p2pBuild,$p2pSources)
+    Require-File $p2pSources
+} finally {
+    Pop-Location
+    foreach ($name in $priorGo.Keys) {
+        [Environment]::SetEnvironmentVariable($name,$priorGo[$name],'Process')
+    }
+}
 Write-Host '[2/7] Resolve SHA-512-authenticated Microsoft Core + Desktop Runtime ZIPs...'
 $metadataUrl = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json'
 $metadata = Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 60
@@ -246,6 +312,9 @@ $provenanceData = [ordered]@{
     appHostSearch = 'AppRelative'
     appHostRelativeDotNet = '../Runtime'
     nativeInstaller = 'Inno Setup 6'
+    p2pCarrier = 'Pion WebRTC direct-only ICE/DTLS/SCTP'
+    p2pCarrierSha256 = $p2pSha256
+    p2pDependenciesSha256 = Get-TJRemoteAccessFileSha256 -LiteralPath $p2pSources
 }
 [IO.File]::WriteAllText($provenance,
     ($provenanceData | ConvertTo-Json -Depth 5),

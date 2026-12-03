@@ -10,6 +10,7 @@ on:
       - feature/chatgpt-compact-native-verify
       - feature/chatgpt-product-ux-m3
       - feature/chatgpt-tightvnc-parity
+      - feature/chatgpt-id-relay-connection
     paths:
       - 'src/**'
       - 'tests/**'
@@ -40,6 +41,12 @@ jobs:
           dotnet-version: |
             9.0.x
             10.0.x
+
+      - name: Install Go toolchain for direct P2P carrier
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
 
       - name: Compile previous Preview baseline
         shell: pwsh
@@ -133,8 +140,8 @@ jobs:
           }
           Run-Installer @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
             "/DIR=$installed",'/COMPONENTS=viewer,setup,runtime',"/LOG=$(Join-Path $logs 'viewer.log')")
-          foreach ($file in @('Viewer\TJ.RemoteAccess.Viewer.exe','Setup\TJ.RemoteAccess.Setup.exe',
-            'Runtime\dotnet.exe','GPL-Source\source.zip')) {
+          foreach ($file in @('Viewer\TJ.RemoteAccess.Viewer.exe','Viewer\TJ.RemoteAccess.P2p.exe','Setup\TJ.RemoteAccess.Setup.exe',
+            'Runtime\dotnet.exe','GPL-Source\source.zip','GPL-Source\p2p-dependencies.zip')) {
             if (-not (Test-Path -LiteralPath (Join-Path $installed $file) -PathType Leaf)) {
               throw "Viewer-only installation missing $file"
             }
@@ -157,6 +164,13 @@ jobs:
             "/DIR=$installed",'/COMPONENTS=server,viewer,setup,runtime',"/LOG=$(Join-Path $logs 'update.log')")
           if (-not (Test-Path (Join-Path $installed 'Server\TJ.RemoteAccess.Server.exe'))) {
             throw 'Upgrade did not install Server'
+          }
+          $engineA = Join-Path $installed 'Server\TJ.RemoteAccess.P2p.exe'
+          $engineB = Join-Path $installed 'Viewer\TJ.RemoteAccess.P2p.exe'
+          if (-not (Test-Path -LiteralPath $engineA -PathType Leaf) -or
+              (Get-FileHash -LiteralPath $engineA -Algorithm SHA256).Hash -ne
+              (Get-FileHash -LiteralPath $engineB -Algorithm SHA256).Hash) {
+            throw 'Installed Server and Viewer P2P engine mismatch'
           }
           $serverConfig = Join-Path $settings 'server.json'
           if (-not (Test-Path -LiteralPath $serverConfig -PathType Leaf)) {
@@ -244,6 +258,7 @@ jobs:
             out/compact-dist/compact-size-report.json
             out/compact-dist/runtime-provenance.json
             out/compact-dist/source.zip
+            out/compact-dist/p2p-dependencies.zip
           if-no-files-found: error
           retention-days: 14
 

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <DefineConstants>$(DefineConstants);TJRA_TEST</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <Compile Include="lab_id_directory_tests.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabIdDirectory.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabP2pSignaling.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabIdDirectoryProgram.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabLanDiscovery.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabCertificates.cs" />
+  </ItemGroup>
+</Project>

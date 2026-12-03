@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <!-- Legacy SDK 9 compilation is a development check only. Production publish uses .NET 10 LTS. -->
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>TJ.RemoteAccess.Directory</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="LabIdDirectory.cs" />
+    <Compile Include="LabP2pSignaling.cs" />
+    <Compile Include="LabIdDirectoryProgram.cs" />
+  </ItemGroup>
+  <Target Name="RequireSupportedDirectoryRuntime" BeforeTargets="Publish" Condition="'$(TargetFramework)' != 'net10.0'">
+    <Error Text="ID Directory deployment requires .NET 10 LTS. Publish with -p:TargetFramework=net10.0." />
+  </Target>
+</Project>

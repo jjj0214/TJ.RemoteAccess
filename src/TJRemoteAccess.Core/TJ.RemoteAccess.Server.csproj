@@ -16,6 +16,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="LabProtocol.cs" />
+    <Compile Include="LabIdDirectory.cs" />
+    <Compile Include="LabP2pSignaling.cs" />
+    <Compile Include="LabP2pTransport.cs" />
+    <Compile Include="LabLanDiscovery.cs" />
+    <Compile Include="LabIdDialogs.cs" />
     <Compile Include="LabClipboardWire.cs" />
     <Compile Include="LabClipboardConsent.cs" />
     <Compile Include="LabServerClipboardSession.cs" />

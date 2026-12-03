@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace TJ.RemoteAccess.Lab;
+
+internal static class LabIdDialogs
+{
+    private static string ServerSettingsPath => Path.Combine(LabCertificates.ConfigDirectory,
+        "id-server.json");
+    private static string ViewerSettingsPath => Path.Combine(LabCertificates.ConfigDirectory,
+        "id-viewer.json");
+
+    internal static LabIdAccessSettings LoadServer()
+    {
+        if (!File.Exists(ServerSettingsPath)) return new();
+        var settings = LabCertificates.LoadSettings<LabIdAccessSettings>(ServerSettingsPath);
+        if (settings.Enabled)
+        {
+            LabIdDirectory.DirectoryUri(settings.DirectoryUrl);
+            if (!string.IsNullOrWhiteSpace(settings.AdvertisedAddress))
+                LabIdDirectory.NormalizeAddress(settings.AdvertisedAddress);
+        }
+        if (settings.P2pEnabled)
+        {
+            if (!settings.Enabled) throw new InvalidDataException("External P2P requires an HTTPS directory.");
+            LabP2pPipe.ValidateStun(settings.StunServer);
+        }
+        return settings;
+    }
+
+    internal static void ConfigureServer(IWin32Window owner, string pin)
+    {
+        var existing = LoadServer();
+        using var dialog = NewDialog("Server ID access (direct TLS)");
+        var enabled = new CheckBox { Text = "HTTPS directory",
+            Checked = existing.Enabled, AutoSize = true };
+        var lan = new CheckBox { Text = "LAN discovery (IPv4)",
+            Checked = existing.LanEnabled, AutoSize = true };
+        var modes = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true };
+        modes.Controls.Add(lan);
+        modes.Controls.Add(enabled);
+        var p2p = new CheckBox { Text = "External P2P (no relay)", Checked = existing.P2pEnabled, AutoSize = true };
+        modes.Controls.Add(p2p);
+        var stun = new TextBox { Text = existing.StunServer, Dock = DockStyle.Fill,
+            PlaceholderText = "stun:your-approved-host:3478" };
+        var id = new TextBox { ReadOnly = true, Dock = DockStyle.Fill,
+            Text = LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(pin)) };
+        var copyId = new Button { Text = "Copy ID", Dock = DockStyle.Fill };
+        var copyPin = new Button { Text = "Copy SHA-256", Dock = DockStyle.Fill };
+        var idBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
+        idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
+        idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+        idBar.Controls.Add(id, 0, 0);
+        idBar.Controls.Add(copyId, 1, 0);
+        idBar.Controls.Add(copyPin, 2, 0);
+        copyId.Click += (_, _) => CopyText(owner, id.Text);
+        copyPin.Click += (_, _) => CopyText(owner, pin);
+        var directory = new TextBox { Text = existing.DirectoryUrl, Dock = DockStyle.Fill,
+            PlaceholderText = "https://directory.example.com" };
+        var address = new TextBox { Text = existing.AdvertisedAddress, Dock = DockStyle.Fill,
+            PlaceholderText = "Optional reachable LAN/public IP" };
+        var table = NewTable();
+        Row(table, "Server identity", idBar, 0);
+        Row(table, "HTTPS directory", directory, 1);
+        Row(table, "Advertised IP", address, 2);
+        Row(table, "Discovery", modes, 3);
+        Row(table, "Approved STUN", stun, 4);
+        AddNote(table, "External P2P needs an HTTPS directory and an approved STUN server. " +
+            "Each incoming external request needs local approval plus existing TLS authentication. " +
+            "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
+            "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
+            "Stop/start Server after saving.");
+        AddButtons(dialog, table, "Save");
+        if (dialog.ShowDialog(owner) != DialogResult.OK) return;
+        var url = directory.Text.Trim();
+        var host = address.Text.Trim();
+        if (enabled.Checked)
+        {
+            url = LabIdDirectory.DirectoryUri(url).AbsoluteUri;
+            if (host.Length > 0) host = LabIdDirectory.NormalizeAddress(host);
+        }
+        if (p2p.Checked)
+        {
+            if (!enabled.Checked) throw new InvalidDataException("Enable HTTPS directory for external P2P.");
+            LabP2pPipe.ValidateStun(stun.Text.Trim());
+        }
+        if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
+            "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
+            "to the approved network/directory. Remote authentication still requires the configured TLS certificate or password.",
+            "Enable ID discovery", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        LabCertificates.WriteSettings(ServerSettingsPath,
+            new LabIdAccessSettings(enabled.Checked, url, host, lan.Checked,
+                p2p.Checked, stun.Text.Trim()));
+    }
+
+    internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
+        bool P2p, string Stun);
+
+    internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode)
+    {
+        string lastDirectory = "";
+        bool tryLan = false, external = true;
+        string stunServer = "";
+        if (File.Exists(ViewerSettingsPath))
+        {
+            try {
+                var saved = LabCertificates.LoadSettings<LabIdAccessSettings>(ViewerSettingsPath);
+                lastDirectory = saved.DirectoryUrl;
+                tryLan = saved.LanEnabled;
+                external = saved.P2pEnabled || string.IsNullOrWhiteSpace(lastDirectory);
+                stunServer = saved.StunServer;
+            }
+            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { }
+        }
+        using var dialog = NewDialog("Connect by Server ID");
+        var directory = new TextBox { Text = lastDirectory, Dock = DockStyle.Fill,
+            PlaceholderText = "Optional: https://directory.example.com" };
+        var id = new TextBox { Dock = DockStyle.Fill,
+            Text = selectedPin is null ? "" :
+                LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(selectedPin)) };
+        var method = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList,
+            Dock = DockStyle.Fill };
+        method.Items.Add("Saved paired identity");
+        method.Items.Add("Password TLS (verify Server fingerprint)");
+        method.SelectedIndex = certificateMode ? 0 : 1;
+        var lan = new CheckBox { Text = "Search local LAN before HTTPS directory",
+            Checked = tryLan, AutoSize = true };
+        var externalBox = new CheckBox { Text = "External direct P2P (no relay)", Checked = external, AutoSize = true };
+        var stun = new TextBox { Text = stunServer, Dock = DockStyle.Fill,
+            PlaceholderText = "stun:your-approved-host:3478" };
+        var modes = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true };
+        modes.Controls.Add(externalBox); modes.Controls.Add(lan);
+        var table = NewTable();
+        Row(table, "HTTPS directory", directory, 0);
+        Row(table, "Server ID", id, 1);
+        Row(table, "Authentication", method, 2);
+        Row(table, "Connection mode", modes, 3);
+        Row(table, "Approved STUN", stun, 4);
+        AddNote(table, "For external access, select P2P and enter the same HTTPS directory and an approved STUN endpoint. " +
+            "If LAN is selected it is attempted first. P2P requests require approval on the Server. " +
+            "No relay fallback or router changes. Uncheck P2P only when you explicitly want ordinary IP lookup/TLS.");
+        AddButtons(dialog, table, "Resolve & connect");
+        if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
+        string url = directory.Text.Trim();
+        if (url.Length != 0) url = LabIdDirectory.DirectoryUri(url).AbsoluteUri;
+        if (url.Length == 0 && (!lan.Checked || externalBox.Checked))
+            throw new InvalidDataException("External P2P needs HTTPS directory; LAN-only needs LAN discovery.");
+        if (externalBox.Checked) LabP2pPipe.ValidateStun(stun.Text.Trim());
+        string normalized = LabIdDirectory.NormalizeId(id.Text);
+        LabCertificates.WriteSettings(ViewerSettingsPath,
+            new LabIdAccessSettings(false, url, LanEnabled: lan.Checked,
+                P2pEnabled: externalBox.Checked, StunServer: stun.Text.Trim()));
+        return new(url, normalized, method.SelectedIndex == 1, lan.Checked,
+            externalBox.Checked, stun.Text.Trim());
+    }
+
+    private static void CopyText(IWin32Window owner, string text)
+    {
+        try { Clipboard.SetText(text); }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            MessageBox.Show(owner, "Clipboard is busy. Select the ID text and copy again.",
+                "Server identity", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+    }
+
+    private static Form NewDialog(string title) => new() {
+        Text = title, Width = 960, Height = 520, MinimumSize = new Size(850, 480),
+        AutoScaleMode = AutoScaleMode.Dpi, Font = new Font("Segoe UI", 10f),
+        StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false
+    };
+
+    private static TableLayoutPanel NewTable()
+    {
+        var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16),
+            ColumnCount = 2, RowCount = 7 };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int i = 0; i < 5; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        return table;
+    }
+
+    private static void Row(TableLayoutPanel table, string label, Control value, int index)
+    {
+        table.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, index);
+        table.Controls.Add(value, 1, index);
+    }
+
+    private static void AddNote(TableLayoutPanel table, string note)
+    {
+        var label = new Label { Text = note, Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(65, 75, 95) };
+        table.Controls.Add(label, 0, 5);
+        table.SetColumnSpan(label, 2);
+    }
+
+    private static void AddButtons(Form dialog, TableLayoutPanel table, string title)
+    {
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.RightToLeft };
+        var ok = new Button { Text = title, AutoSize = true, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        bar.Controls.Add(ok);
+        bar.Controls.Add(cancel);
+        table.Controls.Add(bar, 0, 6);
+        table.SetColumnSpan(bar, 2);
+        dialog.Controls.Add(table);
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+    }
+}
