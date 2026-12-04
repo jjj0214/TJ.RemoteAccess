@@ -15,6 +15,7 @@ internal static class LabLanDiscovery
 {
     internal const int Port = 15546;
     private const string Marker = "TJRA-LAN-v1";
+    private const string InteractiveMarker = "TJRA-LAN-INTERACTIVE-v1";
     private const int QueryLength = 11 + 1 + 32 + 1 + 32;
     internal const int MaxReplyBytes = 4096;
 
@@ -71,6 +72,75 @@ internal static class LabLanDiscovery
         return result.Take(16).ToArray();
     }
 
+    // A short-lived discovery grant is bound to both actual TCP endpoints
+    // and the Viewer TLS identity. It never grants desktop access.
+    internal sealed class InteractiveTickets
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<(IPAddress Local, IPAddress Peer, string Pin), long> _tickets = new();
+        private const int Capacity = 128;
+        private const long LifetimeMs = 15000;
+        private void Prune(long now)
+        {
+            foreach (var key in _tickets.Where(x => x.Value <= now).Select(x => x.Key).ToArray())
+                _tickets.Remove(key);
+        }
+        internal bool Issue(IPAddress local, IPAddress peer, string pin, long now)
+        {
+            if (!ValidPin(pin)) return false;
+            lock (_gate)
+            {
+                Prune(now);
+                var key = (local, peer, pin);
+                if (!_tickets.ContainsKey(key) && _tickets.Count >= Capacity) return false;
+                _tickets[key] = now + LifetimeMs;
+                return true;
+            }
+        }
+        internal bool HasPending(IPAddress local, IPAddress peer, long now)
+        {
+            lock (_gate)
+            {
+                Prune(now);
+                return _tickets.Keys.Any(k => k.Local.Equals(local) && k.Peer.Equals(peer));
+            }
+        }
+        internal bool Consume(IPAddress local, IPAddress peer, string pin, long now)
+        {
+            lock (_gate)
+            {
+                Prune(now);
+                return _tickets.Remove((local, peer, pin));
+            }
+        }
+    }
+
+    private static bool ValidPin(string? value) => value is { Length: 64 } &&
+        value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
+
+    internal static byte[] CreateInteractiveQuery(string id, string nonce, string viewerPin)
+    {
+        if (!LabIdDirectory.IsChallenge(nonce) || !ValidPin(viewerPin))
+            throw new InvalidDataException("Invalid LAN interactive discovery identity.");
+        return Encoding.ASCII.GetBytes(InteractiveMarker + "\n" + LabIdDirectory.NormalizeId(id) +
+            "\n" + nonce + "\n" + viewerPin);
+    }
+
+    internal static bool TryParseInteractiveQuery(byte[] bytes, string id, out string nonce, out string pin)
+    {
+        nonce = pin = "";
+        if (bytes.Length != InteractiveMarker.Length + 1 + 32 + 1 + 32 + 1 + 64 ||
+            bytes.Any(b => b > 127)) return false;
+        string[] parts = Encoding.ASCII.GetString(bytes).Split('\n');
+        if (parts.Length != 4 || parts[0] != InteractiveMarker || parts[1] != id ||
+            !LabIdDirectory.IsChallenge(parts[2]) || !ValidPin(parts[3])) return false;
+        nonce = parts[2]; pin = parts[3]; return true;
+    }
+
+    // Bind the signed discovery response to the exact Viewer identity.
+    internal static string InteractiveChallenge(string nonce, string pin) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(InteractiveMarker + "\n" + nonce + "\n" + pin)))[..32];
+
     internal static byte[] CreateQuery(string id, string nonce)
     {
         if (!LabIdDirectory.IsChallenge(nonce)) throw new InvalidDataException("Invalid discovery nonce.");
@@ -103,7 +173,8 @@ internal static class LabLanDiscovery
 
     internal static async Task RunAsync(X509Certificate2 cert, IPAddress bind,
         int certPort, int passwordPort, Action<string> status, CancellationToken stop,
-        int discoveryPort = Port, Action<int>? ready = null)
+        int discoveryPort = Port, Action<int>? ready = null,
+        int interactivePort = 0, InteractiveTickets? tickets = null)
     {
         if (bind.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(bind))
         {
@@ -129,7 +200,14 @@ internal static class LabLanDiscovery
             while (!stop.IsCancellationRequested)
             {
                 var packet = await socket.ReceiveAsync(stop).ConfigureAwait(false);
-                if (!TryParseQuery(packet.Buffer, id, out string nonce)) continue;
+                bool interactive = false;
+                string viewerPin = "";
+                if (!TryParseQuery(packet.Buffer, id, out string nonce))
+                {
+                    if (interactivePort == 0 || tickets is null ||
+                        !TryParseInteractiveQuery(packet.Buffer, id, out nonce, out viewerPin)) continue;
+                    interactive = true;
+                }
                 long now = Environment.TickCount64;
                 if (now >= refreshAt)
                 {
@@ -142,7 +220,11 @@ internal static class LabLanDiscovery
                 try
                 {
                     var lease = LabIdDirectory.CreateLease(cert, subnet.Local.ToString(),
-                        certPort, passwordPort, DateTimeOffset.UtcNow, nonce);
+                        interactive ? interactivePort : certPort, interactive ? 0 : passwordPort,
+                        DateTimeOffset.UtcNow, interactive ? InteractiveChallenge(nonce, viewerPin) : nonce,
+                        lanInteractive: interactive);
+                    if (interactive && !tickets!.Issue(subnet.Local, packet.RemoteEndPoint.Address,
+                        viewerPin, now)) continue;
                     byte[] reply = JsonSerializer.SerializeToUtf8Bytes(lease);
                     if (reply.Length > MaxReplyBytes) continue;
                     using var response = new UdpClient(new IPEndPoint(subnet.Local, 0));
@@ -161,23 +243,27 @@ internal static class LabLanDiscovery
     }
 
     internal static Task<LabIdEndpoint?> FindAsync(string id, string? expectedPin,
-        bool password, CancellationToken stop)
+        bool password, CancellationToken stop, string? interactiveViewerPin = null)
     {
         var subnets = GetSubnets();
         return FindOnTargetsAsync(id, expectedPin, password, subnets,
-            subnets.Select(s => new IPEndPoint(s.Broadcast, Port)).ToArray(), stop);
+            subnets.Select(s => new IPEndPoint(s.Broadcast, Port)).ToArray(), stop, interactiveViewerPin);
     }
 
     // A separately injected unicast destination is used only by the socket
     // integration test. The product always uses its own subnet broadcasts.
     internal static async Task<LabIdEndpoint?> FindOnTargetsAsync(string id,
         string? expectedPin, bool password, Subnet[] subnets, IPEndPoint[] targets,
-        CancellationToken stop)
+        CancellationToken stop, string? interactiveViewerPin = null)
     {
         id = LabIdDirectory.NormalizeId(id);
         if (subnets.Length == 0 || targets.Length == 0) return null;
         string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        byte[] request = CreateQuery(id, nonce);
+        if (interactiveViewerPin is not null && (expectedPin is null || password))
+            throw new InvalidDataException("LAN interactive discovery requires a verified Server pin.");
+        byte[] request = interactiveViewerPin is null ? CreateQuery(id, nonce) :
+            CreateInteractiveQuery(id, nonce, interactiveViewerPin);
+        string challenge = interactiveViewerPin is null ? nonce : InteractiveChallenge(nonce, interactiveViewerPin);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(2));
         using var socket = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
@@ -198,7 +284,8 @@ internal static class LabLanDiscovery
                 try
                 {
                     var endpoint = ValidateReply(packet.Buffer, packet.RemoteEndPoint.Address,
-                        id, expectedPin, nonce, DateTimeOffset.UtcNow);
+                        id, expectedPin, challenge, DateTimeOffset.UtcNow);
+                    if (endpoint.LanInteractive != (interactiveViewerPin is not null)) continue;
                     if (!password || endpoint.PasswordPort != 0) return endpoint;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or CryptographicException or

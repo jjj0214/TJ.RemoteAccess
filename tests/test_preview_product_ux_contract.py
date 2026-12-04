@@ -38,7 +38,7 @@ class PreviewProductUXContracts(unittest.TestCase):
         self.assertIn('"Password / quick access..."', access)
         self.assertIn("LabPasswordAccess.NeedsListenerRestart", server)
         self.assertNotIn('_menu.Items.Add("Password access..."', tray)
-        # 0.5.6 adds a local convenience entry, but retains the same password policy dialog.
+        # 0.5.7 adds a local convenience entry, but retains the same password policy dialog.
         self.assertIn('controls.Controls.Add(_passwordButton)', server)
         self.assertIn('_passwordButton.Click += (_, _) => ShowPasswordAccess();', server)
 

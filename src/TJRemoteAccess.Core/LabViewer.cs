@@ -324,6 +324,8 @@ internal sealed class LabViewerForm : Form
         session.DropDownItems.Add("Connection &info...", null, (_, _) => ShowConnectionInfo());
 #if TJRA_STANDALONE_PREVIEW
         session.DropDownItems.Add("Connect by Server &ID...", null, async (_, _) => await ConnectByIdAsync());
+        session.DropDownItems.Add("Copy connection diagnostics", null, (_, _) =>
+            LabIdDialogs.CopyText(this, _status.Text));
 #endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
         session.DropDownItems.Add("&New connection...", null, (_, _) => {
@@ -934,7 +936,7 @@ private LabViewerProfile? SelectedProfile =>
         if (_connecting || _connected || _tcp is not null) return;
         LabIdDialogs.ConnectRequest? request = null;
         LabIdEndpoint? endpoint = null;
-        LabP2pPipe? p2p = null;
+        Stream? p2p = null;
         X509Certificate2? interactiveIdentity = null;
         LabViewerProfile? selected = null;
         string? password = null;
@@ -964,7 +966,7 @@ private LabViewerProfile? SelectedProfile =>
                 expectedPin = selected.ServerSha256;
             }
             lookup.CancelAfter(TimeSpan.FromSeconds(15));
-            if (request.TryLan)
+            if (request.TryLan && !request.Interactive)
             {
                 phase = "LAN discovery";
                 _status.Text = "Searching local LAN for signed Server ID...";
@@ -990,13 +992,47 @@ private LabViewerProfile? SelectedProfile =>
             lookup.Token.ThrowIfCancellationRequested();
             phase = "Server capability and identity";
             lookup.CancelAfter(Timeout.InfiniteTimeSpan);
-            if (request.P2p && route == "ID / Directory / direct TLS" && !endpoint.ExternalP2p)
-                throw new IOException("This Server has not enabled external P2P, or its P2P engine is missing.");
             if (request.Interactive)
             {
-                if (!request.P2p || route != "ID / Directory / direct TLS" || !endpoint.Interactive)
-                    throw new AuthenticationException("This Server/Directory does not support approval-or-password ID access. Update both sides.");
+                if (route != "ID / Directory / direct TLS")
+                    throw new AuthenticationException("Interactive ID access requires a verified Directory identity.");
                 interactiveIdentity = LabP2pConnect.CreateViewerIdentity(interactive: true);
+                if (request.TryLan)
+                {
+                    phase = "Signed local LAN discovery";
+                    _status.Text = "Checking the local subnet for this exact Server identity...";
+                    LabIdEndpoint? local = null;
+                    try
+                    {
+                        local = await LabLanDiscovery.FindAsync(request.Id, endpoint.Pin, false,
+                            lookup.Token, LabP2pWire.Pin(interactiveIdentity));
+                    }
+                    catch (Exception ex) when (ex is SocketException or System.Net.NetworkInformation.NetworkInformationException)
+                    { _status.Text = "LAN discovery unavailable; trying external direct P2P."; }
+                    if (local is not null)
+                    {
+                        phase = "LAN direct TCP connection";
+                        _status.Text = "Verified same-subnet Server found; connecting directly...";
+                        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                        try
+                        {
+                            socket.NoDelay = true;
+                            using var lanDeadline = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
+                            lanDeadline.CancelAfter(TimeSpan.FromSeconds(3));
+                            await socket.ConnectAsync(System.Net.IPAddress.Parse(local.Address), local.Port, lanDeadline.Token);
+                            lookup.Token.ThrowIfCancellationRequested();
+                            p2p = new NetworkStream(socket, ownsSocket: true);
+                            endpoint = local;
+                            route = "ID / LAN / direct TLS";
+                        }
+                        catch (Exception ex) when (!lookup.IsCancellationRequested &&
+                            (ex is SocketException or OperationCanceledException or IOException))
+                        { socket.Dispose(); _status.Text = "LAN TCP unavailable; trying external direct P2P."; }
+                        catch { socket.Dispose(); throw; }
+                    }
+                }
+                if (p2p is null && (!request.P2p || !endpoint.ExternalP2p || !endpoint.Interactive))
+                    throw new AuthenticationException("No authorized LAN route and this Server does not support external approval/password P2P.");
                 selected = new LabViewerProfile {
                     Id = Guid.NewGuid().ToString("N"), Name = "ID " + LabIdDirectory.DisplayId(request.Id),
                     Host = endpoint.Address, Port = endpoint.Port, AuthMode = "Certificate",
@@ -1018,8 +1054,10 @@ private LabViewerProfile? SelectedProfile =>
                 if (selected.Port == 0)
                     throw new AuthenticationException("Server has not enabled the selected authentication method.");
             }
-            if (request.P2p && route == "ID / Directory / direct TLS")
+            if (p2p is null && request.P2p && route == "ID / Directory / direct TLS")
             {
+                if (!endpoint.ExternalP2p)
+                    throw new IOException("This Server has not enabled external P2P, or its P2P engine is missing.");
                 bool passwordMode = request.Password || selected?.AuthMode == "Password";
                 if (passwordMode && !request.Password)
                 {
@@ -1036,9 +1074,13 @@ private LabViewerProfile? SelectedProfile =>
                 _status.Text = request.Interactive ?
                     "Negotiating encrypted direct P2P (up to 75 seconds). Approval/password appears AFTER a direct connection is ready. Cancel connection to stop." :
                     "Negotiating direct external P2P; approve the request on the Server (no relay)...";
+                IProgress<string> progress = new Progress<string>(stage => {
+                    if (!IsDisposed && ReferenceEquals(_idLookup, lookup) && !lookup.IsCancellationRequested)
+                        _status.Text = "Direct P2P: " + stage;
+                });
                 p2p = await LabP2pConnect.ConnectAsync(request.Directory, request.Stun,
                     request.Id, endpoint.Pin, interactiveIdentity ?? signing!, passwordMode, lookup.Token,
-                    interactive: request.Interactive);
+                    interactive: request.Interactive, progress: progress.Report);
             }
         }
         catch (Exception ex)
@@ -1096,7 +1138,7 @@ private LabViewerProfile? SelectedProfile =>
             if (interactiveIdentity is not null)
             {
                 if (externalTransport is null || directoryPin is null || resolvedProfile is null)
-                    throw new AuthenticationException("Interactive identity is limited to resolved external P2P.");
+                    throw new AuthenticationException("Interactive identity requires a verified direct ID transport.");
                 profile = resolvedProfile;
                 loginPassword = null;
             }

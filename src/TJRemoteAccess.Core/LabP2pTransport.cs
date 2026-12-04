@@ -193,7 +193,8 @@ internal static class LabP2pConnect
 
     internal static async Task<LabP2pPipe> ConnectAsync(string directory, string stun,
         string id, string serverPin, X509Certificate2 viewer, bool password,
-        CancellationToken token, HttpMessageHandler? testHandler = null, bool interactive = false)
+        CancellationToken token, HttpMessageHandler? testHandler = null, bool interactive = false,
+        Action<string>? progress = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(75));
@@ -203,12 +204,17 @@ internal static class LabP2pConnect
         var pipe = new LabP2pPipe();
         using var kill = stop.Register(pipe.Dispose);
         using var client = new LabP2pDirectoryClient(directory, testHandler);
+        string phase = "STUN / local ICE candidate gathering";
+        void Report(string next) { phase = next; progress?.Invoke(next); }
         try
         {
+            Report(phase);
             string offer = await pipe.CreateOffer(stun, stop).ConfigureAwait(false);
             if (interactive) offer = LabP2pWire.RestrictInteractiveSdp(offer);
+            Report("Directory offer submission");
             await client.SendAsync(LabP2pWire.Sign(viewer, "offer", session, id,
                 viewerPin, password, offer, DateTimeOffset.UtcNow, interactive), stop).ConfigureAwait(false);
+            Report("Waiting for Server answer");
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), stop).ConfigureAwait(false);
@@ -221,17 +227,21 @@ internal static class LabP2pConnect
                     reply.Kind is not ("answer" or "reject"))
                     throw new CryptographicException("Rendezvous reply identity mismatch.");
                 if (reply.Kind == "reject") throw new IOException("Server rejected external connection.");
+                Report("Direct ICE connectivity / data channel");
                 await pipe.ApplyAnswer(interactive ? LabP2pWire.RestrictInteractiveSdp(reply.Sdp) : reply.Sdp,
                     stop).ConfigureAwait(false);
                 stop.ThrowIfCancellationRequested();
+                Report("Direct channel ready; starting TLS");
                 return pipe;
             }
         }
         catch (Exception ex) when (deadline.IsCancellationRequested && !token.IsCancellationRequested)
         {
             pipe.Dispose();
-            throw new TimeoutException("Direct P2P connection timed out. Check STUN/UDP access and Server approval; relay is disabled.", ex);
+            throw new TimeoutException("Direct P2P timeout at " + phase + ". Check STUN/UDP access and network isolation; relay is disabled.", ex);
         }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        { pipe.Dispose(); throw new IOException("P2P failed at " + phase + ": " + ex.Message, ex); }
         catch { pipe.Dispose(); throw; }
     }
 
@@ -278,6 +288,8 @@ internal static class LabP2pConnect
 
         async Task Handle(LabP2pSignal offer)
         {
+            string phase = "Request received";
+            void Report(string next) { phase = next; log("P2P: " + next); }
             try
             {
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -286,8 +298,10 @@ internal static class LabP2pConnect
                 if (remaining <= TimeSpan.Zero) return;
                 limit.CancelAfter(remaining < TimeSpan.FromSeconds(65) ?
                     remaining : TimeSpan.FromSeconds(65));
+                Report("Request received; checking admission policy");
                 if (!await approve(offer,limit.Token).ConfigureAwait(false))
                 {
+                    Report("Request rejected by admission policy");
                     await client.SendAsync(LabP2pWire.Sign(server,"reject",offer.Session,id,
                         offer.ViewerPin,offer.Password,"",DateTimeOffset.UtcNow,offer.Interactive),limit.Token).ConfigureAwait(false);
                     return;
@@ -296,19 +310,24 @@ internal static class LabP2pConnect
                 using var pipe = new LabP2pPipe();
                 using (limit.Token.Register(pipe.Dispose))
                 {
+                    Report("STUN / local ICE candidate gathering");
                     string answer = await pipe.CreateAnswer(offer.Interactive ?
                         LabP2pWire.RestrictInteractiveSdp(offer.Sdp) : offer.Sdp, stun, limit.Token).ConfigureAwait(false);
                     if (offer.Interactive) answer = LabP2pWire.RestrictInteractiveSdp(answer);
+                    Report("Directory answer submission");
                     await client.SendAsync(LabP2pWire.Sign(server,"answer",offer.Session,id,
                         offer.ViewerPin,offer.Password,answer,DateTimeOffset.UtcNow,offer.Interactive),limit.Token).ConfigureAwait(false);
+                    Report("Direct ICE connectivity / data channel");
                     await pipe.WaitReady(limit.Token).ConfigureAwait(false);
                     limit.Token.ThrowIfCancellationRequested();
                 }
+                Report("Direct channel ready; starting TLS and session authentication");
                 using var close = stop.Register(pipe.Dispose);
                 await accept(pipe,offer,stop).ConfigureAwait(false);
             }
             catch (Exception ex) when (!stop.IsCancellationRequested)
-            { log("P2P connection ended: " + ex.GetType().Name); }
+            { log("P2P connection ended at " + phase + ": " +
+                (ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name)); }
             catch (Exception) when (stop.IsCancellationRequested) { }
             finally { gate.Release(); }
         }

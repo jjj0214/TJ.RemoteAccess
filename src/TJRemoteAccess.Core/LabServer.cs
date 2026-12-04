@@ -123,9 +123,11 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
     private readonly Button _idAccessButton = new() { Text = "Server ID...", AutoSize = true };
     private readonly Button _copyServerId = new() { Text = "Copy ID", AutoSize = true };
+    private readonly Button _copyDiagnostics = new() { Text = "Copy diagnostics", AutoSize = true };
     private readonly Button _passwordButton = new() { Text = "Password access...", AutoSize = true };
     private string _directoryState = "Stopped";
     private string _p2pState = "Stopped";
+    private TcpListener? _lanInteractiveListener;
 #endif
     private readonly object _guard = new();
     private readonly HashSet<Guid> _sessions = new();
@@ -175,6 +177,10 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
         controls.Controls.Add(_idAccessButton);
         controls.Controls.Add(_copyServerId);
+        controls.Controls.Add(_copyDiagnostics);
+        _copyDiagnostics.Click += (_, _) => LabIdDialogs.CopyText(this,
+            "TJ.RemoteAccess Server diagnostics (review before sharing)" + Environment.NewLine +
+            _summary.Text + Environment.NewLine + _events.Text);
         controls.Controls.Add(_passwordButton);
         _copyServerId.Click += (_, _) =>
             LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))));
@@ -539,9 +545,33 @@ internal sealed class LabServerForm : Form
                 UpdateSummary();
                 if (externalP2p) LabP2pPipe.ValidateStun(idSettings.StunServer);
                 if (idSettings.LanEnabled)
+                {
+                    int lanPort = 0;
+                    LabLanDiscovery.InteractiveTickets? tickets = null;
+                    if (idSettings.Enabled && idSettings.LanInteractiveEnabled &&
+                        _address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(_address))
+                    {
+                        try
+                        {
+                            if (_settings.Port > 65533) throw new InvalidOperationException("LAN port unavailable.");
+                            var listener = new TcpListener(_address, _settings.Port + 2);
+                            listener.Server.ExclusiveAddressUse = true;
+                            listener.Start(backlog: 4);
+                            _lanInteractiveListener = listener;
+                            lanPort = _settings.Port + 2;
+                            tickets = new LabLanDiscovery.InteractiveTickets();
+                            var grants = tickets;
+                            _ = Task.Run(() => AcceptLanInteractiveAsync(listener, frames, grants, token), token);
+                            Log("LAN approval access enabled (same subnet, discovery ticket and TLS required), TCP " + lanPort);
+                        }
+                        catch (Exception ex) when (ex is SocketException or InvalidOperationException)
+                        { Log("LAN approval access unavailable: " + ex.GetType().Name + "; external P2P unchanged."); }
+                    }
                     _ = Task.Run(() => LabLanDiscovery.RunAsync(_serverCert, _address,
                         _settings.Port, passwordEnabled ? _settings.Port + 1 : 0,
-                        message => { if (!token.IsCancellationRequested) Log(message); }, token), token);
+                        message => { if (!token.IsCancellationRequested) Log(message); }, token,
+                        interactivePort: lanPort, tickets: tickets), token);
+                }
                 if (idSettings.Enabled && !IPAddress.IsLoopback(_address))
                 {
                     _ = Task.Run(async () => {
@@ -589,18 +619,20 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
     private int _externalPrompt;
     private long _lastInteractiveRequest;
+    private bool AllowInteractiveNegotiation(CancellationToken stop)
+    {
+        if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
+            Volatile.Read(ref _externalPrompt) != 0) return false;
+        long now = Environment.TickCount64;
+        long previous = Interlocked.Read(ref _lastInteractiveRequest);
+        if (previous != 0 && now - previous < 5000) return false;
+        return Interlocked.CompareExchange(ref _lastInteractiveRequest, now, previous) == previous;
+    }
+
     private async Task<bool> ApproveExternalP2pAsync(LabP2pSignal offer, CancellationToken stop)
     {
         if (offer.Interactive)
-        {
-            // Signed offer admits ONLY a bounded TLS negotiation, never desktop access.
-            if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
-                Volatile.Read(ref _externalPrompt) != 0) return false;
-            long now = Environment.TickCount64;
-            long previous = Interlocked.Read(ref _lastInteractiveRequest);
-            if (previous != 0 && now - previous < 5000) return false;
-            return Interlocked.CompareExchange(ref _lastInteractiveRequest, now, previous) == previous;
-        }
+            return AllowInteractiveNegotiation(stop); // TLS negotiation only, not desktop admission.
         if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
             (offer.Password ? !_passwordAccess.Current().Enabled :
                 _clientRoster.GetAuthorized(offer.ViewerPin) is null)) return false;
@@ -715,6 +747,8 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
         _directoryState = "Stopped";
         _p2pState = "Stopped";
+        _lanInteractiveListener?.Stop();
+        _lanInteractiveListener = null;
 #endif
         _listener?.Stop();
         _passwordListener?.Stop();
@@ -754,6 +788,51 @@ internal sealed class LabServerForm : Form
         }
     }
 
+#if TJRA_STANDALONE_PREVIEW
+    private async Task AcceptLanInteractiveAsync(TcpListener listener, LabSharedFrameStore frames,
+        LabLanDiscovery.InteractiveTickets tickets, CancellationToken token)
+    {
+        var gate = new SemaphoreSlim(3, 3);
+        while (!token.IsCancellationRequested)
+        {
+            TcpClient? tcp = null;
+            try
+            {
+                tcp = await listener.AcceptTcpClientAsync(token);
+                if (tcp.Client.LocalEndPoint is not IPEndPoint local ||
+                    tcp.Client.RemoteEndPoint is not IPEndPoint remote ||
+                    !LabLanDiscovery.GetSubnets(local.Address).Any(s => s.Contains(remote.Address)) ||
+                    !tickets.HasPending(local.Address, remote.Address, Environment.TickCount64))
+                { tcp.Dispose(); continue; }
+                tcp.NoDelay = true;
+                if (!gate.Wait(0)) { tcp.Dispose(); continue; }
+                var accepted = tcp;
+                tcp = null;
+                _ = HandleLan(accepted, local, remote);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || token.IsCancellationRequested)
+            { tcp?.Dispose(); break; }
+            catch (Exception ex)
+            { tcp?.Dispose(); Log("LAN accept failed: " + ex.GetType().Name); }
+        }
+        async Task HandleLan(TcpClient tcp, IPEndPoint local, IPEndPoint remote)
+        {
+            try
+            {
+                using (tcp)
+                    await HandleStreamAsync(tcp.GetStream(), "LAN / " + remote, "interactive-lan",
+                        frames, false, token, interactiveMode: true,
+                        consumeLanTicket: pin => tickets.Consume(local.Address, remote.Address, pin,
+                            Environment.TickCount64));
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            { Log("LAN connection ended: " + ex.GetType().Name); }
+            catch (Exception) when (token.IsCancellationRequested) { }
+            finally { gate.Release(); }
+        }
+    }
+#endif
+
     private async Task HandleClientAsync(TcpClient tcp, LabSharedFrameStore frames,
                                          bool passwordMode, CancellationToken shutdown)
     {
@@ -765,7 +844,8 @@ internal sealed class LabServerForm : Form
 
     private async Task HandleStreamAsync(Stream transport, string peer, string rateKey,
         LabSharedFrameStore frames, bool passwordMode, CancellationToken shutdown,
-        string? expectedViewerPin = null, bool interactiveMode = false)
+        string? expectedViewerPin = null, bool interactiveMode = false,
+        Func<string, bool>? consumeLanTicket = null)
     {
         Guid session = Guid.NewGuid();
         bool registered = false;
@@ -782,8 +862,23 @@ internal sealed class LabServerForm : Form
                     TimeSpan.FromSeconds(2), token);
                 if (!handshakePermit) return;
                 using var tls = new SslStream(transport, leaveInnerStreamOpen: false);
-                if (interactiveMode && (passwordMode || expectedViewerPin is null))
-                    throw new AuthenticationException("Interactive authentication requires signed P2P identity.");
+                if (interactiveMode && (passwordMode || (expectedViewerPin is null) == (consumeLanTicket is null)))
+                    throw new AuthenticationException("Interactive authentication requires exactly one verified admission path.");
+                if (!interactiveMode && consumeLanTicket is not null)
+                    throw new AuthenticationException("LAN ticket outside interactive admission.");
+                string? lanPin = null;
+                bool ValidateInteractive(X509Certificate? cert)
+                {
+                    if (consumeLanTicket is null)
+                        return LabCertificates.ValidatePinned(cert, expectedViewerPin!, LabCertificates.ClientEku);
+                    if (cert is null) return false;
+                    string pin = LabCertificates.Hash(cert);
+                    if (!LabCertificates.ValidatePinned(cert, pin, LabCertificates.ClientEku)) return false;
+                    if (lanPin is not null) return lanPin == pin;
+                    if (!consumeLanTicket(pin)) return false;
+                    lanPin = pin;
+                    return true;
+                }
                 var tlsOptions = new SslServerAuthenticationOptions
                 {
                     ServerCertificate = _serverCert,
@@ -791,7 +886,7 @@ internal sealed class LabServerForm : Form
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, cert, _, _) =>
-                        interactiveMode ? LabCertificates.ValidatePinned(cert, expectedViewerPin!, LabCertificates.ClientEku) :
+                        interactiveMode ? ValidateInteractive(cert) :
                         passwordMode || _clientRoster.IsCertificateAllowed(cert)
                 };
                 await tls.AuthenticateAsServerAsync(tlsOptions, token)
@@ -803,6 +898,11 @@ internal sealed class LabServerForm : Form
                 string clientPin = passwordMode ? "" : LabCertificates.Hash(remoteCert!);
                 if (!passwordMode && expectedViewerPin is not null && clientPin != expectedViewerPin)
                     throw new AuthenticationException("P2P and TLS Viewer identities differ.");
+#if TJRA_STANDALONE_PREVIEW
+                if (consumeLanTicket is not null && (lanPin != clientPin || !AllowInteractiveNegotiation(token)))
+                    throw new AuthenticationException("LAN admission ticket or request limit rejected.");
+                if (interactiveMode) Log((consumeLanTicket is null ? "P2P" : "LAN") + " TLS authenticated; awaiting local approval or password.");
+#endif
                 string passwordVerifier = "";
                 bool mayControl;
                 bool approvedSession = false;
@@ -825,7 +925,8 @@ internal sealed class LabServerForm : Form
                     passwordMode = !approvedSession;
                     passwordVerifier = admission.Grant.PasswordVerifier ?? "";
                     mayControl = admission.Grant.Role == LabRole.Controller;
-                    Log((approvedSession ? "External request approved locally: " : "External password authenticated: ") + clientPin);
+                    Log((consumeLanTicket is null ? "External P2P" : "LAN") +
+                        (approvedSession ? " request approved locally: " : " password authenticated: ") + clientPin);
 #else
                     throw new AuthenticationException("Interactive mode is unavailable.");
 #endif

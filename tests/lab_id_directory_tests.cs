@@ -254,6 +254,133 @@ public class LabIdDirectoryTests
     }
 
     [Fact]
+    public void InteractiveLanDiscoveryBindsModeServerViewerNonceAndPort()
+    {
+        using var cert = TestServerCertificate();
+        string pin = LabCertificates.Hash(cert), id = LabIdDirectory.IdFromPin(pin);
+        string viewerPin = new string('A', 64), otherPin = new string('B', 64);
+        string nonce = new string('C', 32);
+        var query = LabLanDiscovery.CreateInteractiveQuery(id, nonce, viewerPin);
+        Assert.True(LabLanDiscovery.TryParseInteractiveQuery(query, id, out var parsedNonce, out var parsedPin));
+        Assert.Equal(nonce, parsedNonce);
+        Assert.Equal(viewerPin, parsedPin);
+        Assert.False(LabLanDiscovery.TryParseQuery(query, id, out _));
+        Assert.False(LabLanDiscovery.TryParseInteractiveQuery(
+            LabLanDiscovery.CreateQuery(id, nonce), id, out _, out _));
+        Assert.False(LabLanDiscovery.TryParseInteractiveQuery(query.Concat(new byte[] { 0 }).ToArray(), id, out _, out _));
+        string challenge = LabLanDiscovery.InteractiveChallenge(nonce, viewerPin);
+        var now = DateTimeOffset.UtcNow;
+        var ip = IPAddress.Parse("192.168.1.20");
+        var lease = LabIdDirectory.CreateLease(cert, ip.ToString(), 15546, 0, now, challenge, lanInteractive: true);
+        var reply = JsonSerializer.SerializeToUtf8Bytes(lease);
+        Assert.True(LabLanDiscovery.ValidateReply(reply, ip, id, pin, challenge, now).LanInteractive);
+        Assert.Throws<InvalidDataException>(() => LabLanDiscovery.ValidateReply(reply, ip, id, pin,
+            LabLanDiscovery.InteractiveChallenge(nonce, otherPin), now));
+        Assert.Throws<CryptographicException>(() => LabLanDiscovery.ValidateReply(
+            JsonSerializer.SerializeToUtf8Bytes(lease with { LanInteractive = false }), ip, id, pin, challenge, now));
+        Assert.Throws<CryptographicException>(() => LabLanDiscovery.ValidateReply(
+            JsonSerializer.SerializeToUtf8Bytes(lease with { Port = 15547 }), ip, id, pin, challenge, now));
+        Assert.Throws<InvalidDataException>(() => new LabIdLeaseStore().Register(lease, now));
+        Assert.Throws<InvalidDataException>(() =>
+            LabIdDirectory.CreateLease(cert, ip.ToString(), 15546, 0, now, lanInteractive: true));
+    }
+
+    [Fact]
+    public void LanTicketRequiresExactEndpointsPinIsOneUseAndExpires()
+    {
+        var tickets = new LabLanDiscovery.InteractiveTickets();
+        var local = IPAddress.Parse("192.168.1.20");
+        var peer = IPAddress.Parse("192.168.1.21");
+        var other = IPAddress.Parse("192.168.1.22");
+        string pin = new string('A', 64);
+        Assert.False(tickets.Issue(local, peer, "invalid", 0));
+        Assert.True(tickets.Issue(local, peer, pin, 100));
+        Assert.True(tickets.HasPending(local, peer, 101));
+        Assert.False(tickets.HasPending(local, other, 101));
+        Assert.False(tickets.Consume(other, peer, pin, 101));
+        Assert.False(tickets.Consume(local, other, pin, 101));
+        Assert.False(tickets.Consume(local, peer, new string('B', 64), 101));
+        Assert.True(tickets.Consume(local, peer, pin, 101));
+        Assert.False(tickets.Consume(local, peer, pin, 102));
+        Assert.True(tickets.Issue(local, peer, pin, 200));
+        Assert.False(tickets.Consume(local, peer, pin, 15200));
+    }
+
+    [Fact]
+    public void LanTicketCapacityIsBoundedAndExpiredEntriesAreReclaimed()
+    {
+        var tickets = new LabLanDiscovery.InteractiveTickets();
+        var local = IPAddress.Parse("192.168.1.20");
+        var peer = IPAddress.Parse("192.168.1.21");
+        for (int i = 0; i < 128; i++)
+            Assert.True(tickets.Issue(local, peer, i.ToString("X64"), 0));
+        Assert.False(tickets.Issue(local, peer, 128.ToString("X64"), 1));
+        Assert.True(tickets.Issue(local, peer, 128.ToString("X64"), 15000));
+    }
+
+    [Fact]
+    [Trait("Category", "RequiresIPv4Interface")]
+    public async Task ActualInteractiveLanDiscoveryRequiresTicketAndPinnedMutualTls()
+    {
+        using var cert = TestServerCertificate();
+        using var viewerCert = TestServerCertificate(LabCertificates.ClientEku);
+        string pin = LabCertificates.Hash(cert), id = LabIdDirectory.IdFromPin(pin);
+        string viewerPin = LabCertificates.Hash(viewerCert);
+        var subnet = LabLanDiscovery.GetSubnets().FirstOrDefault() ??
+            throw new InvalidOperationException("An active IPv4 subnet is required.");
+        using var listener = new TcpListener(subnet.Local, 0);
+        listener.Start();
+        int tcpPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var tickets = new LabLanDiscovery.InteractiveTickets();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var responder = LabLanDiscovery.RunAsync(cert, subnet.Local, 15544, 0, _ => { }, stop.Token,
+            discoveryPort: 0, ready: p => ready.TrySetResult(p), interactivePort: tcpPort, tickets: tickets);
+        try
+        {
+            int udpPort = await ready.Task.WaitAsync(stop.Token);
+            var result = await LabLanDiscovery.FindOnTargetsAsync(id, pin, false,
+                new[] { subnet }, new[] { new IPEndPoint(subnet.Local, udpPort) }, stop.Token, viewerPin);
+            Assert.NotNull(result);
+            Assert.True(result.LanInteractive);
+            Assert.Equal(tcpPort, result.Port);
+            Assert.True(tickets.HasPending(subnet.Local, subnet.Local, Environment.TickCount64));
+            using var viewer = new TcpClient(AddressFamily.InterNetwork);
+            var accept = listener.AcceptTcpClientAsync(stop.Token).AsTask();
+            await viewer.ConnectAsync(result.Address, result.Port, stop.Token);
+            using var server = await accept;
+            using var serverTls = new SslStream(server.GetStream(), false);
+            using var viewerTls = new SslStream(viewer.GetStream(), false);
+            string? consumed = null;
+            var serverAuth = serverTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
+                ServerCertificate = cert, ClientCertificateRequired = true,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = (_, remote, _, _) => {
+                    if (!LabCertificates.ValidatePinned(remote, viewerPin, LabCertificates.ClientEku)) return false;
+                    if (consumed == viewerPin) return true;
+                    if (!tickets.Consume(subnet.Local, subnet.Local, viewerPin, Environment.TickCount64)) return false;
+                    consumed = viewerPin; return true;
+                }
+            }, stop.Token);
+            await viewerTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
+                TargetHost = "localhost", ClientCertificates = new X509CertificateCollection { viewerCert },
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = (_, remote, _, _) =>
+                    LabCertificates.ValidatePinned(remote, result.Pin, LabCertificates.ServerEku)
+            }, stop.Token);
+            await serverAuth;
+            Assert.Equal(viewerPin, consumed);
+            Assert.False(tickets.HasPending(subnet.Local, subnet.Local, Environment.TickCount64));
+            Assert.False(tickets.Consume(subnet.Local, subnet.Local, viewerPin, Environment.TickCount64));
+        }
+        finally
+        {
+            stop.Cancel();
+            await responder.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+    }
+
+    [Fact]
     public void LanReplyIsBoundToFreshChallengeSourceAndIdentity()
     {
         using var cert = TestServerCertificate();

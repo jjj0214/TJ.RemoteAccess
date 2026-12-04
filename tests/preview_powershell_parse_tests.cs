@@ -27,6 +27,7 @@ public sealed class TJRemoteAccessPowerShellParseTests
     [InlineData("Install-TJRemoteAccess-ServicePreview.ps1")]
     [InlineData("Uninstall-TJRemoteAccess-ServicePreview.ps1")]
     [InlineData("Test-TJRemoteAccess-ServicePreview.ps1")]
+    [InlineData("Manage-TJRemoteAccess-Directory.ps1")]
     public async Task ScriptsHaveNoPowerShellParserErrors(string fileName)
     {
         if (!OperatingSystem.IsWindows()) return;

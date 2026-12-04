@@ -14,12 +14,15 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabIdLease(string Certificate, string Address, int Port,
     int PasswordPort, long IssuedUnix, string Signature, string Challenge = "",
-    bool Offline = false, bool ExternalP2p = false, bool Interactive = false);
+    bool Offline = false, bool ExternalP2p = false, bool Interactive = false,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool LanInteractive = false);
 internal sealed record LabIdEndpoint(string Id, string Pin, string Address, int Port,
-    int PasswordPort, long ExpiresUnix, bool ExternalP2p = false, bool Interactive = false);
+    int PasswordPort, long ExpiresUnix, bool ExternalP2p = false, bool Interactive = false,
+    bool LanInteractive = false);
 internal sealed record LabIdAccessSettings(bool Enabled = false, string DirectoryUrl = "",
     string AdvertisedAddress = "", bool LanEnabled = false, bool P2pEnabled = false,
-    string StunServer = "");
+    string StunServer = "", bool LanInteractiveEnabled = false);
 
 internal static class LabIdDirectory
 {
@@ -90,21 +93,22 @@ internal static class LabIdDirectory
             lease.IssuedUnix.ToString(CultureInfo.InvariantCulture)) +
             (lease.Challenge.Length == 0 ? "" : "\n" + lease.Challenge) +
              (lease.ExternalP2p ? "\nTJRA-EXTERNAL-P2P-v1" : "") +
-             (lease.Interactive ? "\nTJRA-INTERACTIVE-v1" : ""));
+             (lease.Interactive ? "\nTJRA-INTERACTIVE-v1" : "") +
+             (lease.LanInteractive ? "\nTJRA-LAN-INTERACTIVE-v1" : ""));
 
     internal static bool IsChallenge(string? value) =>
         value is { Length: 32 } && value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
 
     internal static LabIdLease CreateLease(X509Certificate2 cert, string address, int port,
         int passwordPort, DateTimeOffset now, string challenge = "", bool offline = false,
-        bool externalP2p = false, bool interactive = false)
+        bool externalP2p = false, bool interactive = false, bool lanInteractive = false)
     {
         if (((offline || externalP2p) && challenge.Length != 0) ||
             (challenge.Length != 0 && !IsChallenge(challenge)))
             throw new InvalidDataException("Invalid LAN challenge.");
         string pin = Convert.ToHexString(SHA256.HashData(cert.RawData));
         var lease = new LabIdLease(Convert.ToBase64String(cert.RawData),
-            NormalizeAddress(address), port, passwordPort, now.ToUnixTimeSeconds(), "", challenge, offline, externalP2p, interactive);
+            NormalizeAddress(address), port, passwordPort, now.ToUnixTimeSeconds(), "", challenge, offline, externalP2p, interactive, lanInteractive);
         using var key = cert.GetRSAPrivateKey() ??
             throw new InvalidDataException("Server certificate requires an RSA private key.");
         lease = lease with { Signature = Convert.ToBase64String(key.SignData(
@@ -119,7 +123,9 @@ internal static class LabIdDirectory
         if (lease.Challenge is null || lease.Challenge != expectedChallenge ||
             (lease.Challenge.Length != 0 && !IsChallenge(lease.Challenge)) ||
             ((lease.Offline || lease.ExternalP2p) && expectedChallenge.Length != 0) ||
-            (lease.Interactive && !lease.ExternalP2p))
+            (lease.Interactive && !lease.ExternalP2p) ||
+            (lease.LanInteractive && (lease.Challenge.Length == 0 || lease.Offline ||
+                lease.ExternalP2p || lease.Interactive || lease.PasswordPort != 0)))
             throw new InvalidDataException("Unexpected or invalid LAN challenge.");
         if (lease.Certificate is not { Length: > 0 and <= 6144 } ||
             lease.Signature is not { Length: > 0 and <= 1024 } ||
@@ -151,7 +157,7 @@ internal static class LabIdDirectory
                 HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
             throw new CryptographicException("Invalid ID lease signature.");
         return new(id, pin, address, lease.Port, lease.PasswordPort,
-            lease.IssuedUnix + LeaseSeconds, lease.ExternalP2p, lease.Interactive);
+            lease.IssuedUnix + LeaseSeconds, lease.ExternalP2p, lease.Interactive, lease.LanInteractive);
     }
 }
 

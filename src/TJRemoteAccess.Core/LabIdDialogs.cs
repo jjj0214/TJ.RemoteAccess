@@ -25,6 +25,8 @@ internal static class LabIdDialogs
             if (!string.IsNullOrWhiteSpace(settings.AdvertisedAddress))
                 LabIdDirectory.NormalizeAddress(settings.AdvertisedAddress);
         }
+        if (settings.LanInteractiveEnabled && (!settings.LanEnabled || !settings.Enabled))
+            throw new InvalidDataException("LAN approval access requires LAN discovery and HTTPS directory.");
         if (settings.P2pEnabled)
         {
             if (!settings.Enabled) throw new InvalidDataException("External P2P requires an HTTPS directory.");
@@ -47,6 +49,8 @@ internal static class LabIdDialogs
         modes.Controls.Add(enabled);
         var p2p = new CheckBox { Text = "External P2P (no relay)", Checked = existing.P2pEnabled, AutoSize = true };
         modes.Controls.Add(p2p);
+        var lanInteractive = new CheckBox { Text = "Allow approval/password by ID on local subnet",
+            Checked = existing.LanInteractiveEnabled, AutoSize = true, Dock = DockStyle.Fill };
         var stun = new TextBox { Text = existing.StunServer, Dock = DockStyle.Fill,
             PlaceholderText = "stun:your-approved-host:3478" };
         var id = new TextBox { ReadOnly = true, Dock = DockStyle.Fill,
@@ -66,13 +70,16 @@ internal static class LabIdDialogs
             PlaceholderText = "https://directory.example.com" };
         var address = new TextBox { Text = existing.AdvertisedAddress, Dock = DockStyle.Fill,
             PlaceholderText = "Optional reachable LAN/public IP" };
-        var table = NewTable();
+        var table = NewTable(6);
         Row(table, "Server identity", idBar, 0);
         Row(table, "HTTPS directory", directory, 1);
         Row(table, "Advertised IP", address, 2);
         Row(table, "Discovery", modes, 3);
         Row(table, "Approved STUN", stun, 4);
-        AddNote(table, "External P2P needs an HTTPS directory and an approved STUN server. " +
+        Row(table, "Local ID access", lanInteractive, 5);
+        AddNote(table, "LAN approval access is opt-in: requires LAN discovery, Directory, same-subnet discovery ticket and TLS. " +
+            "TCP uses the Server port + 2; UDP discovery uses 15546. No firewall changes are automatic. " +
+            "External P2P needs an HTTPS directory and an approved STUN server. " +
             "New ID requests allow local approval or the configured Password access password. " +
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
             "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
@@ -173,6 +180,13 @@ internal static class LabIdDialogs
             if (!enabled.Checked) throw new InvalidDataException("Enable HTTPS directory for external P2P.");
             LabP2pPipe.ValidateStun(stun.Text.Trim());
         }
+        if (lanInteractive.Checked && (!enabled.Checked || !lan.Checked))
+            throw new InvalidDataException("Enable HTTPS directory and LAN discovery for local approval access.");
+        if (lanInteractive.Checked && !existing.LanInteractiveEnabled && MessageBox.Show(owner,
+            "Allow same-subnet clients to request remote access using a short-lived discovery ticket and verified TLS? " +
+            "Local approval or the configured password is still required. The existing paired and password listeners are unchanged.",
+            "Enable local ID approval access", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
             "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
             "to the approved network/directory. New external requests can be approved locally or use the configured password. TLS remains mandatory.",
@@ -180,7 +194,7 @@ internal static class LabIdDialogs
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         LabCertificates.WriteSettings(ServerSettingsPath,
             new LabIdAccessSettings(enabled.Checked, url, host, lan.Checked,
-                p2p.Checked, stun.Text.Trim()));
+                p2p.Checked, stun.Text.Trim(), lanInteractive.Checked));
     }
 
     internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
@@ -212,9 +226,9 @@ internal static class LabIdDialogs
             string approvedStun = LabP2pPipe.ValidateStun(stunServer);
             string normalizedId = LabIdDirectory.NormalizeId(quick.Value.Id);
             LabCertificates.WriteSettings(ViewerSettingsPath,
-                new LabIdAccessSettings(false, origin, LanEnabled: false,
+                new LabIdAccessSettings(false, origin, LanEnabled: true,
                     P2pEnabled: true, StunServer: approvedStun));
-            return new(origin, normalizedId, false, false, true, approvedStun, true);
+            return new(origin, normalizedId, false, true, true, approvedStun, true);
         }
         using var dialog = NewDialog("Connect by Server ID - advanced");
         var directory = new TextBox { Text = lastDirectory, Dock = DockStyle.Fill,
@@ -235,8 +249,9 @@ internal static class LabIdDialogs
         modes.Controls.Add(externalBox); modes.Controls.Add(lan);
         void UpdateMethod() {
             bool interactive = method.SelectedIndex == 2;
-            if (interactive) { externalBox.Checked = true; lan.Checked = false; }
-            externalBox.Enabled = lan.Enabled = !interactive;
+            if (interactive) externalBox.Checked = true;
+            externalBox.Enabled = !interactive;
+            lan.Enabled = true;
         }
         method.SelectedIndexChanged += (_, _) => UpdateMethod();
         UpdateMethod();
@@ -247,7 +262,7 @@ internal static class LabIdDialogs
         Row(table, "Connection mode", modes, 3);
         Row(table, "Approved STUN", stun, 4);
         AddNote(table, "For external access, select P2P and enter the same HTTPS directory and an approved STUN endpoint. " +
-            "ID access permits a local approval or the configured password after TLS. Legacy paired/password modes remain available. " +
+            "ID access tries signed same-subnet discovery when selected, then external P2P. Approval or the configured password is required after TLS. Legacy paired/password modes remain available. " +
             "No relay fallback or router changes. Uncheck P2P only when you explicitly want ordinary IP lookup/TLS.");
         AddButtons(dialog, table, "Resolve & connect");
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
@@ -285,7 +300,7 @@ internal static class LabIdDialogs
         var heading = new Label { Text = "Server ID", AutoSize = true };
         var input = new TextBox { Text = id, Dock = DockStyle.Fill, MaxLength = 64 };
         var summary = new Label { Dock = DockStyle.Fill, Text =
-            "Direct encrypted connection. Server approval or password required." + Environment.NewLine +
+            "Automatic local LAN or external direct P2P. Server approval or password required." + Environment.NewLine +
             "Directory: " + directory + Environment.NewLine + "STUN: " + stun };
         var error = new Label { AutoSize = true, ForeColor = Color.DarkRed };
         var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = true,
@@ -293,6 +308,50 @@ internal static class LabIdDialogs
         var connect = new Button { Text = "Resolve & connect", AutoSize = true };
         var advanced = new Button { Text = "Advanced...", AutoSize = true };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var check = new Button { Text = "Check connection", AutoSize = true };
+        using var checkStop = new CancellationTokenSource();
+        dialog.FormClosed += (_, _) => checkStop.Cancel();
+        check.Click += async (_, _) =>
+        {
+            check.Enabled = false;
+            var report = new List<string>();
+            try
+            {
+                using var client = new LabIdDirectoryClient(directory);
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(checkStop.Token);
+                limit.CancelAfter(TimeSpan.FromSeconds(12));
+                bool enrolled = await client.CheckHealthAsync(limit.Token);
+                report.Add("HTTPS Directory: ready; managed enrollment " + (enrolled ? "available" : "not enabled"));
+                if (!string.IsNullOrWhiteSpace(input.Text))
+                {
+                    var endpoint = await client.ResolveAsync(input.Text, null, limit.Token);
+                    report.Add("Server ID: registered; external P2P " + (endpoint.ExternalP2p ? "enabled" : "disabled"));
+                    var local = await LabLanDiscovery.FindAsync(endpoint.Id, endpoint.Pin, false, limit.Token);
+                    report.Add(local is null ? "LAN discovery: no verified same-subnet reply" :
+                        "LAN discovery: verified Server reply (approval access must be enabled on Server)");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidDataException or
+                CryptographicException or OperationCanceledException or ArgumentException or System.Text.Json.JsonException or
+                System.Net.Sockets.SocketException or System.Net.NetworkInformation.NetworkInformationException)
+            { report.Add("Directory / LAN check: " + ex.Message); }
+            if (checkStop.IsCancellationRequested) return;
+            try
+            {
+                var uri = new Uri("udp://" + LabP2pPipe.ValidateStun(stun)[5..]);
+                await LabStunBindingProbe.CheckAsync(uri.Host, uri.Port, checkStop.Token);
+                report.Add("Viewer STUN: valid IPv4 Binding reply (direct P2P not tested)");
+            }
+            catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or
+                InvalidDataException or OperationCanceledException or ArgumentException)
+            { report.Add("Viewer STUN check: " + ex.Message); }
+            if (checkStop.IsCancellationRequested || dialog.IsDisposed) return;
+            check.Enabled = true;
+            string details = string.Join(Environment.NewLine, report);
+            if (MessageBox.Show(dialog, details + Environment.NewLine + Environment.NewLine + "Copy diagnostics?",
+                "Viewer connection check", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                CopyText(dialog, details);
+        };
         bool advancedSelected = false;
         connect.Click += (_, _) => {
             try
@@ -307,6 +366,7 @@ internal static class LabIdDialogs
         };
         advanced.Click += (_, _) => { advancedSelected = true; dialog.DialogResult = DialogResult.OK; };
         buttons.Controls.Add(connect); buttons.Controls.Add(cancel); buttons.Controls.Add(advanced);
+        buttons.Controls.Add(check);
         table.Controls.Add(heading, 0, 0); table.Controls.Add(input, 0, 1);
         table.Controls.Add(summary, 0, 2); table.Controls.Add(error, 0, 3); table.Controls.Add(buttons, 0, 4);
         dialog.Controls.Add(table); dialog.AcceptButton = connect; dialog.CancelButton = cancel;
@@ -360,13 +420,13 @@ internal static class LabIdDialogs
         StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false
     };
 
-    private static TableLayoutPanel NewTable()
+    private static TableLayoutPanel NewTable(int fieldRows = 5)
     {
         var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16),
-            ColumnCount = 2, RowCount = 7, AutoScroll = true };
+            ColumnCount = 2, RowCount = fieldRows + 2, AutoScroll = true };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 5; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        for (int i = 0; i < fieldRows; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         return table;
@@ -382,7 +442,7 @@ internal static class LabIdDialogs
     {
         var label = new Label { Text = note, Dock = DockStyle.Fill,
             ForeColor = Color.FromArgb(65, 75, 95) };
-        table.Controls.Add(label, 0, 5);
+        table.Controls.Add(label, 0, table.RowCount - 2);
         table.SetColumnSpan(label, 2);
     }
 
@@ -395,7 +455,7 @@ internal static class LabIdDialogs
         bar.Controls.Add(ok);
         bar.Controls.Add(cancel);
         foreach (var extra in extras) bar.Controls.Add(extra);
-        table.Controls.Add(bar, 0, 6);
+        table.Controls.Add(bar, 0, table.RowCount - 1);
         table.SetColumnSpan(bar, 2);
         dialog.Controls.Add(table);
         dialog.AcceptButton = ok;
