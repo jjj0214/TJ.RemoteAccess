@@ -127,6 +127,8 @@ internal sealed class LabServerForm : Form
     private readonly Button _passwordButton = new() { Text = "Password access...", AutoSize = true };
     private string _directoryState = "Stopped";
     private string _p2pState = "Stopped";
+    private string _lanDiscoveryState = "Stopped";
+    private string _lanApprovalState = "Stopped";
     private TcpListener? _lanInteractiveListener;
 #endif
     private readonly object _guard = new();
@@ -449,7 +451,8 @@ internal sealed class LabServerForm : Form
             _summary.Text += Environment.NewLine + "Server ID: " +
                 LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))) +
                 Environment.NewLine + "Directory: " + _directoryState +
-                Environment.NewLine + "External P2P: " + _p2pState;
+                Environment.NewLine + "External P2P: " + _p2pState +
+                Environment.NewLine + "LAN: " + _lanDiscoveryState + " | Approval: " + _lanApprovalState;
 #endif
 #if TJRA_STANDALONE_PREVIEW
             _tray?.Update(new ServerTraySnapshot(_running && _listener is not null,
@@ -477,6 +480,21 @@ internal sealed class LabServerForm : Form
     }
 
 #if TJRA_STANDALONE_PREVIEW
+    private void ReportLanDiscovery(CancellationToken token, string message)
+    {
+        if (IsDisposed || token.IsCancellationRequested) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(() => ReportLanDiscovery(token, message))); }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        if (token.IsCancellationRequested) return;
+        if (message.StartsWith("LAN ID discovery listening", StringComparison.Ordinal)) _lanDiscoveryState = "UDP " + LabLanDiscovery.Port + " listening";
+        else if (message.StartsWith("LAN discovery unavailable", StringComparison.Ordinal) || message.StartsWith("LAN ID discovery requires", StringComparison.Ordinal))
+            _lanDiscoveryState = "Unavailable (see log)";
+        Log(message);
+    }
     private void ReportDirectoryState(CancellationToken token, string message)
     {
         if (IsDisposed || token.IsCancellationRequested) return;
@@ -542,6 +560,8 @@ internal sealed class LabServerForm : Form
                     "Unavailable (loopback only)" : "Registering...";
                 _p2pState = externalP2p ? "Enabled (direct only; STUN tested on connection)" :
                     idSettings.P2pEnabled ? "Unavailable (check listener/engine)" : "Disabled";
+                _lanDiscoveryState = idSettings.LanEnabled ? "Starting..." : "Disabled in Server ID settings";
+                _lanApprovalState = idSettings.LanInteractiveEnabled ? "Starting..." : "Disabled (opt-in)";
                 UpdateSummary();
                 if (externalP2p) LabP2pPipe.ValidateStun(idSettings.StunServer);
                 if (idSettings.LanEnabled)
@@ -562,16 +582,19 @@ internal sealed class LabServerForm : Form
                             tickets = new LabLanDiscovery.InteractiveTickets();
                             var grants = tickets;
                             _ = Task.Run(() => AcceptLanInteractiveAsync(listener, frames, grants, token), token);
+                            _lanApprovalState = "TCP " + lanPort + " listening (ticket required)";
                             Log("LAN approval access enabled (same subnet, discovery ticket and TLS required), TCP " + lanPort);
                         }
                         catch (Exception ex) when (ex is SocketException or InvalidOperationException)
-                        { Log("LAN approval access unavailable: " + ex.GetType().Name + "; external P2P unchanged."); }
+                        { _lanApprovalState = "Unavailable (see log)"; Log("LAN approval access unavailable: " + ex.GetType().Name + " / " + ex.Message + "; external P2P unchanged."); }
                     }
+                    if (idSettings.LanInteractiveEnabled && lanPort == 0) _lanApprovalState = "Unavailable (listener or port)";
                     _ = Task.Run(() => LabLanDiscovery.RunAsync(_serverCert, _address,
                         _settings.Port, passwordEnabled ? _settings.Port + 1 : 0,
-                        message => { if (!token.IsCancellationRequested) Log(message); }, token,
+                        message => ReportLanDiscovery(token, message), token,
                         interactivePort: lanPort, tickets: tickets), token);
                 }
+                else Log("LAN discovery disabled; enable LAN discovery and local approval in Server ID settings, then Stop/Start.");
                 if (idSettings.Enabled && !IPAddress.IsLoopback(_address))
                 {
                     _ = Task.Run(async () => {
@@ -605,6 +628,8 @@ internal sealed class LabServerForm : Form
             {
                 _directoryState = "Invalid settings";
                 _p2pState = "Unavailable";
+                _lanDiscoveryState = "Unavailable (settings)";
+                _lanApprovalState = "Unavailable (settings)";
                 Log("ID registration disabled: " + ex.GetType().Name + ". Direct IP remains available.");
             }
 #endif
@@ -747,6 +772,8 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
         _directoryState = "Stopped";
         _p2pState = "Stopped";
+        _lanDiscoveryState = "Stopped";
+        _lanApprovalState = "Stopped";
         _lanInteractiveListener?.Stop();
         _lanInteractiveListener = null;
 #endif
@@ -793,6 +820,14 @@ internal sealed class LabServerForm : Form
         LabLanDiscovery.InteractiveTickets tickets, CancellationToken token)
     {
         var gate = new SemaphoreSlim(3, 3);
+        long lastRejection = long.MinValue / 2;
+        void Reject(string reason)
+        {
+            long now = Environment.TickCount64;
+            if (now - lastRejection < 2000) return;
+            lastRejection = now;
+            Log("LAN TCP rejected: " + reason);
+        }
         while (!token.IsCancellationRequested)
         {
             TcpClient? tcp = null;
@@ -803,9 +838,10 @@ internal sealed class LabServerForm : Form
                     tcp.Client.RemoteEndPoint is not IPEndPoint remote ||
                     !LabLanDiscovery.GetSubnets(local.Address).Any(s => s.Contains(remote.Address)) ||
                     !tickets.HasPending(local.Address, remote.Address, Environment.TickCount64))
-                { tcp.Dispose(); continue; }
+                { Reject("same-subnet discovery ticket missing or expired"); tcp.Dispose(); continue; }
                 tcp.NoDelay = true;
-                if (!gate.Wait(0)) { tcp.Dispose(); continue; }
+                if (!gate.Wait(0)) { Reject("handshake capacity busy"); tcp.Dispose(); continue; }
+                Log("LAN TCP accepted for pinned TLS: " + remote.Address + " -> " + local.Address);
                 var accepted = tcp;
                 tcp = null;
                 _ = HandleLan(accepted, local, remote);

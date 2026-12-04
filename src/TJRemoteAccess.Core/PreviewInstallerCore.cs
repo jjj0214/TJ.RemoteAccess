@@ -63,6 +63,22 @@ internal sealed class PreviewPackageInstaller
     private readonly string _startMenu;
     internal string InstallRoot => _installRoot;
 
+#if TJRA_TEST
+    private Action? _testProcessGuard;
+    internal PreviewPackageInstaller(string installRoot, string startMenu, Action testProcessGuard)
+        : this(installRoot, startMenu)
+    { _testProcessGuard = testProcessGuard ?? throw new ArgumentNullException(nameof(testProcessGuard)); }
+#endif
+    private void CheckProcesses()
+    {
+#if TJRA_TEST
+        // Test assembly only, for disposable fixture roots. No production
+        // constructor or command-line option can bypass the real guard.
+        if (_testProcessGuard is not null) { _testProcessGuard(); return; }
+#endif
+        EnsureNotRunning();
+    }
+
     internal PreviewPackageInstaller(string? installRoot = null, string? startMenu = null)
     {
         _installRoot = installRoot ?? Path.Combine(
@@ -244,7 +260,7 @@ internal sealed class PreviewPackageInstaller
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows only.");
         string[] selected = Components(mode);
-        EnsureNotRunning();
+        CheckProcesses();
         progress?.Report(new(2, "Checking existing programs", "No running Server/Viewer/Setup found."));
         // Keep ONE read-only file handle open from the archive SHA-256 check
         // through parsing and every payload SHA-256 check. A different ZIP
@@ -323,7 +339,7 @@ internal sealed class PreviewPackageInstaller
             // No installed component was touched until the entire package
             // passed integrity verification. Verify process state again.
             stop.ThrowIfCancellationRequested();
-            EnsureNotRunning();
+            CheckProcesses();
             progress?.Report(new(85, "Installing verified components", string.Join(", ", selected)));
 
             try
@@ -392,7 +408,7 @@ internal sealed class PreviewPackageInstaller
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows only.");
-        EnsureNotRunning();
+        CheckProcesses();
         var components = Components(mode);
         progress?.Report(new(5, "Removing Preview applications",
             "Existing user certificates/passwords will be preserved."));

@@ -19,7 +19,7 @@ internal static class LabLanDiscovery
     private const int QueryLength = 11 + 1 + 32 + 1 + 32;
     internal const int MaxReplyBytes = 4096;
 
-    internal sealed record Subnet(IPAddress Local, IPAddress Mask)
+    internal sealed record Subnet(IPAddress Local, IPAddress Mask, int InterfaceIndex = 0)
     {
         internal bool Contains(IPAddress peer)
         {
@@ -58,13 +58,18 @@ internal static class LabLanDiscovery
             if (nic.OperationalStatus != OperationalStatus.Up ||
                 nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
                 continue;
-            foreach (var ip in nic.GetIPProperties().UnicastAddresses)
+            if (!nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
+            IPInterfaceProperties properties;
+            int index;
+            try { properties = nic.GetIPProperties(); index = properties.GetIPv4Properties()?.Index ?? 0; }
+            catch (NetworkInformationException) { continue; }
+            foreach (var ip in properties.UnicastAddresses)
             {
                 if (ip.Address.AddressFamily != AddressFamily.InterNetwork ||
                     ip.PrefixLength < 8 || ip.PrefixLength > 30 ||
                     (bind is not null && !bind.Equals(IPAddress.Any) && !bind.Equals(ip.Address)))
                     continue;
-                var subnet = new Subnet(ip.Address, ip.IPv4Mask);
+                var subnet = new Subnet(ip.Address, ip.IPv4Mask, index);
                 if (subnet.Contains(ip.Address) && !result.Contains(subnet))
                     result.Add(subnet);
             }
@@ -189,6 +194,7 @@ internal static class LabLanDiscovery
             stop.ThrowIfCancellationRequested();
             // No port sharing: another process must never receive our queries.
             socket.Client.ExclusiveAddressUse = true;
+            socket.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
             socket.Client.Bind(new IPEndPoint(IPAddress.Any, discoveryPort));
             int actualPort = ((IPEndPoint)socket.Client.LocalEndPoint!).Port;
             string id = LabIdDirectory.IdFromPin(LabCertificates.Hash(cert));
@@ -196,17 +202,31 @@ internal static class LabLanDiscovery
             ready?.Invoke(actualPort);
             long lastReply = long.MinValue / 2;
             var subnets = GetSubnets(bind);
+            status("LAN IPv4 interfaces: " + DescribeSubnets(subnets));
             long refreshAt = Environment.TickCount64 + 30000;
+            byte[] receive = new byte[2048];
+            long lastDiagnostic = long.MinValue / 2;
             while (!stop.IsCancellationRequested)
             {
-                var packet = await socket.ReceiveAsync(stop).ConfigureAwait(false);
+                SocketReceiveMessageFromResult received;
+                try { received = await socket.Client.ReceiveMessageFromAsync(receive.AsMemory(), SocketFlags.None,
+                    new IPEndPoint(IPAddress.Any, 0), stop).ConfigureAwait(false); }
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.MessageSize or SocketError.ConnectionReset)
+                { continue; }
+                if (received.RemoteEndPoint is not IPEndPoint peer || (received.SocketFlags & SocketFlags.Truncated) != 0) continue;
+                byte[] request = receive.AsSpan(0, received.ReceivedBytes).ToArray();
                 bool interactive = false;
                 string viewerPin = "";
-                if (!TryParseQuery(packet.Buffer, id, out string nonce))
+                if (!TryParseQuery(request, id, out string nonce))
                 {
-                    if (interactivePort == 0 || tickets is null ||
-                        !TryParseInteractiveQuery(packet.Buffer, id, out nonce, out viewerPin)) continue;
+                    if (!TryParseInteractiveQuery(request, id, out nonce, out viewerPin)) continue;
                     interactive = true;
+                    if (interactivePort == 0 || tickets is null)
+                    {
+                        long tick = Environment.TickCount64;
+                        if (tick - lastDiagnostic >= 2000) { lastDiagnostic = tick; status("LAN approval query received but local approval access is disabled/unavailable."); }
+                        continue;
+                    }
                 }
                 long now = Environment.TickCount64;
                 if (now >= refreshAt)
@@ -214,86 +234,220 @@ internal static class LabLanDiscovery
                     subnets = GetSubnets(bind);
                     refreshAt = now + 30000;
                 }
-                var subnet = subnets.FirstOrDefault(s => s.Contains(packet.RemoteEndPoint.Address));
-                if (subnet is null || now - lastReply < 200) continue;
+                var subnet = SelectReplySubnet(subnets, peer.Address, received.PacketInformation.Address,
+                    received.PacketInformation.Interface);
+                if (subnet is null)
+                {
+                    if (now - lastDiagnostic >= 2000) { lastDiagnostic = now; status("LAN query rejected: no matching ingress IPv4 subnet."); }
+                    continue;
+                }
+                if (now - lastReply < 200) continue;
                 lastReply = now; // Global cap: no more than 5 signed replies/sec.
                 try
                 {
+                    // Reply from the discovery listener port (rather than an
+                    // arbitrary UDP source port). Verify the route's source is
+                    // the ingress subnet IP before signing it.
+                    using var route = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                    route.Connect(peer);
+                    if (route.LocalEndPoint is not IPEndPoint source || !source.Address.Equals(subnet.Local))
+                    {
+                        if (now - lastDiagnostic >= 2000) { lastDiagnostic = now; status("LAN query received but OS reply route uses another IPv4 interface."); }
+                        continue;
+                    }
                     var lease = LabIdDirectory.CreateLease(cert, subnet.Local.ToString(),
                         interactive ? interactivePort : certPort, interactive ? 0 : passwordPort,
                         DateTimeOffset.UtcNow, interactive ? InteractiveChallenge(nonce, viewerPin) : nonce,
                         lanInteractive: interactive);
-                    if (interactive && !tickets!.Issue(subnet.Local, packet.RemoteEndPoint.Address,
+                    if (interactive && !tickets!.Issue(subnet.Local, peer.Address,
                         viewerPin, now)) continue;
                     byte[] reply = JsonSerializer.SerializeToUtf8Bytes(lease);
                     if (reply.Length > MaxReplyBytes) continue;
-                    using var response = new UdpClient(new IPEndPoint(subnet.Local, 0));
-                    await response.SendAsync(reply, packet.RemoteEndPoint, stop).ConfigureAwait(false);
+                    await socket.Client.SendToAsync(reply.AsMemory(), SocketFlags.None, peer, stop).ConfigureAwait(false);
+                    if (now - lastDiagnostic >= 2000)
+                    {
+                        lastDiagnostic = now;
+                        status("LAN signed " + (interactive ? "approval" : "identity") + " reply sent: " + subnet.Local + " -> " + peer.Address);
+                    }
                 }
                 catch (Exception ex) when (ex is SocketException or InvalidDataException or
                     CryptographicException or ArgumentException)
-                { /* An invalid or unreachable requester never affects the TLS listener. */ }
+                { if (now - lastDiagnostic >= 2000) { lastDiagnostic = now; status("LAN reply failed: " + ex.GetType().Name); } }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (ObjectDisposedException) when (stop.IsCancellationRequested) { }
         catch (Exception ex) when (ex is SocketException or NetworkInformationException or
             InvalidOperationException or CryptographicException)
-        { if (!stop.IsCancellationRequested) status("LAN discovery unavailable: " + ex.GetType().Name); }
+        { if (!stop.IsCancellationRequested) status("LAN discovery unavailable: " + ex.GetType().Name + " / " + ex.Message); }
     }
 
-    internal static Task<LabIdEndpoint?> FindAsync(string id, string? expectedPin,
-        bool password, CancellationToken stop, string? interactiveViewerPin = null)
-    {
-        var subnets = GetSubnets();
-        return FindOnTargetsAsync(id, expectedPin, password, subnets,
-            subnets.Select(s => new IPEndPoint(s.Broadcast, Port)).ToArray(), stop, interactiveViewerPin);
-    }
+    internal sealed record Route(LabIdEndpoint Endpoint, IPAddress LocalAddress);
 
-    // A separately injected unicast destination is used only by the socket
-    // integration test. The product always uses its own subnet broadcasts.
-    internal static async Task<LabIdEndpoint?> FindOnTargetsAsync(string id,
-        string? expectedPin, bool password, Subnet[] subnets, IPEndPoint[] targets,
-        CancellationToken stop, string? interactiveViewerPin = null)
+    // The same local address used for signed UDP discovery must be used
+    // for TCP, otherwise the endpoint-bound admission ticket will fail.
+    internal static async Task<NetworkStream> ConnectRouteAsync(Route route, CancellationToken stop)
     {
-        id = LabIdDirectory.NormalizeId(id);
-        if (subnets.Length == 0 || targets.Length == 0) return null;
-        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        if (interactiveViewerPin is not null && (expectedPin is null || password))
-            throw new InvalidDataException("LAN interactive discovery requires a verified Server pin.");
-        byte[] request = interactiveViewerPin is null ? CreateQuery(id, nonce) :
-            CreateInteractiveQuery(id, nonce, interactiveViewerPin);
-        string challenge = interactiveViewerPin is null ? nonce : InteractiveChallenge(nonce, interactiveViewerPin);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        deadline.CancelAfter(TimeSpan.FromSeconds(2));
-        using var socket = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
-        socket.EnableBroadcast = true;
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         try
         {
-            foreach (var target in targets)
+            socket.NoDelay = true;
+            socket.Bind(new IPEndPoint(route.LocalAddress, 0));
+            await socket.ConnectAsync(IPAddress.Parse(route.Endpoint.Address), route.Endpoint.Port, deadline.Token)
+                .ConfigureAwait(false);
+            stop.ThrowIfCancellationRequested();
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch { socket.Dispose(); throw; }
+    }
+    internal static string DescribeSubnets(IEnumerable<Subnet> subnets) =>
+        string.Join(", ", subnets.Select(s => s.Local + "/" + s.Mask + " (NIC " + s.InterfaceIndex + ")"));
+    internal static Subnet? SelectReplySubnet(Subnet[] subnets, IPAddress peer, IPAddress destination, int index)
+    {
+        // Windows/Linux can deliver an exact self-address UDP packet via
+        // the loopback route. Only allow this exception when both addresses
+        // equal the same configured local IP; remote peers still require ingress.
+        var self = subnets.Where(s => s.Local.Equals(peer) && s.Local.Equals(destination)).ToArray();
+        if (self.Length == 1) return self[0];
+        var matching = subnets.Where(s => s.Contains(peer) &&
+            (index <= 0 || s.InterfaceIndex == 0 || s.InterfaceIndex == index)).ToArray();
+        var exact = matching.Where(s => s.Local.Equals(destination)).ToArray();
+        if (exact.Length == 1) return exact[0];
+        var directed = matching.Where(s => s.Broadcast.Equals(destination)).ToArray();
+        if (directed.Length == 1) return directed[0];
+        if (destination.Equals(IPAddress.Broadcast) || destination.Equals(IPAddress.Any))
+            return matching.Length == 1 ? matching[0] : null;
+        return null;
+    }
+
+    internal static async Task<LabIdEndpoint?> FindAsync(string id, string? expectedPin,
+        bool password, CancellationToken stop, string? interactiveViewerPin = null) =>
+        (await FindRouteAsync(id, expectedPin, password, stop, interactiveViewerPin).ConfigureAwait(false))?.Endpoint;
+
+    internal static IPAddress? ParseHint(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (!IPAddress.TryParse(text.Trim(), out var ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+            throw new InvalidDataException("LAN IP must be a literal IPv4 address.");
+        _ = LabIdDirectory.NormalizeAddress(ip.ToString());
+        return ip;
+    }
+
+    internal static IPEndPoint[] TargetsFor(Subnet subnet, IPAddress? hint, int port = Port) =>
+        hint is not null
+            ? (subnet.Contains(hint) ? new[] { new IPEndPoint(hint, port) } : Array.Empty<IPEndPoint>())
+            : new[] { new IPEndPoint(subnet.Broadcast, port), new IPEndPoint(IPAddress.Broadcast, port) }
+                .Distinct().ToArray();
+
+    internal static Task<Route?> FindRouteAsync(string id, string? expectedPin, bool password,
+        CancellationToken stop, string? interactiveViewerPin = null, string? lanHint = null, Action<string>? trace = null, bool savedHint = false)
+    {
+        var subnets = GetSubnets();
+        var hint = ParseHint(lanHint);
+        trace?.Invoke("LAN IPv4 interfaces: " + (subnets.Length == 0 ? "none" : DescribeSubnets(subnets)));
+        var routes = subnets.Select(s => (Subnet: s, Targets: savedHint ?
+            TargetsFor(s, hint).Concat(TargetsFor(s, null)).Distinct().ToArray() : TargetsFor(s, hint)))
+            .Where(x => x.Targets.Length > 0).ToArray();
+        if (hint is not null && !savedHint && routes.Length == 0)
+            throw new InvalidDataException("Specified LAN IP is not on a current local IPv4 subnet.");
+        return FindRoutesAsync(id, expectedPin, password, routes, stop, interactiveViewerPin, trace);
+    }
+
+    // Test-only injected target; production never scans address ranges.
+    internal static async Task<LabIdEndpoint?> FindOnTargetsAsync(string id, string? expectedPin, bool password,
+        Subnet[] subnets, IPEndPoint[] targets, CancellationToken stop, string? interactiveViewerPin = null) =>
+        (await FindRoutesAsync(id, expectedPin, password, subnets.Select(s => (s, targets)).ToArray(),
+            stop, interactiveViewerPin, null).ConfigureAwait(false))?.Endpoint;
+
+    private static async Task<Route?> FindRoutesAsync(string id, string? expectedPin, bool password,
+        (Subnet Subnet, IPEndPoint[] Targets)[] routes, CancellationToken stop,
+        string? interactiveViewerPin, Action<string>? trace)
+    {
+        id = LabIdDirectory.NormalizeId(id);
+        if (interactiveViewerPin is not null && (expectedPin is null || password))
+            throw new InvalidDataException("LAN interactive discovery requires a verified Server pin.");
+        if (routes.Length == 0) { trace?.Invoke("LAN: no usable IPv4 target."); return null; }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        var tasks = routes.Select(x => ProbeAsync(x.Subnet, x.Targets, id, expectedPin, password,
+            interactiveViewerPin, deadline.Token, trace)).ToList();
+        var all = tasks.ToArray();
+        try
+        {
+            while (tasks.Count > 0)
             {
-                try { await socket.SendAsync(request, target,
-                    deadline.Token).ConfigureAwait(false); }
-                catch (SocketException) { }
+                var done = await Task.WhenAny(tasks).ConfigureAwait(false);
+                tasks.Remove(done);
+                var result = await done.ConfigureAwait(false);
+                if (result is not null) return result;
             }
-            int seen = 0;
-            while (seen++ < 64)
+            stop.ThrowIfCancellationRequested();
+            trace?.Invoke("LAN: no verified reply; check Server LAN approval, UDP 15546, subnet/VLAN and firewall.");
+            return null;
+        }
+        finally
+        {
+            deadline.Cancel();
+            // Observe every probe; no outstanding UDP receive survives selection.
+            await Task.WhenAll(all).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<Route?> ProbeAsync(Subnet subnet, IPEndPoint[] targets, string id,
+        string? expectedPin, bool password, string? viewerPin, CancellationToken stop, Action<string>? trace)
+    {
+        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        byte[] request = viewerPin is null ? CreateQuery(id, nonce) : CreateInteractiveQuery(id, nonce, viewerPin);
+        string challenge = viewerPin is null ? nonce : InteractiveChallenge(nonce, viewerPin);
+        int sent = 0, seen = 0, rejected = 0;
+        try
+        {
+            using var socket = new UdpClient(new IPEndPoint(subnet.Local, 0));
+            socket.EnableBroadcast = true;
+            for (int attempt = 0; attempt < 3 && seen < 64; attempt++)
             {
-                var packet = await socket.ReceiveAsync(deadline.Token).ConfigureAwait(false);
-                if (!subnets.Any(s => s.Contains(packet.RemoteEndPoint.Address))) continue;
+                stop.ThrowIfCancellationRequested();
+                foreach (var target in targets)
+                {
+                    try { await socket.SendAsync(request, target, stop).ConfigureAwait(false); sent++; }
+                    catch (SocketException ex) { trace?.Invoke("LAN UDP send " + subnet.Local + ": " + ex.SocketErrorCode); }
+                }
+                using var round = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                round.CancelAfter(TimeSpan.FromMilliseconds(1050));
                 try
                 {
-                    var endpoint = ValidateReply(packet.Buffer, packet.RemoteEndPoint.Address,
-                        id, expectedPin, challenge, DateTimeOffset.UtcNow);
-                    if (endpoint.LanInteractive != (interactiveViewerPin is not null)) continue;
-                    if (!password || endpoint.PasswordPort != 0) return endpoint;
+                    while (seen < 64)
+                    {
+                        UdpReceiveResult packet;
+                        try { packet = await socket.ReceiveAsync(round.Token).ConfigureAwait(false); }
+                        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.MessageSize)
+                        { rejected++; seen++; continue; }
+                        seen++;
+                        if (!subnet.Contains(packet.RemoteEndPoint.Address)) { rejected++; continue; }
+                        try
+                        {
+                            var endpoint = ValidateReply(packet.Buffer, packet.RemoteEndPoint.Address,
+                                id, expectedPin, challenge, DateTimeOffset.UtcNow);
+                            if (endpoint.LanInteractive != (viewerPin is not null) ||
+                                (password && endpoint.PasswordPort == 0)) { rejected++; continue; }
+                            // A unicast hint must be the actual signed address.
+                            if (targets.All(t => !t.Address.Equals(IPAddress.Broadcast) && !t.Address.Equals(subnet.Broadcast)) &&
+                                !targets.Any(t => t.Address.Equals(packet.RemoteEndPoint.Address))) { rejected++; continue; }
+                            trace?.Invoke("LAN verified reply: " + subnet.Local + " -> " + endpoint.Address + ":" + endpoint.Port);
+                            return new(endpoint, subnet.Local);
+                        }
+                        catch (Exception ex) when (ex is InvalidDataException or CryptographicException or
+                            FormatException or JsonException or ArgumentException) { rejected++; }
+                    }
                 }
-                catch (Exception ex) when (ex is InvalidDataException or CryptographicException or
-                    FormatException or JsonException or ArgumentException) { }
+                catch (OperationCanceledException) when (!stop.IsCancellationRequested) { }
             }
         }
-        catch (OperationCanceledException) when (!stop.IsCancellationRequested) { }
-        stop.ThrowIfCancellationRequested();
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (SocketException ex) { trace?.Invoke("LAN UDP " + subnet.Local + ": " + ex.SocketErrorCode); }
+        trace?.Invoke("LAN " + subnet.Local + ": sent=" + sent + ", replies=" + seen + ", rejected=" + rejected);
         return null;
     }
 }

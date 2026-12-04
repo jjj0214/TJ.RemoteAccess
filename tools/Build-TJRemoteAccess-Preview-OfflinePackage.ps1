@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9.+-]{1,40}$')]
-    [string]$Version = '0.5.7-preview',
+    [string]$Version = '0.5.10-preview',
     [switch]$SkipBuild
 )
 Set-StrictMode -Version Latest

@@ -198,7 +198,7 @@ internal static class LabIdDialogs
     }
 
     internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
-        bool P2p, string Stun, bool Interactive = false);
+        bool P2p, string Stun, bool Interactive = false, string LanHint = "", string? ExpectedPin = null, string? ProfileId = null, bool SavedHint = false);
 
     internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode)
     {
@@ -240,43 +240,50 @@ internal static class LabIdDialogs
         method.Items.Add("Password TLS (verify Server fingerprint)");
         method.Items.Add("ID access (approval or password)");
         method.SelectedIndex = 2;
-        var lan = new CheckBox { Text = "Search local LAN before HTTPS directory",
+        var lan = new CheckBox { Text = "Try verified local LAN",
             Checked = tryLan, AutoSize = true };
         var externalBox = new CheckBox { Text = "External direct P2P (no relay)", Checked = external, AutoSize = true };
+        var lanHint = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "Optional: exact Server IPv4 on this LAN" };
         var stun = new TextBox { Text = stunServer, Dock = DockStyle.Fill,
             PlaceholderText = "stun:your-approved-host:3478" };
         var modes = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true };
         modes.Controls.Add(externalBox); modes.Controls.Add(lan);
         void UpdateMethod() {
             bool interactive = method.SelectedIndex == 2;
-            if (interactive) externalBox.Checked = true;
-            externalBox.Enabled = !interactive;
+            if (interactive && !lan.Checked && !externalBox.Checked) externalBox.Checked = true;
+            externalBox.Enabled = true;
             lan.Enabled = true;
         }
         method.SelectedIndexChanged += (_, _) => UpdateMethod();
         UpdateMethod();
-        var table = NewTable();
+        var table = NewTable(6);
         Row(table, "HTTPS directory", directory, 0);
         Row(table, "Server ID", id, 1);
         Row(table, "Authentication", method, 2);
         Row(table, "Connection mode", modes, 3);
         Row(table, "Approved STUN", stun, 4);
+        Row(table, "LAN IP (optional)", lanHint, 5);
         AddNote(table, "For external access, select P2P and enter the same HTTPS directory and an approved STUN endpoint. " +
             "ID access tries signed same-subnet discovery when selected, then external P2P. Approval or the configured password is required after TLS. Legacy paired/password modes remain available. " +
-            "No relay fallback or router changes. Uncheck P2P only when you explicitly want ordinary IP lookup/TLS.");
+            "LAN-only: select local LAN, uncheck external P2P. Optional LAN IP sends a signed query to that exact same-subnet IP (no scan). " +
+            "Interactive ID still requires HTTPS Directory identity. No relay or automatic firewall changes.");
         AddButtons(dialog, table, "Resolve & connect");
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
         string url = directory.Text.Trim();
         if (url.Length != 0) url = LabIdDirectory.DirectoryUri(url).AbsoluteUri;
         if (url.Length == 0 && (!lan.Checked || externalBox.Checked))
             throw new InvalidDataException("External P2P needs HTTPS directory; LAN-only needs LAN discovery.");
+        if (method.SelectedIndex == 2 && (url.Length == 0 || (!lan.Checked && !externalBox.Checked)))
+            throw new InvalidDataException("Interactive ID requires HTTPS Directory and at least one route.");
+        if (!lan.Checked && !string.IsNullOrWhiteSpace(lanHint.Text)) throw new InvalidDataException("Enable LAN discovery for the LAN IP hint.");
+        _ = LabLanDiscovery.ParseHint(lanHint.Text);
         if (externalBox.Checked) LabP2pPipe.ValidateStun(stun.Text.Trim());
         string normalized = LabIdDirectory.NormalizeId(id.Text);
         LabCertificates.WriteSettings(ViewerSettingsPath,
             new LabIdAccessSettings(false, url, LanEnabled: lan.Checked,
                 P2pEnabled: externalBox.Checked, StunServer: stun.Text.Trim()));
         return new(url, normalized, method.SelectedIndex == 1, lan.Checked,
-            externalBox.Checked, stun.Text.Trim(), method.SelectedIndex == 2);
+            externalBox.Checked, stun.Text.Trim(), method.SelectedIndex == 2, lanHint.Text.Trim());
     }
 
     private static (string Id, bool Advanced)? PromptQuickViewer(IWin32Window owner, string id,
@@ -326,9 +333,26 @@ internal static class LabIdDialogs
                 {
                     var endpoint = await client.ResolveAsync(input.Text, null, limit.Token);
                     report.Add("Server ID: registered; external P2P " + (endpoint.ExternalP2p ? "enabled" : "disabled"));
-                    var local = await LabLanDiscovery.FindAsync(endpoint.Id, endpoint.Pin, false, limit.Token);
-                    report.Add(local is null ? "LAN discovery: no verified same-subnet reply" :
-                        "LAN discovery: verified Server reply (approval access must be enabled on Server)");
+                    using var identity = LabP2pConnect.CreateViewerIdentity(interactive: true);
+                    var traces = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                    var local = await LabLanDiscovery.FindRouteAsync(endpoint.Id, endpoint.Pin, false, limit.Token,
+                        LabP2pWire.Pin(identity), trace: traces.Enqueue);
+                    report.AddRange(traces);
+                    report.Add(local is null ? "LAN approval discovery: no verified same-subnet reply" :
+                        "LAN approval discovery: verified signed reply");
+                    if (local is not null)
+                    {
+                        try
+                        {
+                            using var probe = await LabLanDiscovery.ConnectRouteAsync(local, checkStop.Token);
+                            report.Add("LAN TCP: connected to " + local.Endpoint.Address + ":" + local.Endpoint.Port +
+                                " (transport only; TLS/admission not tested)");
+                        }
+                        catch (Exception ex) when (!checkStop.IsCancellationRequested &&
+                            (ex is System.Net.Sockets.SocketException or IOException or OperationCanceledException))
+                        { report.Add("LAN TCP: failed (" + ex.GetType().Name + " / " + ex.Message + ")"); }
+                    }
+                    else report.Add("LAN TCP: not tested because no verified discovery reply.");
                 }
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidDataException or

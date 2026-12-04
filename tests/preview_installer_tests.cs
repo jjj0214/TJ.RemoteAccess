@@ -12,7 +12,7 @@ public sealed class PreviewInstallerTests : IDisposable
         "TJRA-Installer-Tests-" + Guid.NewGuid().ToString("N"));
     private string InstallRoot => Path.Combine(_root, "installed");
     private string MenuRoot => Path.Combine(_root, "menu");
-    private PreviewPackageInstaller Engine => new(InstallRoot, MenuRoot);
+    private PreviewPackageInstaller Engine => new(InstallRoot, MenuRoot, () => { });
 
     public void Dispose()
     {
@@ -173,6 +173,22 @@ public sealed class PreviewInstallerTests : IDisposable
             Engine.Install(path, sha, PreviewInstallMode.Server, reporter, cancel.Token));
         Assert.Equal("previous", File.ReadAllText(exe));
         Assert.Empty(Directory.GetDirectories(InstallRoot, ".stage-*"));
+    }
+
+    [Fact]
+    public void FixtureRunningGuardStillBlocksInstallBeforeChanges()
+    {
+        var (path, sha) = Package();
+        Directory.CreateDirectory(Path.Combine(InstallRoot, "Server"));
+        string exe = Path.Combine(InstallRoot, "Server", "TJ.RemoteAccess.Server.exe");
+        File.WriteAllText(exe, "old");
+        var engine = new PreviewPackageInstaller(InstallRoot, MenuRoot,
+            () => throw new InvalidOperationException("Fixture Viewer running"));
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            engine.Install(path,sha,PreviewInstallMode.Both,null,CancellationToken.None));
+        Assert.Contains("Fixture Viewer running",error.Message);
+        Assert.Equal("old",File.ReadAllText(exe));
+        Assert.False(Directory.Exists(Path.Combine(InstallRoot,"Viewer")));
     }
 
     [Fact]

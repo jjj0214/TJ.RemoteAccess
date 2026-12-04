@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.7-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.10-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -48,7 +48,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.7-preview compact offline installer:**
+- **0.5.10-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -70,14 +70,17 @@ for concrete implementation blockers. The static audit never approves deployment
   same-subnet LAN approval listener: Directory pin, signed discovery reply,
   short-lived one-use Viewer identity ticket and mutual TLS are mandatory.
   The Viewer tries LAN before P2P and never falls back after authentication failure.
-  See docs/ID_LAN_0_5_7_KO.md and docs/ID_DIRECT_CONNECTION_KO.md.
+  0.5.10 adds NIC-bound retrying discovery, ingress-aware signed replies from UDP 15546,
+  LAN-only diagnostics and optional exact LAN IP, and recent authenticated server cards
+  with editable aliases, favorites, ID/alias search, card/list views, ID/pin-preserving reconnect and no saved credentials.
+  See docs/ID_LAN_RECENT_0_5_10_KO.md and docs/ID_DIRECT_CONNECTION_KO.md.
 - Directory Manager **0.5.9-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key
   path preferences, revision comparison, verified GitHub Actions artifacts,
   reviewed update/rollback and local operation history. See
   docs/DIRECTORY_MANAGER_0_5_9_KO.md and the Directory Manager workflow.
-  Server/Viewer/Directory remain 0.5.7-preview; live deployment acceptance is separate.
+  Existing Directory 0.5.7 and Manager 0.5.9 remain compatible with Server/Viewer 0.5.10; live LAN acceptance is separate.
   0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
   enrollment state, Server registration/Binding diagnostics and a compact
   ID-only Viewer dialog. Existing static pins and consent/password remain.
@@ -95,7 +98,7 @@ for concrete implementation blockers. The static audit never approves deployment
   signed-in user Server; Windows locked desktop, Winlogon and UAC remain blocked.
   See docs/PRODUCT_UX_M3_FOLLOWUP_20261118_KO.md and the isolated Windows
   service-preview-ci.yml gates. Do not enable this in production.
-- Standalone **0.5.7-preview graphical installer**:
+- Standalone **0.5.10-preview graphical installer**:
   `TJ.RemoteAccess.Installer.exe` is self-contained for Windows x64,
   double-clickable (no PowerShell or .NET SDK needed on the target PC).
   It accepts an offline ZIP and SHA-256, shows progress/logs/active

@@ -1,4 +1,4 @@
-; TJ.RemoteAccess 0.5.7-preview compact per-user installer
+; TJ.RemoteAccess 0.5.10-preview compact per-user installer
 ; Copyright 2026 TJ.RemoteAccess contributors, GPL-2.0-or-later.
 ; Inno Setup creates a NATIVE single EXE. The only .NET runtime in its
 ; payload is the Microsoft WindowsDesktop 10 LTS runtime under {app}\Runtime.
@@ -6,7 +6,7 @@
 #ifndef RepoRoot
   #error RepoRoot must be supplied via ISCC /DRepoRoot=<absolute checkout>
 #endif
-#define AppVersion "0.5.7-preview"
+#define AppVersion "0.5.10-preview"
 
 [Setup]
 AppId={{F13E9AC0-7D9A-43EC-9D04-82EADE1DB315}
@@ -42,7 +42,7 @@ RestartApplications=no
 UninstallDisplayName=TJ.RemoteAccess {#AppVersion}
 UninstallDisplayIcon={app}\Server\TJ.RemoteAccess.Server.exe
 LicenseFile={#RepoRoot}\LICENSE
-VersionInfoVersion=0.5.7.0
+VersionInfoVersion=0.5.10.0
 VersionInfoDescription=TJ.RemoteAccess Compact Preview Setup
 VersionInfoProductName=TJ.RemoteAccess
 

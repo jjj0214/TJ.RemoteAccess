@@ -51,6 +51,9 @@ internal sealed class LabViewerForm : Form
     private readonly Button _idConnect = new() { Text = "Connect by ID...", AutoSize = true };
     private CancellationTokenSource? _idLookup;
     private LabIdDialogs.ConnectRequest? _lastIdRequest;
+    private readonly LabRecentServerStore _recentStore = new();
+    private readonly LabRecentServersView _recentView;
+    private string _idDiagnostics = "";
 #endif
     private readonly Button _editProfile = new() { Text = "Edit", AutoSize = true };
     private readonly Button _removeProfile = new() { Text = "Remove", AutoSize = true };
@@ -189,6 +192,12 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_sendTaskManager);
         toolbar.Controls.Add(_transferFiles);
         _canvasHost.Controls.Add(_picture);
+#if TJRA_STANDALONE_PREVIEW
+        _recentView = new LabRecentServersView(_recentStore, ConnectRecentAsync);
+        _canvasHost.Controls.Add(_recentView);
+        _recentView.BringToFront();
+        _recentView.Reload();
+#endif
         // Separate layout rows keep the canvas from covering controls or status.
         var layout = new TableLayoutPanel {
             Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
@@ -325,7 +334,8 @@ internal sealed class LabViewerForm : Form
 #if TJRA_STANDALONE_PREVIEW
         session.DropDownItems.Add("Connect by Server &ID...", null, async (_, _) => await ConnectByIdAsync());
         session.DropDownItems.Add("Copy connection diagnostics", null, (_, _) =>
-            LabIdDialogs.CopyText(this, _status.Text));
+            LabIdDialogs.CopyText(this, _status.Text.Contains(_idDiagnostics, StringComparison.Ordinal) ? _status.Text :
+                _status.Text + Environment.NewLine + _idDiagnostics));
 #endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
         session.DropDownItems.Add("&New connection...", null, (_, _) => {
@@ -856,6 +866,7 @@ private LabViewerProfile? SelectedProfile =>
 #if TJRA_STANDALONE_PREVIEW
         _quickConnect.Enabled = !busy;
         _idConnect.Enabled = !busy;
+        if (_recentView is not null) { _recentView.Visible = !_connected; _recentView.Enabled = !busy; }
 #endif
         _editProfile.Enabled = !busy && SelectedProfile is not null;
         _removeProfile.Enabled = !busy && SelectedProfile is not null;
@@ -931,7 +942,47 @@ private LabViewerProfile? SelectedProfile =>
         }
     }
 #if TJRA_STANDALONE_PREVIEW
-    private async Task ConnectByIdAsync(bool reuseLast = false)
+    private async Task ConnectRecentAsync(LabRecentServer entry)
+    {
+        if (_connecting || _connected || _tcp is not null || _externalTransport is not null) return;
+        try
+        {
+            if (entry.IsId)
+                await ConnectByIdAsync(explicitRequest: new LabIdDialogs.ConnectRequest(
+                    entry.Directory, entry.ServerId, entry.Password, entry.TryLan, entry.P2p,
+                    entry.Stun, entry.Interactive, LanHint: entry.LanHint, ExpectedPin: entry.Pin, ProfileId: entry.ProfileId, SavedHint: true));
+            else
+            {
+                var profile = _profileStore.Load().Profiles.SingleOrDefault(p => p.Id == entry.ProfileId &&
+                    string.Equals(p.ServerSha256, entry.Pin, StringComparison.OrdinalIgnoreCase));
+                if (profile is null) throw new AuthenticationException("Saved profile was removed or identity changed. Pair again.");
+                ReloadProfiles(profile.Id);
+                await ConnectAsync(resolvedProfile: profile);
+            }
+        }
+        catch (Exception ex) { ShowConnectionFailure("Recent server", "Saved identity", ex); }
+    }
+
+    private void RememberSuccessfulServer(LabViewerProfile profile)
+    {
+        try
+        {
+            var request = _idSession ? _lastIdRequest : null;
+            bool byId = request is not null && !string.IsNullOrWhiteSpace(request.Directory);
+            _recentStore.RecordSuccessful(new LabRecentServer(profile.ServerSha256,
+                byId ? "" : profile.Name, DateTimeOffset.UtcNow, _connectionRoute,
+                byId && (request!.Interactive || request.Password) ? "" : profile.Id,
+                byId ? request!.Directory : "", byId ? request!.Stun : "",
+                byId && request!.Password, byId && request!.Interactive,
+                byId && request!.TryLan, byId && request!.P2p,
+                byId && _connectionRoute == "ID / LAN / direct TLS" ? profile.Host : ""));
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+            System.Text.Json.JsonException or ArgumentException)
+        { _status.AppendText(Environment.NewLine + "Recent server history was not saved: " + ex.Message); }
+    }
+
+    private async Task ConnectByIdAsync(bool reuseLast = false, LabIdDialogs.ConnectRequest? explicitRequest = null)
     {
         if (_connecting || _connected || _tcp is not null) return;
         LabIdDialogs.ConnectRequest? request = null;
@@ -944,23 +995,29 @@ private LabViewerProfile? SelectedProfile =>
         string phase = "Connection settings";
         _manualDisconnect = false;
         _connecting = true;
+        _idDiagnostics = "";
+        var traces = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        void Trace(string value) { if (traces.Count < 128) traces.Enqueue(value); }
         using var lookup = new CancellationTokenSource();
         _idLookup = lookup;
         try
         {
-            request = reuseLast ? _lastIdRequest :
+            request = explicitRequest ?? (reuseLast ? _lastIdRequest :
                 LabIdDialogs.PromptViewer(this, SelectedProfile?.ServerSha256,
-                    SelectedProfile?.AuthMode == "Certificate");
+                    SelectedProfile?.AuthMode == "Certificate"));
             if (request is null || lookup.IsCancellationRequested) return;
             _lastIdRequest = request;
             _idSession = true;
             _status.Text = "Preparing Server ID connection...";
             UpdateProfileControls();
-            string? expectedPin = null;
+            string? expectedPin = request.ExpectedPin;
+            Trace("Route selection: LAN=" + request.TryLan + ", external P2P=" + request.P2p + ", interactive=" + request.Interactive);
             if (!request.Password && !request.Interactive)
             {
-                selected = SelectedProfile;
-                if (selected is null || LabIdDirectory.IdFromPin(selected.ServerSha256) != request.Id)
+                selected = request.ProfileId is { Length: > 0 } ?
+                    _profileStore.Load().Profiles.SingleOrDefault(p => p.Id == request.ProfileId) : SelectedProfile;
+                if (selected is null || LabIdDirectory.IdFromPin(selected.ServerSha256) != request.Id ||
+                    (expectedPin is not null && !string.Equals(selected.ServerSha256, expectedPin, StringComparison.OrdinalIgnoreCase)))
                     throw new AuthenticationException(
                         "Select a saved paired Server identity matching this ID, or choose password TLS.");
                 expectedPin = selected.ServerSha256;
@@ -972,12 +1029,13 @@ private LabViewerProfile? SelectedProfile =>
                 _status.Text = "Searching local LAN for signed Server ID...";
                 try
                 {
-                    endpoint = await LabLanDiscovery.FindAsync(request.Id, expectedPin,
-                        request.Password || selected?.AuthMode == "Password", lookup.Token);
+                    endpoint = (await LabLanDiscovery.FindRouteAsync(request.Id, expectedPin,
+                        request.Password || selected?.AuthMode == "Password", lookup.Token,
+                        lanHint: request.LanHint, trace: Trace, savedHint: request.SavedHint))?.Endpoint;
                 }
                 catch (Exception ex) when (ex is System.Net.Sockets.SocketException or
                     System.Net.NetworkInformation.NetworkInformationException)
-                { endpoint = null; }
+                { Trace("LAN discovery unavailable: " + ex.GetType().Name + ": " + ex.Message); endpoint = null; }
             }
             if (endpoint is null)
             {
@@ -1001,37 +1059,34 @@ private LabViewerProfile? SelectedProfile =>
                 {
                     phase = "Signed local LAN discovery";
                     _status.Text = "Checking the local subnet for this exact Server identity...";
-                    LabIdEndpoint? local = null;
+                    LabLanDiscovery.Route? local = null;
                     try
                     {
-                        local = await LabLanDiscovery.FindAsync(request.Id, endpoint.Pin, false,
-                            lookup.Token, LabP2pWire.Pin(interactiveIdentity));
+                        local = await LabLanDiscovery.FindRouteAsync(request.Id, endpoint.Pin, false,
+                            lookup.Token, LabP2pWire.Pin(interactiveIdentity), request.LanHint, Trace, request.SavedHint);
                     }
                     catch (Exception ex) when (ex is SocketException or System.Net.NetworkInformation.NetworkInformationException)
-                    { _status.Text = "LAN discovery unavailable; trying external direct P2P."; }
+                    { Trace("LAN discovery unavailable: " + ex.GetType().Name + ": " + ex.Message); }
                     if (local is not null)
                     {
                         phase = "LAN direct TCP connection";
                         _status.Text = "Verified same-subnet Server found; connecting directly...";
-                        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
                         try
                         {
-                            socket.NoDelay = true;
-                            using var lanDeadline = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
-                            lanDeadline.CancelAfter(TimeSpan.FromSeconds(3));
-                            await socket.ConnectAsync(System.Net.IPAddress.Parse(local.Address), local.Port, lanDeadline.Token);
-                            lookup.Token.ThrowIfCancellationRequested();
-                            p2p = new NetworkStream(socket, ownsSocket: true);
-                            endpoint = local;
+                            Trace("LAN TCP connecting " + local.LocalAddress + " -> " + local.Endpoint.Address + ":" + local.Endpoint.Port);
+                            p2p = await LabLanDiscovery.ConnectRouteAsync(local, lookup.Token);
+                            endpoint = local.Endpoint;
                             route = "ID / LAN / direct TLS";
+                            Trace("LAN TCP connected; pinned TLS and approval still required.");
                         }
                         catch (Exception ex) when (!lookup.IsCancellationRequested &&
                             (ex is SocketException or OperationCanceledException or IOException))
-                        { socket.Dispose(); _status.Text = "LAN TCP unavailable; trying external direct P2P."; }
-                        catch { socket.Dispose(); throw; }
+                        { Trace("LAN TCP failed: " + ex.GetType().Name + ": " + ex.Message); }
                     }
                 }
-                if (p2p is null && (!request.P2p || !endpoint.ExternalP2p || !endpoint.Interactive))
+                if (p2p is null && !request.P2p)
+                    throw new IOException("LAN-only connection failed. No external P2P attempted. See LAN discovery/TCP diagnostics.");
+                if (p2p is null && (!endpoint.ExternalP2p || !endpoint.Interactive))
                     throw new AuthenticationException("No authorized LAN route and this Server does not support external approval/password P2P.");
                 selected = new LabViewerProfile {
                     Id = Guid.NewGuid().ToString("N"), Name = "ID " + LabIdDirectory.DisplayId(request.Id),
@@ -1069,6 +1124,7 @@ private LabViewerProfile? SelectedProfile =>
                     throw new AuthenticationException("Server identity not approved. Password was NOT sent.");
                 using var signing = request.Interactive ? null : passwordMode ? LabP2pConnect.CreateViewerIdentity() :
                     LabCertificates.LoadPrivateCertificate(selected!.ClientCertificateThumbprint);
+                Trace(request.TryLan ? "LAN route unavailable; switching to external direct P2P." : "LAN skipped; using external direct P2P.");
                 route = "ID / External P2P / direct TLS";
                 phase = "Direct P2P / STUN / ICE";
                 _status.Text = request.Interactive ?
@@ -1085,6 +1141,7 @@ private LabViewerProfile? SelectedProfile =>
         }
         catch (Exception ex)
         {
+            _idDiagnostics = string.Join(Environment.NewLine, traces);
             p2p?.Dispose();
             interactiveIdentity?.Dispose();
             if (!IsDisposed && !Disposing)
@@ -1096,6 +1153,7 @@ private LabViewerProfile? SelectedProfile =>
         }
         finally
         {
+            _idDiagnostics = string.Join(Environment.NewLine, traces);
             _idLookup = null;
             _connecting = false;
             if (!IsDisposed) UpdateProfileControls();
@@ -1104,6 +1162,10 @@ private LabViewerProfile? SelectedProfile =>
         {
             if (IsDisposed || lookup.IsCancellationRequested || request is null || endpoint is null)
             { p2p?.Dispose(); return; }
+            _lastIdRequest = request with { ExpectedPin = endpoint.Pin,
+                ProfileId = request.Interactive || request.Password ? null : selected?.Id,
+                LanHint = route == "ID / LAN / direct TLS" ? endpoint.Address : request.LanHint,
+                SavedHint = true };
             if (request.Password)
                 await ConnectAsync(new LabQuickPasswordRequest(endpoint.Address,
                     endpoint.PasswordPort, password!), directoryPin: endpoint.Pin, idRoute: route,
@@ -1318,6 +1380,9 @@ private LabViewerProfile? SelectedProfile =>
             if (_options.FullScreen) SetFullScreen(true);
             _status.Text = $"Connected to {profile.Name} ({_role}), desktop {_desktopWidth}x{_desktopHeight}. " +
                 _connectionRoute + " (no relay). Secure desktop/UAC not supported.";
+#if TJRA_STANDALONE_PREVIEW
+            RememberSuccessfulServer(profile);
+#endif
             // JPEG decode runs off UI thread; only final bitmap swap uses UI.
             var activeStream = _tls;
             _ = Task.Run(() => ReadFramesAsync(activeStream, token), token);
@@ -1355,7 +1420,13 @@ private LabViewerProfile? SelectedProfile =>
         if (ex.InnerException is { } inner)
             detail += Environment.NewLine + inner.GetType().Name + ": " + inner.Message;
         _status.Text = detail;
-        MessageBox.Show(this, detail, "TJ.RemoteAccess - connection failed",
+#if TJRA_STANDALONE_PREVIEW
+        if (title == "ID connection" && _idDiagnostics.Length > 0)
+            detail += Environment.NewLine + Environment.NewLine + _idDiagnostics;
+        _status.Text = detail;
+#endif
+        string popup = detail.Length > 1200 ? detail[..1200] + "\r\n...\r\nSee Connection > Copy connection diagnostics for full details." : detail;
+        MessageBox.Show(this, popup, "TJ.RemoteAccess - connection failed",
             MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
@@ -1728,6 +1799,9 @@ private LabViewerProfile? SelectedProfile =>
             ReloadProfiles();
             UpdateProfileControls();
             _status.Text = "Disconnected. Choose a saved server to reconnect.";
+#if TJRA_STANDALONE_PREVIEW
+            _recentView?.Reload();
+#endif
         }
     }
 

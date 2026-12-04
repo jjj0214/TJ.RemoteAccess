@@ -345,12 +345,12 @@ public class LabIdDirectoryTests
             Assert.True(result.LanInteractive);
             Assert.Equal(tcpPort, result.Port);
             Assert.True(tickets.HasPending(subnet.Local, subnet.Local, Environment.TickCount64));
-            using var viewer = new TcpClient(AddressFamily.InterNetwork);
             var accept = listener.AcceptTcpClientAsync(stop.Token).AsTask();
-            await viewer.ConnectAsync(result.Address, result.Port, stop.Token);
+            using var viewer = await LabLanDiscovery.ConnectRouteAsync(new LabLanDiscovery.Route(result, subnet.Local), stop.Token);
             using var server = await accept;
+            Assert.Equal(subnet.Local, ((IPEndPoint)server.Client.RemoteEndPoint!).Address);
             using var serverTls = new SslStream(server.GetStream(), false);
-            using var viewerTls = new SslStream(viewer.GetStream(), false);
+            using var viewerTls = new SslStream(viewer, false);
             string? consumed = null;
             var serverAuth = serverTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
                 ServerCertificate = cert, ClientCertificateRequired = true,
@@ -378,6 +378,37 @@ public class LabIdDirectoryTests
             stop.Cancel();
             await responder.WaitAsync(TimeSpan.FromSeconds(3));
         }
+    }
+
+    [Fact]
+    public async Task LanDiscoveryRetriesAfterDroppedQueryWithoutAcceptingWrongPin()
+    {
+        using var cert = TestServerCertificate();
+        using var otherCert = TestServerCertificate();
+        var pin = LabCertificates.Hash(cert);
+        var id = LabIdDirectory.IdFromPin(pin);
+        var subnet = LabLanDiscovery.GetSubnets().FirstOrDefault() ??
+            throw new InvalidOperationException("An active IPv4 subnet is required.");
+        using var responder = new UdpClient(new IPEndPoint(subnet.Local, 0));
+        var target = (IPEndPoint)responder.Client.LocalEndPoint!;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var query = LabLanDiscovery.FindOnTargetsAsync(id, pin, false,
+            new[] { subnet }, new[] { target }, stop.Token);
+        // Drop the first query and inject a signed but incorrect identity on
+        // the second. The correct reply must still be accepted.
+        var first = await responder.ReceiveAsync(stop.Token);
+        var second = await responder.ReceiveAsync(stop.Token);
+        Assert.Equal(first.Buffer, second.Buffer);
+        Assert.True(LabLanDiscovery.TryParseQuery(second.Buffer, id, out string nonce));
+        var wrong = LabIdDirectory.CreateLease(otherCert, subnet.Local.ToString(), 15544, 0,
+            DateTimeOffset.UtcNow, nonce);
+        await responder.SendAsync(JsonSerializer.SerializeToUtf8Bytes(wrong), second.RemoteEndPoint, stop.Token);
+        var correct = LabIdDirectory.CreateLease(cert, subnet.Local.ToString(), 15544, 0,
+            DateTimeOffset.UtcNow, nonce);
+        await responder.SendAsync(JsonSerializer.SerializeToUtf8Bytes(correct), second.RemoteEndPoint, stop.Token);
+        var result = await query;
+        Assert.NotNull(result);
+        Assert.Equal(pin, result.Pin);
     }
 
     [Fact]
@@ -479,6 +510,46 @@ public class LabIdDirectoryTests
             responderStop.Cancel();
             await responder.WaitAsync(TimeSpan.FromSeconds(3));
         }
+    }
+
+    [Fact]
+    [Trait("Category", "RequiresIPv4Interface")]
+    public async Task LanDiscoveryRetriesLostDatagramAndRejectsWrongSignedIdentity()
+    {
+        using var cert = TestServerCertificate();
+        using var wrong = TestServerCertificate();
+        string pin = LabCertificates.Hash(cert), id = LabIdDirectory.IdFromPin(pin);
+        var subnet = LabLanDiscovery.GetSubnets().FirstOrDefault() ??
+            throw new InvalidOperationException("An active IPv4 interface is required.");
+        using var udp = new UdpClient(new IPEndPoint(subnet.Local, 0));
+        int port = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        async Task Reply()
+        {
+            // Drop the first valid datagram to exercise a real retransmission.
+            var first = await udp.ReceiveAsync(stop.Token);
+            Assert.True(LabLanDiscovery.TryParseQuery(first.Buffer, id, out string nonce));
+            var second = await udp.ReceiveAsync(stop.Token);
+            Assert.Equal(first.RemoteEndPoint, second.RemoteEndPoint);
+            Assert.True(LabLanDiscovery.TryParseQuery(second.Buffer, id, out var again));
+            Assert.Equal(nonce,again);
+            var invalid = LabIdDirectory.CreateLease(wrong,subnet.Local.ToString(),15544,0,
+                DateTimeOffset.UtcNow,nonce);
+            await udp.SendAsync(JsonSerializer.SerializeToUtf8Bytes(invalid),second.RemoteEndPoint,stop.Token);
+            var correct = LabIdDirectory.CreateLease(cert,subnet.Local.ToString(),15544,0,
+                DateTimeOffset.UtcNow,nonce);
+            await udp.SendAsync(JsonSerializer.SerializeToUtf8Bytes(correct),second.RemoteEndPoint,stop.Token);
+        }
+        Task reply = Reply();
+        try
+        {
+            var result = await LabLanDiscovery.FindOnTargetsAsync(id,pin,false,[subnet],
+                [new IPEndPoint(subnet.Local,port)],stop.Token);
+            await reply;
+            Assert.NotNull(result);
+            Assert.Equal(pin,result.Pin);
+        }
+        finally { stop.Cancel(); }
     }
 
     private static byte[] BindingReply(byte[] request)
