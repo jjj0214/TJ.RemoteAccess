@@ -132,6 +132,20 @@ esac''')
         self.check_unchanged()
         self.assertFalse((self.base / ".manager-pending").exists())
 
+    def test_status_command_argument_no_stdin_preserves_inspect_contract(self):
+        # Same fixed boundary and POSIX quoting as ManagerCore.InspectCommand.
+        script = self.script.read_text().split("\nmode=${1:-}", 1)[0] + "\nexit 2\n"
+        self.assertNotIn("systemctl restart", script)
+        quoted = "'" + script.replace("'", "'\\''") + "'"
+        r = subprocess.run(["/bin/sh", "-c", "bash -c " + quoted + " tjra-inspect inspect"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CURRENT=" + OLD, r.stdout)
+        self.assertIn("VERSION=0.5.6-preview", r.stdout)
+        self.assertIn("HEALTH=READY", r.stdout)
+        self.check_unchanged()
+        self.assertFalse((self.base / ".manager-pending").exists())
+
     def test_valid_update_and_reviewed_rollback(self):
         r = self.apply(self.make_zip())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

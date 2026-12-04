@@ -23,7 +23,7 @@ internal static class ManagerCore
     {
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = 1024 * 1024 };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.8");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.9");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return http;
     }
@@ -87,7 +87,7 @@ internal static class ManagerCore
     }
     // Copy to an exclusively-created file before verification. Keep the verified
     // bytes locked against modification while scp reads them.
-    internal static async Task VerifyZipAsync(string path, DirectoryArtifact artifact)
+    internal static async Task<string> VerifyZipAsync(string path, DirectoryArtifact artifact)
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length <= 0 || stream.Length > MaxZip || stream.Length != artifact.Bytes)
@@ -113,9 +113,33 @@ internal static class ManagerCore
                 (total += entry.Length) > 1024L*1024*1024)
                 throw new InvalidDataException("Unexpected ZIP path, type or size.");
         }
+        string? version = null;
         foreach (string rid in new[] { "linux-x64", "linux-arm64" })
-            foreach (string file in new[] { "TJ.RemoteAccess.Directory", "TJ.RemoteAccess.Directory.runtimeconfig.json", "TJ.RemoteAccess.Directory.deps.json" })
-                if (zip.GetEntry(rid + "/" + file) is null) throw new InvalidDataException("Missing Directory files.");
+        {
+            if (zip.GetEntry(rid + "/TJ.RemoteAccess.Directory") is null)
+                throw new InvalidDataException("Missing Directory executable.");
+            JsonDocument ReadMetadata(string file)
+            {
+                var e = zip.GetEntry(rid + "/" + file);
+                if (e is null || e.Length is < 1 or > 2 * 1024 * 1024)
+                    throw new InvalidDataException("Missing or oversized Directory metadata.");
+                using var data = e.Open();
+                return JsonDocument.Parse(data);
+            }
+            using var config = ReadMetadata("TJ.RemoteAccess.Directory.runtimeconfig.json");
+            using var deps = ReadMetadata("TJ.RemoteAccess.Directory.deps.json");
+            if (config.RootElement.GetProperty("runtimeOptions").GetProperty("tfm").GetString() != "net10.0")
+                throw new InvalidDataException("Directory package requires .NET 10.");
+            var versions = deps.RootElement.GetProperty("libraries").EnumerateObject()
+                .Where(x => x.Name.StartsWith("TJ.RemoteAccess.Directory/", StringComparison.Ordinal))
+                .Select(x => x.Name["TJ.RemoteAccess.Directory/".Length..]).ToArray();
+            if (versions.Length != 1 || !Regex.IsMatch(versions[0], @"\A0\.5\.[0-9]+-preview\z") ||
+                !int.TryParse(versions[0].Split('.')[2].Split('-')[0], out int patchVersion) || patchVersion < 6 ||
+                (version is not null && version != versions[0]))
+                throw new InvalidDataException("Unsupported or inconsistent Directory version.");
+            version = versions[0];
+        }
+        return version!;
     }
     internal static string OpenSsh(string name)
     {
@@ -130,70 +154,19 @@ internal static class ManagerCore
             "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"];
     }
-    internal static async Task<string> RunAsync(string executable, IEnumerable<string> args,
-        TimeSpan timeout, string? input = null, string? binaryOutput = null)
-    {
-        var psi = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null };
-        foreach (string a in args) psi.ArgumentList.Add(a);
-        using var process = Process.Start(psi) ?? throw new IOException("Unable to start required program.");
-        using var stop = new CancellationTokenSource(timeout);
-        async Task<string> ReadBounded(StreamReader reader, int max)
-        {
-            char[] buf = new char[4096];
-            var result = new StringBuilder();
-            int n;
-            while ((n = await reader.ReadAsync(buf.AsMemory(), stop.Token)) != 0)
-            {
-                if (result.Length + n > max) throw new IOException("Command response exceeds limit.");
-                result.Append(buf, 0, n);
-            }
-            return result.ToString();
-        }
-        async Task<string> ReadBinary()
-        {
-            await using var f = new FileStream(binaryOutput!, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            byte[] buf = new byte[65536]; long size = 0; int n;
-            while ((n = await process.StandardOutput.BaseStream.ReadAsync(buf.AsMemory(), stop.Token)) != 0)
-            {
-                if ((size += n) > MaxZip) throw new IOException("Artifact exceeds size limit.");
-                await f.WriteAsync(buf.AsMemory(0, n), stop.Token);
-            }
-            return "";
-        }
-        Task<string> stdout = binaryOutput is null ? ReadBounded(process.StandardOutput, 262144) : ReadBinary();
-        Task<string> stderr = ReadBounded(process.StandardError, 32768);
-        try
-        {
-            if (input is not null)
-            {
-                await process.StandardInput.WriteAsync(input.AsMemory(), stop.Token);
-                process.StandardInput.Close();
-            }
-            await process.WaitForExitAsync(stop.Token);
-            string output = await stdout;
-            string error = await stderr;
-            if (process.ExitCode != 0)
-                throw new IOException("Command exit " + process.ExitCode + ": " +
-                    (input is not null ? output + "\n" : "") + error);
-            return output.Trim();
-        }
-        catch
-        {
-            // Do not assume terminating the local SSH process cancels a remote
-            // operation. The caller reports UNKNOWN on transport interruption.
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            throw;
-        }
-    }
+    internal static Task<string> RunAsync(string executable, IEnumerable<string> args,
+        TimeSpan timeout, string? input = null, string? binaryOutput = null) =>
+        ManagerProcess.RunAsync(executable, args, timeout, input, binaryOutput);
     internal static Task<string> SshAsync(string key, string command, string? input = null, int seconds = 45) =>
-        RunAsync(OpenSsh("ssh.exe"), SshOptions(key).Concat(["-T", SshTarget, command]), TimeSpan.FromSeconds(seconds), input);
-    internal static async Task<string> ApplyAsync(string key, string path, DirectoryArtifact artifact, string expectedCurrent)
+        RunAsync(OpenSsh("ssh.exe"), SshOptions(key).Concat(input is null ? ["-n", "-T", SshTarget, command] : ["-T", SshTarget, command]), TimeSpan.FromSeconds(seconds), input);
+    internal static async Task<string> ApplyAsync(string key, string path, DirectoryArtifact artifact, string expectedCurrent, Action<string>? progress = null)
     {
         if (!Hex(expectedCurrent,40) || !Hex(artifact.Revision,40) || !Hex(artifact.Digest,64))
             throw new InvalidDataException("Expected reviewed revision and artifact digest.");
+        progress?.Invoke("Checking trusted HTTPS and verifying package SHA-256");
         await HealthAsync();
         await VerifyZipAsync(path, artifact);
+        progress?.Invoke("Creating protected remote staging folder");
         string remote = await SshAsync(key, "umask 077; mktemp -d /tmp/tjra-manager.XXXXXXXX");
         if (!Regex.IsMatch(remote, @"\A/tmp/tjra-manager\.[A-Za-z0-9]{8}\z"))
             throw new IOException("Unexpected remote staging path; no deployment attempted.");
@@ -204,8 +177,10 @@ internal static class ManagerCore
                 // Re-hash while holding the file open against replacement.
                 if (!Convert.ToHexString(await SHA256.HashDataAsync(locked)).Equals(artifact.Digest, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("ZIP changed after verification.");
+                progress?.Invoke("Uploading verified ZIP via SCP");
                 await RunAsync(OpenSsh("scp.exe"), SshOptions(key).Concat(["--", Path.GetFullPath(path), SshTarget + ":" + remote + "/artifact.zip"]), TimeSpan.FromMinutes(5));
             }
+            progress?.Invoke("Remote SHA-256, release validation, switch and service health");
             return await SshAsync(key, "sudo -n bash -s -- apply " + expectedCurrent + " " +
                 artifact.Revision + " " + artifact.Digest + " " + remote + "/artifact.zip",
                 UpdateScript(), 240);
@@ -222,8 +197,21 @@ internal static class ManagerCore
             throw new InvalidDataException("Expected current and rollback revisions.");
         return SshAsync(key, "sudo -n bash -s -- rollback " + expectedCurrent + " " + expectedTarget, UpdateScript(), 240);
     }
-    internal static Task<string> PreflightAsync(string key) =>
-        SshAsync(key, "sudo -n bash -s -- inspect", UpdateScript());
+    // Read-only preflight uses the exact reviewed inspect prefix of the
+    // updater, sent as a fixed shell argument, with stdin disabled.
+    internal static string InspectCommand(string updater)
+    {
+        const string boundary = "\nmode=${1:-}";
+        int i = updater.IndexOf(boundary, StringComparison.Ordinal);
+        if (i < 0 || !updater[..i].Contains("if [[ ${1:-} == inspect && $# == 1 ]]; then", StringComparison.Ordinal))
+            throw new InvalidDataException("Missing reviewed inspect boundary.");
+        string script = updater[..i] + "\nexit 2\n";
+        return "sudo -n bash -c '" + script.Replace("'", "'\\''") + "' tjra-inspect inspect";
+    }
+    internal static Task<string> ReadOnlySshAsync(string key, string command, Action<string>? progress = null) =>
+        ManagerProcess.ReadOnlyRetryAsync(() => SshAsync(key, command, seconds: 25), progress);
+    internal static Task<string> PreflightAsync(string key, Action<string>? progress = null) =>
+        ReadOnlySshAsync(key, InspectCommand(UpdateScript()), progress);
     internal static string UpdateScript()
     {
         using var stream = typeof(ManagerCore).Assembly.GetManifestResourceStream("TJRA.DirectoryUpdate")

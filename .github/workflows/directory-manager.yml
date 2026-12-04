@@ -7,9 +7,10 @@ on:
       - 'src/TJRemoteAccess.Core/TJ.RemoteAccess.DirectoryManager.csproj'
       - 'tests/TJ.RemoteAccess.DirectoryManager.Tests.csproj'
       - 'tests/directory_manager_tests.cs'
+      - 'tests/directory_manager_reliability_tests.cs'
       - 'tests/test_directory_manager_update.py'
       - 'tools/tjra-directory-manager-update.sh'
-      - 'docs/DIRECTORY_MANAGER_0_5_8_KO.md'
+      - 'docs/DIRECTORY_MANAGER_0_5_9_KO.md'
       - '.github/workflows/directory-manager.yml'
   workflow_dispatch:
 permissions:
@@ -42,7 +43,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/manager-test-results/manager.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 13 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
+          if ([int]$counts.total -lt 30 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
       - name: Publish standalone .NET 10 LTS Windows x64 Manager
         shell: pwsh
         run: |
@@ -59,10 +60,57 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           "$hash  TJ.RemoteAccess.DirectoryManager.exe" | Set-Content -Encoding ascii "$exe.sha256"
           Copy-Item LICENSE -Destination $dest
-          Copy-Item docs/DIRECTORY_MANAGER_0_5_8_KO.md -Destination $dest
+          Copy-Item docs/DIRECTORY_MANAGER_0_5_9_KO.md -Destination $dest
           git archive --format=zip "--output=$dest/source.zip" $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.8-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.9-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true; distribution='single-file' } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+      - name: Publish alternative ordinary self-contained folder
+        shell: pwsh
+        run: |
+          $project = 'src/TJRemoteAccess.Core/TJ.RemoteAccess.DirectoryManager.csproj'
+          $dest = 'out/manager-folder-dist'
+          dotnet publish $project -c Release -r win-x64 --self-contained true -p:TjraManagerTargetFramework=net10.0-windows -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o $dest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $dest 'TJ.RemoteAccess.DirectoryManager.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Folder Manager EXE missing' }
+          if (-not (Test-Path (Join-Path $dest 'TJ.RemoteAccess.DirectoryManager.dll'))) { throw 'Folder managed assembly missing' }
+          $p = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Folder Manager resource startup test failed' }
+          $root = (Resolve-Path $dest).Path
+          $files = @(Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName | ForEach-Object {
+            @{ path=[IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; bytes=$_.Length }
+          })
+          $files | ForEach-Object { "$($_.sha256)  $($_.path)" } | Set-Content -Encoding utf8 "$dest/SHA256SUMS"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.9-preview'; runtime='net10.0-windows'; unsigned=$true; distribution='folder'; files=$files } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          Copy-Item LICENSE -Destination $dest
+          Copy-Item docs/DIRECTORY_MANAGER_0_5_9_KO.md -Destination $dest
+          Copy-Item out/manager-dist/source.zip -Destination $dest
+      - name: Record available Defender scan evidence (never disable or exclude)
+        shell: pwsh
+        run: |
+          $report = @{ status='NOT_AVAILABLE'; note='No active Defender scanner verified on this runner.' }
+          $roots = @((Resolve-Path out/manager-dist).Path, (Resolve-Path out/manager-folder-dist).Path)
+          $detected = $false
+          try {
+            if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
+              $mp = Get-MpComputerStatus -ErrorAction Stop
+              if ($mp.AntivirusEnabled -and $mp.RealTimeProtectionEnabled) {
+                foreach ($root in $roots) { Start-MpScan -ScanType CustomScan -ScanPath $root -ErrorAction Stop }
+                $hits = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object {
+                  $resources = ($_.Resources -join ' ')
+                  @($roots | Where-Object { $resources.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
+                })
+                $detected = $hits.Count -gt 0
+                $report = @{ status= $(if ($detected) {'DETECTED'} else {'NO_MATCHING_DETECTION_REPORTED'}); signatureVersion=$mp.AntivirusSignatureVersion; note='Not a proof of safety; Chrome reputation is separate.' }
+              }
+            }
+          } catch {
+            $report = @{ status='UNCONFIRMED'; note='Scanner query or scan failed; local independent scan is required.' }
+          }
+          $report | ConvertTo-Json | Set-Content -Encoding utf8 out/manager-dist/defender-scan.json
+          $report | ConvertTo-Json | Set-Content -Encoding utf8 out/manager-folder-dist/defender-scan.json
+          if ($detected) { throw 'Defender reported a detection for a Manager package; delivery blocked.' }
+          if (-not (Test-Path out/manager-dist/TJ.RemoteAccess.DirectoryManager.exe) -or -not (Test-Path out/manager-folder-dist/TJ.RemoteAccess.DirectoryManager.exe)) { throw 'Manager executable disappeared; delivery blocked.' }
       - name: Upload Manager test evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -73,7 +121,14 @@ jobs:
       - name: Upload Directory Manager standalone EXE
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.8-Directory-Manager-win-x64
+          name: TJ.RemoteAccess-0.5.9-Directory-Manager-win-x64
           path: out/manager-dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Directory Manager folder distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: TJ.RemoteAccess-0.5.9-Directory-Manager-Folder-win-x64
+          path: out/manager-folder-dist/
           if-no-files-found: error
           retention-days: 14

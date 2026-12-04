@@ -71,10 +71,12 @@ for concrete implementation blockers. The static audit never approves deployment
   short-lived one-use Viewer identity ticket and mutual TLS are mandatory.
   The Viewer tries LAN before P2P and never falls back after authentication failure.
   See docs/ID_LAN_0_5_7_KO.md and docs/ID_DIRECT_CONNECTION_KO.md.
-- Directory Manager **0.5.8-preview**: standalone Windows x64 .NET 10 LTS EXE,
-  using the existing trusted OpenSSH host/key. Verified GitHub Actions artifact
-  selection, SHA-256 checks, reviewed Directory update and rollback. See
-  docs/DIRECTORY_MANAGER_0_5_8_KO.md and the Directory Manager workflow.
+- Directory Manager **0.5.9-preview**: Windows x64 .NET 10 LTS single EXE
+  and ordinary self-contained folder distributions. Existing trusted OpenSSH
+  host/key, pipe-safe diagnostics, bounded read-only retries, optional key
+  path preferences, revision comparison, verified GitHub Actions artifacts,
+  reviewed update/rollback and local operation history. See
+  docs/DIRECTORY_MANAGER_0_5_9_KO.md and the Directory Manager workflow.
   Server/Viewer/Directory remain 0.5.7-preview; live deployment acceptance is separate.
   0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
   enrollment state, Server registration/Binding diagnostics and a compact

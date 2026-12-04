@@ -55,7 +55,9 @@ public sealed class DirectoryManagerTests
         using var zip = ZipFile.Open(p,ZipArchiveMode.Create);
         foreach (string rid in new[] { "linux-x64", "linux-arm64" })
             foreach (string name in new[] {"TJ.RemoteAccess.Directory","TJ.RemoteAccess.Directory.runtimeconfig.json","TJ.RemoteAccess.Directory.deps.json"})
-                using (var w = new StreamWriter(zip.CreateEntry(rid+"/"+name).Open())) w.Write("fixture");
+                using (var w = new StreamWriter(zip.CreateEntry(rid+"/"+name).Open()))
+                    w.Write(name.EndsWith(".runtimeconfig.json") ? """{"runtimeOptions":{"tfm":"net10.0"}}""" :
+                        name.EndsWith(".deps.json") ? """{"libraries":{"TJ.RemoteAccess.Directory/0.5.7-preview":{}}}""" : "fixture");
         if (extra is not null)
         {
             var e = zip.CreateEntry(extra);
@@ -72,7 +74,7 @@ public sealed class DirectoryManagerTests
     [Fact] public async Task ExactArchiveAcceptedWrongDigestRejected()
     {
         string p=Zip();
-        try { var a=ForZip(p); await ManagerCore.VerifyZipAsync(p,a);
+        try { var a=ForZip(p); Assert.Equal("0.5.7-preview",await ManagerCore.VerifyZipAsync(p,a));
             await Assert.ThrowsAsync<InvalidDataException>(()=>ManagerCore.VerifyZipAsync(p,a with { Digest=Sha }));
             await Assert.ThrowsAsync<InvalidDataException>(()=>ManagerCore.VerifyZipAsync(p,a with { Bytes=a.Bytes+1 }));
         } finally { File.Delete(p); }
