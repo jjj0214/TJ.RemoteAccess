@@ -47,7 +47,7 @@ internal sealed class PreviewInstallerForm : Form
 
     internal PreviewInstallerForm()
     {
-        Text = "TJ.RemoteAccess Setup - 0.5.3 Preview";
+        Text = "TJ.RemoteAccess Setup v" + (System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "unknown") + "-preview";
         Width = 740;
         Height = 640;
         MinimumSize = new Size(650, 545);

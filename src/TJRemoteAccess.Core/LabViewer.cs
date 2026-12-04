@@ -82,6 +82,14 @@ internal sealed class LabViewerForm : Form
     private LabViewerConnectionOptions _options;
     private readonly System.Windows.Forms.Timer _reconnectTimer = new() { Interval = 4000 };
     private int _reconnectAttempts;
+    private LabViewerProfile? _retryProfile;
+#if TJRA_STANDALONE_PREVIEW
+    private LabIdDialogs.ConnectRequest? _retryId;
+#endif
+    private LabSessionHealth? _health;
+    private string _lastSessionDiagnostics = "";
+    private readonly Label _linkHealth = new() { Text = "Disconnected", AutoSize = true, Padding = new Padding(8,6,0,0) };
+    private readonly LabAuditWriter _viewerAudit = new(Path.Combine(LabCertificates.ConfigDirectory,"Audit","Viewer"));
     private LabViewerProfile? _activeProfile;
     private DateTimeOffset _connectedAt;
     private ToolStripMenuItem? _ctrlToggle;
@@ -108,7 +116,7 @@ internal sealed class LabViewerForm : Form
         Dock = DockStyle.Fill, BackColor = Color.FromArgb(30, 30, 30),
         SizeMode = PictureBoxSizeMode.Zoom
     };
-    private readonly SemaphoreSlim _outgoingMutex = new(1);
+    private SemaphoreSlim _outgoingMutex = new(1);
     private readonly HashSet<ushort> _heldKeys = new();
     private CancellationTokenSource? _stop;
     private TcpClient? _tcp;
@@ -124,7 +132,7 @@ internal sealed class LabViewerForm : Form
     private bool _connected;
     private bool _loadingProfiles;
     private bool _connecting;
-    private readonly System.Windows.Forms.Timer _keepAlive = new() { Interval = 5000 };
+    // KeepAlive is a per-session background task; never depend on the UI message pump.
 
     internal LabViewerForm(LabViewerProfileStore profileStore, LabViewerLaunchOptions? launch = null)
     {
@@ -137,7 +145,7 @@ internal sealed class LabViewerForm : Form
                 _transferFilesWindow?.ReportStatus(message);
             }, (done, total) => _transferFilesWindow?.ReportProgress(done, total));
 #if TJRA_STANDALONE_PREVIEW
-        Text = "TJ.RemoteAccess Viewer - PREVIEW";
+        Text = "TJ.RemoteAccess Viewer v" + LabWire.RunningVersion + "-preview";
 #else
         Text = "TJ.RemoteAccess Lab Viewer - TEST ONLY";
 #endif
@@ -159,6 +167,7 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_addPassword);
 #if TJRA_STANDALONE_PREVIEW
         toolbar.Controls.Add(_quickConnect);
+        toolbar.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
         _connect.Text = "Connect saved";
         _quickConnect.Click += async (_, _) => await ConnectUnifiedAsync();
 #endif
@@ -186,6 +195,7 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_snapshot);
         toolbar.Controls.Add(_sendTaskManager);
         toolbar.Controls.Add(_transferFiles);
+        toolbar.Controls.Add(_linkHealth);
         _canvasHost.Controls.Add(_picture);
 #if TJRA_STANDALONE_PREVIEW
         _recentView = new LabRecentServersView(_recentStore, ConnectRecentAsync);
@@ -296,15 +306,21 @@ internal sealed class LabViewerForm : Form
         Deactivate += async (_, _) => await ReleaseHeldKeysAsync();
         _picture.LostFocus += async (_, _) => await ReleaseHeldKeysAsync();
         FormClosing += (_, _) => { _manualDisconnect = true; Disconnect(); };
-        _keepAlive.Tick += async (_, _) => {
-            if (_connected)
-                await SendAsync(LabMessage.KeepAlive, ReadOnlyMemory<byte>.Empty);
-        };
-        _keepAlive.Start();
+        FormClosed += (_, _) => _ = _viewerAudit.DisposeAsync();
         _reconnectTimer.Tick += async (_, _) => {
             _reconnectTimer.Stop();
-            if (!_connected && !_connecting && SelectedProfile is not null)
-                await ConnectAsync();
+            if (_connected || _connecting || _manualDisconnect) return;
+#if TJRA_STANDALONE_PREVIEW
+            if (_retryId is { } id)
+            {
+                _retryId = null;
+                if (_options.AutoReconnectId && id.ExpectedPin is { Length:64 })
+                    await ConnectByIdAsync(explicitRequest: id);
+                return;
+            }
+#endif
+            if (_retryProfile is { } profile && _options.AutoReconnect)
+                await ConnectAsync(resolvedProfile: profile, autoRetry: true);
         };
         ReloadProfiles(launch?.ProfileId);
         if (launch is { Connect: true })
@@ -330,8 +346,10 @@ internal sealed class LabViewerForm : Form
         session.DropDownItems.Add("Connect (&ID or IP)...", null, async (_, _) => await ConnectUnifiedAsync());
         session.DropDownItems.Add("ID connection check / advanced...", null, async (_, _) => await ConnectByIdAsync());
         session.DropDownItems.Add("Copy connection diagnostics", null, (_, _) =>
-            LabIdDialogs.CopyText(this, _status.Text.Contains(_idDiagnostics, StringComparison.Ordinal) ? _status.Text :
-                _status.Text + Environment.NewLine + _idDiagnostics));
+            LabIdDialogs.CopyText(this, "TJ.RemoteAccess Viewer v" + LabWire.RunningVersion +
+                " diagnostics (review before sharing)" + Environment.NewLine + _status.Text +
+                Environment.NewLine + (_health?.Describe() ?? "") + Environment.NewLine +
+                _lastSessionDiagnostics + Environment.NewLine + _idDiagnostics));
 #endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
         session.DropDownItems.Add("&New connection...", null, (_, _) => {
@@ -546,7 +564,7 @@ internal sealed class LabViewerForm : Form
         var profile = _activeProfile;
         if (!_connected || _tls is null || profile is null)
         {
-            MessageBox.Show(this, "Not connected.", "Connection information");
+            MessageBox.Show(this, _lastSessionDiagnostics.Length == 0 ? "Not connected." : _lastSessionDiagnostics, "Connection information");
             return;
         }
         string details = string.Join(Environment.NewLine,
@@ -561,6 +579,7 @@ internal sealed class LabViewerForm : Form
             "Session started (UTC): " + _connectedAt.ToString("u"),
             "Preferred JPEG quality: " + _options.JpegQuality,
             "Preferred FPS: " + _options.FramesPerSecond,
+            "Health: " + (_health?.Describe() ?? "not available"),
             "Secure desktop / UAC: Not supported");
         MessageBox.Show(this, details, "TJ.RemoteAccess - Connection information",
             MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -870,8 +889,9 @@ private LabViewerProfile? SelectedProfile =>
         _host.Enabled = !busy && SelectedProfile is not null;
         _port.Enabled = !busy && SelectedProfile is not null;
         _connect.Enabled = !busy && SelectedProfile is not null;
-        _disconnect.Enabled = busy;
-        _disconnect.Text = _connecting && !_connected ? "Cancel connection" : "Disconnect";
+        _disconnect.Enabled = busy || _reconnectTimer.Enabled;
+        _disconnect.Text = !busy && _reconnectTimer.Enabled ? "Cancel reconnect" :
+            _connecting && !_connected ? "Cancel connection" : "Disconnect";
 #if TJRA_STANDALONE_PREVIEW
         _reconnect.Enabled = !_connecting && (_idSession ?
             _lastIdRequest is not null : SelectedProfile is not null);
@@ -881,7 +901,7 @@ private LabViewerProfile? SelectedProfile =>
         _transferFiles.Enabled = CanControl;
         _sendFile.Enabled = CanControl;
         _receiveFile.Enabled = CanControl;
-        _connectionInfo.Enabled = _connected;
+        _connectionInfo.Enabled = _connected || _lastSessionDiagnostics.Length > 0;
         _refreshScreen.Enabled = _connected && !_displayPaused;
         _pauseDisplay.Enabled = _connected;
         _snapshot.Enabled = _connected && _picture.Image is not null;
@@ -1010,6 +1030,8 @@ private LabViewerProfile? SelectedProfile =>
     private async Task ConnectByIdAsync(bool reuseLast = false, LabIdDialogs.ConnectRequest? explicitRequest = null)
     {
         if (_connecting || _connected || _tcp is not null) return;
+        _reconnectTimer.Stop();
+        _retryId = null; _retryProfile = null;
         LabIdDialogs.ConnectRequest? request = null;
         LabIdEndpoint? endpoint = null;
         Stream? p2p = null;
@@ -1228,10 +1250,17 @@ private LabViewerProfile? SelectedProfile =>
     private async Task ConnectAsync(LabQuickPasswordRequest? quick = null,
         LabViewerProfile? resolvedProfile = null, string? directoryPin = null,
         string? idRoute = null, Stream? externalTransport = null, string? suppliedPassword = null,
-        X509Certificate2? interactiveIdentity = null)
+        X509Certificate2? interactiveIdentity = null, bool autoRetry = false)
     {
         if (_connecting || _connected || _tcp is not null || _externalTransport is not null)
         { externalTransport?.Dispose(); return; }
+        _reconnectTimer.Stop();
+#if TJRA_STANDALONE_PREVIEW
+        _retryId = null;
+#endif
+        if (!autoRetry) { _retryProfile = null; _reconnectAttempts = 0; }
+        // A stale writer from a retired connection cannot take this new gate.
+        _outgoingMutex = new SemaphoreSlim(1,1);
         _externalTransport = externalTransport;
         _idSession = directoryPin is not null;
         _connectionRoute = _idSession ? idRoute ?? "ID / direct TLS" : "IP / direct TLS";
@@ -1350,6 +1379,7 @@ private LabViewerProfile? SelectedProfile =>
                 TargetHost = "localhost", // exact DER pin, not DNS-based PKI trust
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                ApplicationProtocols = LabWire.HealthProtocols(),
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                 RemoteCertificateValidationCallback = (_, cert, _, _) =>
                 {
@@ -1420,7 +1450,12 @@ private LabViewerProfile? SelectedProfile =>
                     LabWire.CaptureSettings((byte)_options.JpegQuality, (byte)_options.FramesPerSecond), token);
             _activeProfile = profile;
             _connectedAt = DateTimeOffset.UtcNow;
+            _health = new LabSessionHealth(_tls.NegotiatedApplicationProtocol == LabWire.HealthProtocol);
             _connected = true;
+            _retryProfile = null;
+            _linkHealth.Text = "Connected / checking";
+            _linkHealth.ForeColor = SystemColors.ControlText;
+            _viewerAudit.TryRecord("Connected", "v" + LabWire.RunningVersion + " / " + _connectionRoute + " / " + _health.Describe());
             _manualDisconnect = false;
             _reconnectAttempts = 0;
             _reconnectTimer.Stop();
@@ -1430,9 +1465,12 @@ private LabViewerProfile? SelectedProfile =>
 #if TJRA_STANDALONE_PREVIEW
             RememberSuccessfulServer(profile);
 #endif
-            // JPEG decode runs off UI thread; only final bitmap swap uses UI.
+            // Both transport loops belong to this exact stream and writer.
             var activeStream = _tls;
-            _ = Task.Run(() => ReadFramesAsync(activeStream, token), token);
+            var activeHealth = _health;
+            var activeWriter = _outgoingMutex;
+            _ = Task.Run(() => ReadFramesAsync(activeStream, activeHealth, token), token);
+            _ = Task.Run(() => KeepAliveAsync(activeStream, activeWriter, activeHealth, token), token);
         }
         catch (Exception ex)
         {
@@ -1443,9 +1481,11 @@ private LabViewerProfile? SelectedProfile =>
                 else if (_idSession) ShowConnectionFailure("ID connection", phase, ex);
                 else _status.Text = "Connection failed: " + ex.Message;
             }
-            if (!_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
-                _options.MayAutoReconnect(SelectedProfile?.AuthMode == "Certificate", _manualDisconnect))
+            if (autoRetry && !_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
+                LabSessionHealth.IsTransportFailure(ex) && resolvedProfile is not null &&
+                _options.MayAutoReconnect(resolvedProfile.AuthMode == "Certificate", _manualDisconnect))
             {
+                _retryProfile = resolvedProfile.Copy();
                 _reconnectAttempts++;
                 _reconnectTimer.Start();
             }
@@ -1578,15 +1618,21 @@ private LabViewerProfile? SelectedProfile =>
     }
 #endif
 
-    private async Task ReadFramesAsync(SslStream stream, CancellationToken token)
+    private async Task ReadFramesAsync(SslStream stream, LabSessionHealth health, CancellationToken token)
     {
+        Exception? failure = null;
         try
         {
             while (!token.IsCancellationRequested)
             {
-                using var frameDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                frameDeadline.CancelAfter(TimeSpan.FromSeconds(25));
-                var packet = await LabWire.ReadAsync(stream, frameDeadline.Token);
+                var packet = await LabWire.ReadSessionAsync(stream, token);
+                health.Received();
+                if (packet.Type == LabMessage.KeepAlive)
+                {
+                    if (!health.AcceptEcho(packet.Payload))
+                        throw new InvalidDataException("Unexpected heartbeat echo.");
+                    continue;
+                }
                 // File packets share the authenticated TLS stream, not the JPEG decoder.
                 if (LabViewerTransfers.IsFileMessage(packet.Type))
                 {
@@ -1649,7 +1695,7 @@ private LabViewerProfile? SelectedProfile =>
                             {
 #if TJRA_STANDALONE_PREVIEW
                                 _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
-                                               $"{_desktopWidth}x{_desktopHeight} | {_connectionRoute} | no relay";
+                                               $"{_desktopWidth}x{_desktopHeight} | {_connectionRoute} | no relay | {health.State}";
 #else
                                 _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
                                                $"{_desktopWidth}x{_desktopHeight} | LAB ONLY";
@@ -1670,35 +1716,105 @@ private LabViewerProfile? SelectedProfile =>
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException
-                                   or OperationCanceledException or ObjectDisposedException
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException
+                                   or OperationCanceledException or ObjectDisposedException or SocketException
+                                   or AuthenticationException or InvalidOperationException
                                    or ArgumentException or System.Runtime.InteropServices.ExternalException)
+        { failure = ex; }
+        finally
         {
-            if (!token.IsCancellationRequested && !IsDisposed && ReferenceEquals(_tls, stream))
-                ShowStatus("Disconnected: " + ex.Message);
+            if (!token.IsCancellationRequested)
+                EndSession(stream, health, "receive", failure ?? new EndOfStreamException("Reader ended."), token);
         }
-        finally {
-            if (!IsDisposed)
-                try {
-                    BeginInvoke(new Action(() => {
-                        // An old reader must never close a newly connected session.
-                        if (ReferenceEquals(_tls, stream))
-                        {
-                            bool retry = !_idSession && _options.MayAutoReconnect(
-                                SelectedProfile?.AuthMode == "Certificate", _manualDisconnect);
-                            Disconnect();
-                            if (retry && _reconnectAttempts < 3)
-                            {
-                                _reconnectAttempts++;
-                                _reconnectTimer.Start();
-                                _status.Text = "Connection lost; certificate reconnect attempt " +
-                                    _reconnectAttempts + "/3 scheduled.";
-                            }
-                        }
-                    }));
+    }
+
+    private async Task KeepAliveAsync(SslStream stream, SemaphoreSlim writer, LabSessionHealth health, CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(LabWire.HeartbeatInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false) && health.Ended is null)
+            {
+                // One pending heartbeat per session. No UI timer and no queued bursts.
+                ReportHealth(health,stream);
+                ReadOnlyMemory<byte> ping = health.Negotiated ? health.Ping() : ReadOnlyMemory<byte>.Empty;
+                await LabWire.WriteAsync(stream, writer, LabMessage.KeepAlive, ping, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException or
+            InvalidOperationException or SocketException or OperationCanceledException)
+        { if (!token.IsCancellationRequested) EndSession(stream,health,"heartbeat write",ex,token); }
+    }
+
+    private void ReportHealth(LabSessionHealth health,SslStream stream)
+    {
+        if (IsDisposed || !health.TryQueueUi()) return;
+        try
+        {
+            BeginInvoke(new Action(() => {
+                try
+                {
+                    if (!IsDisposed && ReferenceEquals(_tls,stream) && ReferenceEquals(_health,health))
+                    {
+                        _linkHealth.Text = health.State + (health.RttMs >= 0 ? " / RTT " + health.RttMs + " ms" : "");
+                        _linkHealth.ForeColor = health.State == "Delayed" ? Color.DarkOrange :
+                            health.State == "Checking" ? SystemColors.ControlText : Color.DarkGreen;
+                    }
                 }
-                catch (InvalidOperationException) { }
+                finally { health.UiDone(); }
+            }));
         }
+        catch (InvalidOperationException) { health.UiDone(); }
+    }
+
+    private void EndSession(SslStream stream,LabSessionHealth health,string stage,Exception failure,CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return;
+        failure = LabWire.DeadlineFailure(stream) ?? failure;
+        string reason = stage + ": " + failure.GetType().Name + " / " + failure.Message;
+        if (!health.EndOnce(reason)) return;
+        _viewerAudit.TryRecord("TransportEnded", reason + "; " + health.Describe());
+        // Retire this exact transport even if the GUI thread is blocked.
+        try { stream.Dispose(); } catch (Exception e) when (e is IOException or InvalidOperationException) { }
+        if (IsDisposed) return;
+        try
+        {
+            BeginInvoke(new Action(() => {
+                // An old reader/writer must never close a newly connected session.
+                if (!ReferenceEquals(_tls,stream) || !ReferenceEquals(_health,health)) return;
+                bool retry = ! _manualDisconnect && LabSessionHealth.IsTransportFailure(failure);
+                var profile = _activeProfile?.Copy();
+                bool directRetry = retry && !_idSession &&
+                    _options.MayAutoReconnect(profile?.AuthMode == "Certificate", _manualDisconnect);
+#if TJRA_STANDALONE_PREVIEW
+                var id = retry && _idSession && _options.AutoReconnectId &&
+                    _lastIdRequest is { ExpectedPin.Length:64 } request ? request : null;
+#endif
+                Disconnect();
+#if TJRA_STANDALONE_PREVIEW
+                if (id is not null)
+                {
+                    // One new attempt, with the same verified full pin and fresh
+                    // authentication/approval. Never retain a grant or password.
+                    _retryId = id;
+                    _reconnectTimer.Start();
+                    _status.AppendText("\r\nID reconnect scheduled; fresh authorization required.");
+                    UpdateProfileControls();
+                }
+                else
+#endif
+                if (directRetry && profile is not null && _reconnectAttempts < 3)
+                {
+                    _retryProfile = profile;
+                    _reconnectAttempts++;
+                    _reconnectTimer.Start();
+                    _status.AppendText("\r\nCertificate reconnect attempt " + _reconnectAttempts + "/3 scheduled.");
+                    UpdateProfileControls();
+                }
+            }));
+        }
+        catch (InvalidOperationException) { }
     }
 
     private void ShowStatus(string text)
@@ -1720,7 +1836,14 @@ private LabViewerProfile? SelectedProfile =>
         var token = _stop?.Token ?? throw new IOException("Transfer session has ended.");
         if (!_connected || token.IsCancellationRequested)
             throw new IOException("Transfer connection is not active.");
-        await LabWire.WriteAsync(stream, _outgoingMutex, type, payload, token);
+        var writer = _outgoingMutex;
+        var health = _health;
+        try { await LabWire.WriteAsync(stream, writer, type, payload, token); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+        {
+            if (health is not null && !token.IsCancellationRequested) EndSession(stream,health,"transfer write",ex,token);
+            throw;
+        }
     }
 
     private async Task SendAsync(LabMessage type, ReadOnlyMemory<byte> payload)
@@ -1728,11 +1851,13 @@ private LabViewerProfile? SelectedProfile =>
         var tls = _tls;
         var token = _stop?.Token ?? CancellationToken.None;
         if (!_connected || tls is null || token.IsCancellationRequested) return;
-        try { await LabWire.WriteAsync(tls, _outgoingMutex, type, payload, token); }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException
+        var writer = _outgoingMutex;
+        var health = _health;
+        try { await LabWire.WriteAsync(tls, writer, type, payload, token); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
                                    or ObjectDisposedException or InvalidOperationException)
         {
-            if (!IsDisposed) ShowStatus("Input connection closed: " + ex.Message);
+            if (health is not null && !token.IsCancellationRequested) EndSession(tls,health,"control write",ex,token);
         }
     }
 
@@ -1811,9 +1936,18 @@ private LabViewerProfile? SelectedProfile =>
 #if TJRA_STANDALONE_PREVIEW
         _idLookup?.Cancel();
 #endif
+        var endedHealth = _health;
+        var endedTransport = _externalTransport;
+        _health = null;
         _connected = false;
+        _linkHealth.Text = "Disconnected";
+        _linkHealth.ForeColor = SystemColors.ControlText;
         _activeProfile = null;
         _reconnectTimer.Stop();
+        _retryProfile = null;
+#if TJRA_STANDALONE_PREVIEW
+        _retryId = null;
+#endif
         _remoteFileClient.Disconnect();
         _transfers.Disconnect();
         _transferFilesWindow?.SessionClosed();
@@ -1826,6 +1960,20 @@ private LabViewerProfile? SelectedProfile =>
         _tls?.Dispose();
         _tcp = null;
         _tls = null;
+        if (endedHealth is not null)
+        {
+            endedHealth.EndOnce(_manualDisconnect ? "Local disconnect" : "Session closed");
+            _lastSessionDiagnostics = "Disconnected: " + endedHealth.Ended + Environment.NewLine +
+                "Route=" + _connectionRoute + "; " + endedHealth.Describe();
+#if TJRA_STANDALONE_PREVIEW
+            if (endedTransport is LabP2pPipe pipe)
+            {
+                _lastSessionDiagnostics += Environment.NewLine + pipe.Diagnostics;
+                _viewerAudit.TryRecord("Carrier",pipe.Diagnostics);
+            }
+#endif
+            _viewerAudit.TryRecord("Disconnected",_lastSessionDiagnostics);
+        }
         _stop?.Dispose();
         _stop = null;
         lock (_clipboardGuard)
@@ -1845,7 +1993,7 @@ private LabViewerProfile? SelectedProfile =>
         if (!IsDisposed) {
             ReloadProfiles();
             UpdateProfileControls();
-            _status.Text = "Disconnected. Choose a saved server to reconnect.";
+            _status.Text = _lastSessionDiagnostics.Length == 0 ? "Disconnected. Choose a saved server to reconnect." : _lastSessionDiagnostics;
 #if TJRA_STANDALONE_PREVIEW
             _recentView?.Reload();
 #endif
@@ -1856,10 +2004,10 @@ private LabViewerProfile? SelectedProfile =>
     {
         if (disposing) {
             _picture.Image?.Dispose();
-            _keepAlive.Dispose();
+            // Network tasks already own their exact retired stream/gate.
             _reconnectTimer.Dispose();
             _transfers.Dispose();
-            _outgoingMutex.Dispose();
+            // The managed semaphore may still be unwinding a canceled write.
         }
         base.Dispose(disposing);
     }

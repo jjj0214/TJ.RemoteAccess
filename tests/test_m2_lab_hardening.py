@@ -31,8 +31,8 @@ class LabHardeningContracts(unittest.TestCase):
         # frames use a separate, still bounded 48 KiB file-chunk ceiling.
         self.assertGreaterEqual(server.count("LabWire.MaxControlPacketBytes"), 1)
         self.assertIn("LabFileTransfer.MaxPacketBytes", server)
-        self.assertIn(".WaitAsync(TimeSpan.FromSeconds(25), token)", server)
-        self.assertIn(".WaitAsync(TimeSpan.FromSeconds(10), token)", server)
+        self.assertIn("LabWire.ReadSessionAsync(tls, token, LabFileTransfer.MaxPacketBytes)", server)
+        self.assertIn("LabWire.TryWriteLatestFrameAsync", server)
         self.assertIn("_sessions.Clear()", server)
         self.assertIn("_running = false", server)
         self.assertIn("_running = true", server)
@@ -45,7 +45,9 @@ class LabHardeningContracts(unittest.TestCase):
 
     def test_viewer_has_read_deadline_and_bounded_paint_backlog(self):
         viewer = (CORE / "LabViewer.cs").read_text(encoding="utf-8")
-        self.assertIn("frameDeadline.CancelAfter(TimeSpan.FromSeconds(25))", viewer)
+        self.assertIn("LabWire.ReadSessionAsync(stream, token)", viewer)
+        self.assertIn("new PeriodicTimer(LabWire.HeartbeatInterval)", viewer)
+        self.assertNotIn("_keepAlive.Tick", viewer)
         self.assertIn("Interlocked.CompareExchange(ref _frameUpdatePending", viewer)
         self.assertIn("Interlocked.Exchange(ref _frameUpdatePending", viewer)
         self.assertIn("bitmap.Dispose();", viewer)

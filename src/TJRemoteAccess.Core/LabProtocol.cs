@@ -23,6 +23,70 @@ internal readonly record struct LabPacket(LabMessage Type, byte[] Payload);
 internal readonly record struct LabWelcome(LabRole Role, int Width, int Height,
                                              int OriginX, int OriginY);
 
+// Per authenticated connection, never reused across reconnections.
+// Monotonic time avoids false timeouts caused by wall-clock changes.
+internal sealed class LabSessionHealth
+{
+    private readonly Func<long> clock;
+    private readonly long started;
+    private long lastRx, lastHeartbeat, pendingPing, lastEcho, rtt = -1;
+    internal LabSessionHealth(bool heartbeatNegotiated, Func<long>? monotonicClock = null)
+    {
+        Negotiated=heartbeatNegotiated;
+        clock=monotonicClock ?? (()=>Environment.TickCount64);
+        started=lastRx=clock();
+    }
+    private string? ended;
+    private int uiPending;
+    internal long RttMs => Interlocked.Read(ref rtt);
+    internal bool TryQueueUi() => Interlocked.CompareExchange(ref uiPending,1,0)==0;
+    internal void UiDone() => Interlocked.Exchange(ref uiPending,0);
+    // Never silently retry an authentication/protocol rejection or an
+    // ambiguous orderly EOF (the operator may have stopped the Server).
+    internal static bool IsTransportFailure(Exception failure) =>
+        failure is TimeoutException or System.Net.Sockets.SocketException ||
+        failure is IOException && failure is not (InvalidDataException or EndOfStreamException) &&
+            failure.InnerException is System.Net.Sockets.SocketException;
+    internal bool Negotiated { get; }
+    internal string? Ended => Volatile.Read(ref ended);
+    internal bool EndOnce(string reason) => Interlocked.CompareExchange(ref ended,reason,null) is null;
+    internal void Received() => Interlocked.Exchange(ref lastRx,clock());
+    internal void HeartbeatReceived() => Interlocked.Exchange(ref lastHeartbeat,clock());
+    internal byte[] Ping()
+    {
+        long now = clock();
+        Interlocked.Exchange(ref pendingPing, now);
+        byte[] data = new byte[8];
+        BinaryPrimitives.WriteInt64BigEndian(data,now);
+        return data;
+    }
+    internal bool AcceptEcho(ReadOnlySpan<byte> payload)
+    {
+        if (!Negotiated || payload.Length != 8) return false;
+        long stamp = BinaryPrimitives.ReadInt64BigEndian(payload);
+        long now = clock();
+        // Older responses can occur when the stream is congested. Only
+        // the newest outstanding probe produces an RTT sample.
+        if (stamp <= 0 || stamp > now || stamp > Interlocked.Read(ref pendingPing)) return false;
+        if (stamp <= Interlocked.Read(ref lastEcho)) return true; // duplicate: no new liveness
+        Interlocked.Exchange(ref lastEcho,stamp);
+        HeartbeatReceived();
+        Interlocked.Exchange(ref rtt,now-stamp);
+        return true;
+    }
+    internal double RxAgeSeconds => Math.Max(0,clock()-Interlocked.Read(ref lastRx))/1000.0;
+    internal string State => RxAgeSeconds >= 15 ||
+        (Negotiated && clock()-Math.Max(started,Interlocked.Read(ref lastHeartbeat)) >= 15000)
+        ? "Delayed" : Negotiated && Interlocked.Read(ref lastHeartbeat)==0 ? "Checking" : "Healthy";
+    internal string Describe()
+    {
+        long beat=Interlocked.Read(ref lastHeartbeat), latency=Interlocked.Read(ref rtt);
+        return "duration="+((clock()-started)/1000)+"s; last rx="+RxAgeSeconds.ToString("F1")+
+            "s ago; heartbeat="+(beat==0?"none":((clock()-beat)/1000)+"s ago")+
+            "; RTT="+(latency<0?"n/a":latency+"ms")+"; "+(Negotiated?"health/1":"legacy");
+    }
+}
+
 internal static class LabWire
 {
     internal const int MaxFrameBytes = 6 * 1024 * 1024;
@@ -30,25 +94,143 @@ internal static class LabWire
     internal const byte Version = 1;
     internal const int MaxPasswordPacketBytes = 258;
 
-    internal static async Task WriteAsync(Stream stream, SemaphoreSlim writeMutex,
-                                           LabMessage type, ReadOnlyMemory<byte> body,
-                                           CancellationToken stop)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Stream,TimeoutException> Deadlines = new();
+    internal static TimeoutException? DeadlineFailure(Stream stream) => Deadlines.TryGetValue(stream,out var error) ? error : null;
+    private static TimeoutException CloseOnDeadline(Stream stream,string message)
+    {
+        // Publish the actual timeout BEFORE aborting the underlying carrier.
+        // The other direction can otherwise report only secondary EOF.
+        var failure=Deadlines.GetValue(stream,_=>new TimeoutException(message));
+        Abort(stream);
+        return failure;
+    }
+    private sealed class WritePriority { internal int ControlWaiting; internal int BulkWaiting; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SemaphoreSlim,WritePriority> Priorities = new();
+    internal static readonly TimeSpan SessionReadTimeout = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan SessionWriteTimeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
+    // TLS ALPN is optional: peers without this capability keep the original
+    // empty KeepAlive and JPEG protocol. Never send an extension to them.
+    internal static readonly System.Net.Security.SslApplicationProtocol HealthProtocol = new("tjra-health/1");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols() => [HealthProtocol];
+    internal static string RunningVersion =>
+        System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "unknown";
+
+    internal static Task WriteAsync(Stream stream, SemaphoreSlim writeMutex,
+                                    LabMessage type, ReadOnlyMemory<byte> body,
+                                    CancellationToken stop) =>
+        WritePacketAsync(stream, writeMutex, type, body, stop, false, SessionWriteTimeout);
+
+    // Frames are expendable. Never queue a frame behind control/file/heartbeat
+    // writes; the shared capture store will supply the newest frame next time.
+    internal static Task<bool> TryWriteLatestFrameAsync(Stream stream, SemaphoreSlim writeMutex,
+        ReadOnlyMemory<byte> body, CancellationToken stop) =>
+        WritePacketAsync(stream, writeMutex, LabMessage.JpegFrame, body, stop, true, SessionWriteTimeout);
+
+    internal static async Task<bool> WritePacketAsync(Stream stream, SemaphoreSlim writeMutex,
+        LabMessage type, ReadOnlyMemory<byte> body, CancellationToken stop, bool skipBusy, TimeSpan timeout)
     {
         int size = checked(body.Length + 1);
         if (size > MaxFrameBytes) throw new InvalidDataException("Outgoing packet too large.");
         var header = new byte[5];
         BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(0, 4), size);
         header[4] = (byte)type;
-        await writeMutex.WaitAsync(stop).ConfigureAwait(false);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(timeout);
+        bool acquired = false, counted = false;
+        bool bulk = type == LabMessage.FileChunk;
+        var priority = Priorities.GetValue(writeMutex,_=>new WritePriority());
+        Task? pending = null;
         try
         {
-            // Serialized under one lock; no duplicate multi-megabyte JPEG.
-            await stream.WriteAsync(header, stop).ConfigureAwait(false);
-            if (!body.IsEmpty)
-                await stream.WriteAsync(body, stop).ConfigureAwait(false);
-            await stream.FlushAsync(stop).ConfigureAwait(false);
+            if (skipBusy)
+            {
+                if (Volatile.Read(ref priority.ControlWaiting)>0 || Volatile.Read(ref priority.BulkWaiting)>0 ||
+                    !writeMutex.Wait(0, deadline.Token)) return false;
+                acquired = true;
+            }
+            else
+            {
+                if (bulk) Interlocked.Increment(ref priority.BulkWaiting);
+                else Interlocked.Increment(ref priority.ControlWaiting);
+                counted = true;
+                while (true)
+                {
+                    await writeMutex.WaitAsync(deadline.Token).ConfigureAwait(false);
+                    acquired = true;
+                    if (!bulk || Volatile.Read(ref priority.ControlWaiting)==0) break;
+                    // Yield a FILE CHUNK before starting it, never preempt a
+                    // partially transmitted TLS packet. Control/heartbeat can
+                    // take the next opportunity even under bulk transfer.
+                    writeMutex.Release();
+                    acquired = false;
+                    await Task.Delay(1,deadline.Token).ConfigureAwait(false);
+                }
+                if (bulk) Interlocked.Decrement(ref priority.BulkWaiting);
+                else Interlocked.Decrement(ref priority.ControlWaiting);
+                counted = false;
+            }
+            pending = WriteLockedAsync(stream, header, body, deadline.Token);
+            await pending.WaitAsync(deadline.Token).ConfigureAwait(false);
+            return true;
         }
-        finally { writeMutex.Release(); }
+        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+        {
+            throw CloseOnDeadline(stream,"Packet write deadline (" + type + ", " + timeout.TotalSeconds + "s).");
+        }
+        catch
+        {
+            if (acquired) Abort(stream);
+            throw;
+        }
+        finally
+        {
+            Observe(pending);
+            if (counted)
+            {
+                if (bulk) Interlocked.Decrement(ref priority.BulkWaiting);
+                else Interlocked.Decrement(ref priority.ControlWaiting);
+            }
+            if (acquired) writeMutex.Release();
+        }
+    }
+
+    private static async Task WriteLockedAsync(Stream stream, byte[] header,
+        ReadOnlyMemory<byte> body, CancellationToken stop)
+    {
+        // Serialized under one lock; no duplicate multi-megabyte JPEG.
+        await stream.WriteAsync(header, stop).ConfigureAwait(false);
+        if (!body.IsEmpty)
+            await stream.WriteAsync(body, stop).ConfigureAwait(false);
+        await stream.FlushAsync(stop).ConfigureAwait(false);
+    }
+
+    internal static async Task<LabPacket> ReadSessionAsync(Stream stream, CancellationToken stop,
+        int maxPacketBytes = MaxFrameBytes, TimeSpan? timeout = null)
+    {
+        var limit = timeout ?? SessionReadTimeout;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(limit);
+        var pending = ReadAsync(stream, deadline.Token, maxPacketBytes);
+        try { return await pending.WaitAsync(deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+        {
+            throw CloseOnDeadline(stream,"Packet receive deadline (" + limit.TotalSeconds + "s).");
+        }
+        catch (OperationCanceledException) { Abort(stream); throw; }
+        finally { Observe(pending); }
+    }
+
+    private static void Observe(Task? pending)
+    {
+        if (pending is not null)
+            _ = pending.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+    private static void Abort(Stream stream)
+    {
+        try { stream.Dispose(); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
     }
 
     internal static async Task<LabPacket> ReadAsync(Stream stream, CancellationToken stop,

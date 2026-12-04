@@ -46,7 +46,7 @@ internal sealed class ManagerForm : Form
 
     internal ManagerForm()
     {
-        Text = "TJ.RemoteAccess Directory Manager 0.5.9-preview";
+        Text = "TJ.RemoteAccess Directory Manager v" + TJ.RemoteAccess.Updates.DesktopUpdateCatalog.InstalledVersion().ToString(3) + "-preview";
         AutoScaleMode = AutoScaleMode.Dpi;
         MinimumSize = new Size(860, 560);
         Size = new Size(1120, 720);
@@ -137,6 +137,7 @@ internal sealed class ManagerForm : Form
             Process.Start(new ProcessStartInfo(localState.Folder) { UseShellExecute = true });
             return Task.CompletedTask;
         });
+        operations.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Manager));
         Add(operations, "Manager downloads", () => {
             Process.Start(new ProcessStartInfo("https://github.com/" + ManagerCore.Repository + "/actions/workflows/directory-manager.yml") { UseShellExecute = true });
             return Task.CompletedTask;

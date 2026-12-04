@@ -180,7 +180,10 @@ func awaitChannel(ctx context.Context, result <-chan opened) (*stream, error) {
 }
 
 func observe(dc *webrtc.DataChannel, result chan<- opened) {
+    dc.OnClose(func() { fmt.Fprintln(os.Stderr, "TJRA_CHANNEL closed") })
+    dc.OnError(func(error) { fmt.Fprintln(os.Stderr, "TJRA_CHANNEL error") })
     dc.OnOpen(func() {
+        fmt.Fprintln(os.Stderr, "TJRA_CHANNEL open")
         raw, err := dc.DetachWithDeadline()
         if err != nil { select { case result <- opened{err:err}: default: }; return }
         select {
@@ -235,6 +238,12 @@ func run(ctx context.Context, input io.Reader, output io.Writer, localTest bool)
     pc, err := api.NewPeerConnection(cfg)
     if err != nil { return err }
     defer pc.Close()
+    pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+        fmt.Fprintln(os.Stderr, "TJRA_ICE "+state.String())
+    })
+    pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+        fmt.Fprintln(os.Stderr, "TJRA_PEER "+state.String())
+    })
     phase, cancel := context.WithTimeout(ctx, 85*time.Second)
     defer cancel()
     ready := make(chan opened, 1)
@@ -273,15 +282,26 @@ func run(ctx context.Context, input io.Reader, output io.Writer, localTest bool)
     if err != nil { return err }
     defer channel.raw.Close()
     if err = directPair(pc); err != nil { return err }
+    cancel() // negotiation deadline is not the established session lifetime
     if err = writeControl(output,control{Kind:"direct"}); err != nil { return err }
     // Exactly one writer and reader; bounded buffers and SCTP backpressure.
     // Any EOF/error ends the child and closes the peer. No reconnection or relay.
     done := make(chan error,2)
-    go func(){ _, e := io.CopyBuffer(channel,input,make([]byte,chunkSize)); done <- e }()
-    go func(){ _, e := io.CopyBuffer(output,channel,make([]byte,chunkSize)); done <- e }()
+    reportEnd := func(direction string, e error) {
+        // Fixed diagnostic codes only; no network address or payload.
+        var timeout net.Error
+        if errors.As(e, &timeout) && timeout.Timeout() {
+            fmt.Fprintln(os.Stderr, "TJRA_CARRIER "+direction+"-timeout")
+        } else {
+            fmt.Fprintln(os.Stderr, "TJRA_CARRIER "+direction+"-ended")
+        }
+        done <- e
+    }
+    go func(){ _, e := io.CopyBuffer(channel,input,make([]byte,chunkSize)); reportEnd("write",e) }()
+    go func(){ _, e := io.CopyBuffer(output,channel,make([]byte,chunkSize)); reportEnd("read",e) }()
     select {
     case err = <-done: return err
-    case <-ctx.Done(): return ctx.Err()
+    case <-ctx.Done(): fmt.Fprintln(os.Stderr, "TJRA_CARRIER canceled"); return ctx.Err()
     }
 }
 

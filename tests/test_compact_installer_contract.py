@@ -162,7 +162,7 @@ class CompactNativeInstallerContract(unittest.TestCase):
         for token in (
             "on:", "windows-latest", "10.0.x", "Inno Setup",
             "Build-TJRemoteAccess-CompactInstaller.ps1",
-            "0.5.11-preview", "10.0.15",
+            "0.5.12-preview", "10.0.15",
             "silent install, upgrade, runtime resolution, uninstall smoke",
             "/VERYSILENT", "/COMPONENTS=viewer,setup,runtime",
             "/COMPONENTS=server,viewer,setup,runtime",

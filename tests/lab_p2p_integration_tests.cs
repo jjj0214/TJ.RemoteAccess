@@ -88,17 +88,18 @@ public class LabP2pIntegrationTests
     }
 
     [Theory]
-    [InlineData(false, 0)]
-    [InlineData(true, 0)]
-    [InlineData(false, 1)]
-    [InlineData(false, 2)]
-    public async Task ActualCarrierSignedRendezvousPinnedTlsAndDataIntegrity(bool passwordMode, int interactiveAuth)
+    [InlineData(false, 0, false)]
+    [InlineData(true, 0, false)]
+    [InlineData(false, 1, false)]
+    [InlineData(false, 2, false)]
+    [InlineData(false, 1, true)]
+    public async Task ActualCarrierSignedRendezvousPinnedTlsAndDataIntegrity(bool passwordMode, int interactiveAuth, bool soak)
     // Local CI uses the existing signed carrier negotiation for all four cases.
     // Public-candidate filtering and signed Interactive capability are tested separately.
     // Cases 1 and 2 run the real pre-admission protocol inside pinned mutual TLS.
     {
         Assert.True(LabP2pPipe.IsAvailable,"Actual production carrier must be installed in test output.");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(110));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(soak ? 240 : 110));
         var stop=deadline.Token;
         var subnet=LabLanDiscovery.GetSubnets().FirstOrDefault() ??
             throw new InvalidOperationException("Integration requires an active IPv4 interface.");
@@ -142,6 +143,7 @@ public class LabP2pIntegrationTests
                     await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                     {
                         ServerCertificate=server,ClientCertificateRequired=!passwordMode,
+                        ApplicationProtocols=LabWire.HealthProtocols(),
                         EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
                         CertificateRevocationCheckMode=X509RevocationMode.NoCheck
                     },token);
@@ -166,6 +168,21 @@ public class LabP2pIntegrationTests
                     Assert.Equal(outgoing,received);
                     await tls.WriteAsync(returning,token);
                     await tls.FlushAsync(token);
+                    if (soak)
+                    {
+                        Assert.Equal(LabWire.HealthProtocol,tls.NegotiatedApplicationProtocol);
+                        using var writer=new SemaphoreSlim(1);
+                        // Exceed the 65/75/85-second negotiation budgets AND
+                        // the reported 68/90-second disconnect durations.
+                        for (int i=0;i<21;i++)
+                        {
+                            var beat=await LabWire.ReadSessionAsync(tls,token,LabWire.MaxControlPacketBytes);
+                            Assert.Equal(LabMessage.KeepAlive,beat.Type);
+                            Assert.Equal(8,beat.Payload.Length);
+                            await LabWire.WriteAsync(tls,writer,LabMessage.KeepAlive,beat.Payload,token);
+                            await LabWire.WriteAsync(tls,writer,LabMessage.JpegFrame,returning.AsMemory(0,32768),token);
+                        }
+                    }
                     // Keep the stream alive until peer confirms receipt (no TLS close race).
                     var ack=new byte[1];
                     await tls.ReadExactlyAsync(ack,token);
@@ -185,6 +202,7 @@ public class LabP2pIntegrationTests
             {
                 TargetHost="localhost",
                 ClientCertificates=passwordMode?null:new X509CertificateCollection { viewer },
+                ApplicationProtocols=LabWire.HealthProtocols(),
                 EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
                 CertificateRevocationCheckMode=X509RevocationMode.NoCheck
             },stop);
@@ -213,6 +231,27 @@ public class LabP2pIntegrationTests
             byte[] received=new byte[returning.Length];
             await tls.ReadExactlyAsync(received,stop);
             Assert.Equal(returning,received);
+            if (soak)
+            {
+                Assert.Equal(LabWire.HealthProtocol,tls.NegotiatedApplicationProtocol);
+                using var writer=new SemaphoreSlim(1);
+                var health=new LabSessionHealth(true);
+                for (int i=0;i<21;i++)
+                {
+                    await Task.Delay(LabWire.HeartbeatInterval,stop);
+                    await LabWire.WriteAsync(tls,writer,LabMessage.KeepAlive,health.Ping(),stop);
+                    var echo=await LabWire.ReadSessionAsync(tls,stop);
+                    Assert.Equal(LabMessage.KeepAlive,echo.Type);
+                    health.Received();
+                    Assert.True(health.AcceptEcho(echo.Payload));
+                    var frame=await LabWire.ReadSessionAsync(tls,stop);
+                    Assert.Equal(LabMessage.JpegFrame,frame.Type);
+                    Assert.Equal(returning[..32768],frame.Payload);
+                    health.Received();
+                }
+                Assert.Equal("Healthy",health.State);
+                Assert.True(health.RttMs>=0);
+            }
             await tls.WriteAsync(new byte[]{0xAC},stop);
             await tls.FlushAsync(stop);
             await complete.Task.WaitAsync(stop);

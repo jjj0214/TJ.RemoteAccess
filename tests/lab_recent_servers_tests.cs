@@ -151,6 +151,95 @@ public sealed class LabRecentServersTests
         Assert.Equal(b,LabLanDiscovery.SelectReplySubnet([a,b],b.Local,b.Local,1));
         Assert.Null(LabLanDiscovery.SelectReplySubnet([a,b],IPAddress.Parse("10.0.0.1"),b.Broadcast,3));
     }
+    [Fact] public void EditingRouteRetainsIdentityAndSuccessfulConnectionMetadata()
+    {
+        var dir=Directory.CreateTempSubdirectory();
+        try
+        {
+            var store=new LabRecentServerStore(dir.FullName);
+            var entry=Entry(new string('A',64),"Inspection",second:9) with { Favorite=true };
+            store.RecordSuccessful(entry);
+            store.EditConnection(entry.Pin,true,false,"192.168.193.115");
+            var saved=Assert.Single(store.Load());
+            Assert.Equal(entry.Pin,saved.Pin);
+            Assert.Equal(entry.Directory,saved.Directory);
+            Assert.Equal(entry.LastConnectedUtc,saved.LastConnectedUtc);
+            Assert.Equal(entry.Route,saved.Route);
+            Assert.Equal(entry.Alias,saved.Alias);
+            Assert.True(saved.Favorite);
+            Assert.True(saved.TryLan);
+            Assert.False(saved.P2p);
+            Assert.Equal("192.168.193.115",saved.LanHint);
+            Assert.Throws<InvalidDataException>(()=>store.EditConnection(entry.Pin,false,false,""));
+            Assert.Throws<InvalidDataException>(()=>store.EditConnection(entry.Pin,true,false,"192.168.193.0/24"));
+            Assert.Equal(saved,Assert.Single(store.Load()));
+            store.EditConnection(entry.Pin,false,true,"192.168.193.115");
+            Assert.Equal("",Assert.Single(store.Load()).LanHint);
+        }
+        finally { dir.Delete(true); }
+    }
+    [Fact] public async Task PresenceValidatesFullPinAndExpiresAtSignedLeaseDeadline()
+    {
+        using var rsa=System.Security.Cryptography.RSA.Create(2048);
+        var req=new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Presence fixture",rsa,
+            System.Security.Cryptography.HashAlgorithmName.SHA256,System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        req.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension(
+            new System.Security.Cryptography.OidCollection{new System.Security.Cryptography.Oid(LabCertificates.ServerEku)},true));
+        var now=DateTimeOffset.UtcNow;
+        using var cert=req.CreateSelfSigned(now.AddDays(-1),now.AddDays(1));
+        var lease=LabIdDirectory.CreateLease(cert,"192.168.193.115",15544,0,now);
+        string pin=LabCertificates.Hash(cert);
+        var entry=Entry(pin);
+        var handler=new PresenceHandler(HttpStatusCode.OK,JsonSerializer.Serialize(lease));
+        var result=await LabRecentPresence.CheckAsync(entry,CancellationToken.None,
+            origin=>new LabIdDirectoryClient(origin,handler));
+        Assert.Equal(LabPresenceKind.Registered,result.Kind);
+        Assert.Equal(LabPresenceKind.Unknown,result.At(DateTimeOffset.FromUnixTimeSeconds(lease.IssuedUnix+LabIdDirectory.LeaseSeconds)));
+        Assert.Equal("https://directory.example.test/v1/leases/"+entry.ServerId,handler.RequestUri);
+        Assert.Equal(1,handler.RequestCount);
+        string wrong=pin[..32]+new string(pin[32]=='A'?'B':'A',32);
+        var bad=await LabRecentPresence.CheckAsync(Entry(wrong),CancellationToken.None,
+            origin=>new LabIdDirectoryClient(origin,new PresenceHandler(HttpStatusCode.OK,JsonSerializer.Serialize(lease))));
+        Assert.Equal(LabPresenceKind.IdentityInvalid,bad.Kind);
+    }
+
+    [Theory]
+    [InlineData(404,"", "NotRegistered")]
+    [InlineData(503,"", "Unknown")]
+    [InlineData(429,"", "Unknown")]
+    [InlineData(200,"{invalid", "Unknown")]
+    public async Task PresenceDoesNotTreatDirectoryFailureAsOffline(int status,string body,string expected)
+    {
+        var handler=new PresenceHandler((HttpStatusCode)status,body);
+        var result=await LabRecentPresence.CheckAsync(Entry(new string('A',64)),CancellationToken.None,
+            origin=>new LabIdDirectoryClient(origin,handler));
+        Assert.Equal(expected,result.Kind.ToString());
+        Assert.Equal(1,handler.RequestCount);
+    }
+
+    [Fact] public async Task DirectOnlyHistoryNeverCallsDirectory()
+    {
+        var direct=new LabRecentServer(new string('A',64),"Direct",DateTimeOffset.UtcNow,"IP / direct TLS",
+            Guid.NewGuid().ToString("N"));
+        var result=await LabRecentPresence.CheckAsync(direct,CancellationToken.None,
+            _=>throw new InvalidOperationException("Must not contact a server or Directory."));
+        Assert.Equal(LabPresenceKind.DirectOnly,result.Kind);
+    }
+
+    private sealed class PresenceHandler(HttpStatusCode status,string body):HttpMessageHandler
+    {
+        public string? RequestUri {get;private set;}
+        public int RequestCount {get;private set;}
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken)
+        {
+            Assert.Equal(HttpMethod.Get,request.Method);
+            Assert.Null(request.Content);
+            Assert.Null(request.Headers.Authorization);
+            RequestUri=request.RequestUri!.AbsoluteUri;RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(status){
+                Content=new StringContent(body,System.Text.Encoding.UTF8,"application/json")});
+        }
+    }
     [Fact] public void ExplicitLanHintNeverScansOrTargetsOtherSubnet()
     {
         var a=new LabLanDiscovery.Subnet(IPAddress.Parse("192.168.1.20"),IPAddress.Parse("255.255.255.0"),2);

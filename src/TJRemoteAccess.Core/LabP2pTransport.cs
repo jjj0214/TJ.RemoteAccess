@@ -43,6 +43,33 @@ internal sealed class LabP2pPipe : Stream
     private readonly Stream _in, _out;
     private int _disposed;
     private bool _ready;
+    private readonly object _diagnosticLock = new();
+    private readonly Queue<string> _states = new();
+    private int? _exitCode;
+    private bool _ownerStopRequested;
+    // Store only fixed carrier state codes. Never retain arbitrary stderr,
+    // SDP, addresses, credentials or TLS/application data.
+    internal string Diagnostics
+    {
+        get { lock (_diagnosticLock)
+            return "P2P states=" + (_states.Count == 0 ? "none" : string.Join(",",_states)) +
+                "; engine exit=" + (_exitCode?.ToString() ?? "not observed") + (_ownerStopRequested ? " (owner stopped)" : ""); }
+    }
+    private void RecordState(string? value)
+    {
+        if (value is not ("TJRA_ICE new" or "TJRA_ICE checking" or "TJRA_ICE connected" or
+            "TJRA_ICE completed" or "TJRA_ICE disconnected" or "TJRA_ICE failed" or "TJRA_ICE closed" or
+            "TJRA_PEER new" or "TJRA_PEER connecting" or "TJRA_PEER connected" or
+            "TJRA_PEER disconnected" or "TJRA_PEER failed" or "TJRA_PEER closed" or
+            "TJRA_CHANNEL open" or "TJRA_CHANNEL closed" or "TJRA_CHANNEL error" or
+            "TJRA_CARRIER read-ended" or "TJRA_CARRIER write-ended" or "TJRA_CARRIER canceled" or
+            "TJRA_CARRIER read-timeout" or "TJRA_CARRIER write-timeout" or "direct P2P carrier stopped")) return;
+        lock (_diagnosticLock)
+        {
+            if (_states.Count >= 12) _states.Dequeue();
+            _states.Enqueue(value);
+        }
+    }
     private readonly record struct Control(string Kind, string Sdp = "", string Stun = "");
     internal static string EnginePath => Path.Combine(AppContext.BaseDirectory, "TJ.RemoteAccess.P2p.exe");
     internal static bool IsAvailable => File.Exists(EnginePath);
@@ -58,7 +85,12 @@ internal sealed class LabP2pPipe : Stream
         try
         {
             if (!_child.Start()) throw new IOException("P2P engine could not start.");
-            _child.ErrorDataReceived += (_, _) => { }; // no SDP or data in application logs
+            _child.ErrorDataReceived += (_, e) => RecordState(e.Data);
+            _child.EnableRaisingEvents = true;
+            _child.Exited += (_, _) => {
+                try { lock (_diagnosticLock) _exitCode = _child.ExitCode; }
+                catch (InvalidOperationException) { }
+            };
             _child.BeginErrorReadLine();
             _in = _child.StandardInput.BaseStream;
             _out = _child.StandardOutput.BaseStream;
@@ -154,7 +186,15 @@ internal sealed class LabP2pPipe : Stream
         if (disposing && Interlocked.Exchange(ref _disposed,1)==0)
         {
             // Terminate this child only; never terminate arbitrary processes.
-            try { if (!_child.HasExited) _child.Kill(entireProcessTree: true); }
+            try
+            {
+                if (!_child.HasExited)
+                {
+                    lock (_diagnosticLock) _ownerStopRequested = true;
+                    _child.Kill(entireProcessTree: true);
+                }
+                if (_child.WaitForExit(1000)) lock (_diagnosticLock) _exitCode = _child.ExitCode;
+            }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             try { _in.Dispose(); }

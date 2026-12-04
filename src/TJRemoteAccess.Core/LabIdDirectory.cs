@@ -283,18 +283,24 @@ internal sealed class LabIdDirectoryClient : IDisposable
         response.EnsureSuccessStatusCode();
     }
 
-    internal async Task<LabIdEndpoint> ResolveAsync(string id, string? expectedPin, CancellationToken stop)
+    internal async Task<LabIdEndpoint> ResolveAsync(string id, string? expectedPin, CancellationToken stop) =>
+        await ResolveRegisteredAsync(id, expectedPin, stop).ConfigureAwait(false)
+            ?? throw new IOException("Server ID is offline or not registered.");
+
+    // Only an authoritative 404 is absence. TLS/network/parse/signature
+    // errors must not be converted to an offline indication.
+    internal async Task<LabIdEndpoint?> ResolveRegisteredAsync(string id, string? expectedPin, CancellationToken stop)
     {
         string normalized = LabIdDirectory.NormalizeId(id);
         using var response = await _http.GetAsync(new Uri(_origin, "/v1/leases/" + normalized), stop)
             .ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.NotFound)
-            throw new IOException("Server ID is offline or not registered.");
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<LabIdLease>(cancellationToken: stop)
             .ConfigureAwait(false) ?? throw new InvalidDataException("Empty ID directory response.");
-        if (lease.Offline) throw new IOException("Server ID is offline.");
-        return LabIdDirectory.Verify(lease, DateTimeOffset.UtcNow, normalized, expectedPin);
+        var endpoint = LabIdDirectory.Verify(lease, DateTimeOffset.UtcNow, normalized, expectedPin);
+        if (lease.Offline) return null;
+        return endpoint;
     }
 
     internal async Task PublishAsync(X509Certificate2 cert, string address, int port,

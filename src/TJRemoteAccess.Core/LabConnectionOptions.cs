@@ -8,7 +8,7 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabViewerConnectionOptions(
     bool ViewOnly = false, bool FullScreen = false, bool AutoReconnect = false,
-    int JpegQuality = 65, int FramesPerSecond = 6, bool SwapMouseButtons = false)
+    int JpegQuality = 65, int FramesPerSecond = 6, bool SwapMouseButtons = false, bool AutoReconnectId = false)
 {
     internal static string SettingsFile =>
         Path.Combine(LabCertificates.ConfigDirectory, "viewer-connection-options.json");
@@ -62,14 +62,14 @@ internal static class LabViewerConnectionOptionsDialog
     {
         using var form = new Form {
             Text = "TJ.RemoteAccess - Connection Options",
-            Width = 555, Height = 405, MinimumSize = new Size(505, 390),
+            Width = 600, Height = 455, MinimumSize = new Size(540, 430),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false
         };
         var layout = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(14),
-            RowCount = 8, ColumnCount = 2
+            RowCount = 9, ColumnCount = 2
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -79,6 +79,13 @@ internal static class LabViewerConnectionOptionsDialog
             Text = "Reconnect certificate profiles automatically", AutoSize = true,
             Checked = current.AutoReconnect
         };
+        var autoId = new CheckBox {
+            Text = "Retry ID once after a transport timeout (new approval)", AutoSize = true,
+            Checked = current.AutoReconnectId
+        };
+#if !TJRA_STANDALONE_PREVIEW
+        autoId.Enabled = false;
+#endif
         var quality = new NumericUpDown {
             Minimum = 25, Maximum = 90, Value = current.JpegQuality,
             DecimalPlaces = 0, Width = 80
@@ -92,18 +99,20 @@ internal static class LabViewerConnectionOptionsDialog
         AddRow(0, "Input mode", viewOnly);
         AddRow(1, "Display", fullScreen);
         AddRow(2, "Recovery", autoReconnect);
-        AddRow(3, "JPEG quality (25–90)", quality);
-        AddRow(4, "Max FPS (2–20)", fps);
-        AddRow(5, "Mouse", swapMouse);
+        AddRow(3, "ID recovery", autoId);
+        AddRow(4, "JPEG quality (25–90)", quality);
+        AddRow(5, "Max FPS (2–20)", fps);
+        AddRow(6, "Mouse", swapMouse);
         var message = new Label {
             Dock = DockStyle.Fill,
             Text = "JPEG/FPS settings are shared by all viewers and applied only " +
                    "by the active Controller. View-only requires reconnect. " +
+                   "ID retry requires fresh approval/password. No reconnect after ambiguous EOF or authentication denial. " +
                    "Auto-reconnect never stores or reuses passwords. " +
                    "Ctrl+Alt+Del / Winlogon / UAC are not supported.",
             AutoSize = false
         };
-        layout.Controls.Add(message, 0, 6);
+        layout.Controls.Add(message, 0, 7);
         layout.SetColumnSpan(message, 2);
         var buttons = new FlowLayoutPanel {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft
@@ -112,14 +121,14 @@ internal static class LabViewerConnectionOptionsDialog
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true };
         buttons.Controls.Add(save);
         buttons.Controls.Add(cancel);
-        layout.Controls.Add(buttons, 0, 7);
+        layout.Controls.Add(buttons, 0, 8);
         layout.SetColumnSpan(buttons, 2);
         form.Controls.Add(layout);
         form.AcceptButton = save;
         form.CancelButton = cancel;
         if (form.ShowDialog(owner) != DialogResult.OK) return null;
         return new LabViewerConnectionOptions(viewOnly.Checked, fullScreen.Checked,
-            autoReconnect.Checked, (int)quality.Value, (int)fps.Value, swapMouse.Checked).Validate();
+            autoReconnect.Checked, (int)quality.Value, (int)fps.Value, swapMouse.Checked, autoId.Checked).Validate();
 
         void AddRow(int row, string label, Control ctrl)
         {

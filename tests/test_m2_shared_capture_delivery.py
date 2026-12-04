@@ -29,7 +29,7 @@ class LabSharedCaptureWiringTests(unittest.TestCase):
         self.assertIn("SendFrames(tls, writeMutex, frames,", source)
         self.assertIn("var frame = frames.Latest", source)
         self.assertIn("frame.Sequence != lastSequence", source)
-        self.assertIn("LabMessage.JpegFrame, frame.Jpeg, token", source)
+        self.assertIn("LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token)", source)
         self.assertIn("_clientRoster.IsCertificateAllowed(clientCertificate)", source)
         self.assertIn("ReferenceEquals(_shutdown, run)", source)
         self.assertEqual(2, source.count("CaptureJpeg("))  # method and one producer call

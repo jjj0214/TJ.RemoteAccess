@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.11-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.12-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -48,7 +48,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.11-preview compact offline installer:**
+- **0.5.12-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -80,13 +80,16 @@ for concrete implementation blockers. The static audit never approves deployment
   or fallback after a malformed/invalid identity response or failed TLS/admission.
   The installer blocks running product processes and optionally cleans verified legacy Lab
   shortcuts and binaries while preserving local settings. See docs/ID_ROUTED_UNIFIED_0_5_11_KO.md.
-- Directory Manager **0.5.9-preview**: Windows x64 .NET 10 LTS single EXE
+  0.5.12 adds opt-in Directory registration status, editable recent-server routes,
+  and provenance-verified assisted updates for Server/Viewer and Manager.
+  See docs/PRESENCE_UPDATE_0_5_12_KO.md.
+- Directory Manager **0.5.10-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key
   path preferences, revision comparison, verified GitHub Actions artifacts,
   reviewed update/rollback and local operation history. See
   docs/DIRECTORY_MANAGER_0_5_9_KO.md and the Directory Manager workflow.
-  Existing Directory 0.5.7 and Manager 0.5.9 remain compatible with Server/Viewer 0.5.11; live LAN acceptance is separate.
+  Existing Directory 0.5.7 and Manager 0.5.10 remain compatible with Server/Viewer 0.5.12; live LAN acceptance is separate.
   0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
   enrollment state, Server registration/Binding diagnostics and a compact
   ID-only Viewer dialog. Existing static pins and consent/password remain.

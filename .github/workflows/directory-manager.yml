@@ -4,13 +4,16 @@ on:
     branches: [main, feature/chatgpt-id-relay-connection]
     paths:
       - 'src/TJRemoteAccess.Core/DirectoryManager*.cs'
+      - 'src/TJRemoteAccess.Core/DesktopUpdate*.cs'
       - 'src/TJRemoteAccess.Core/TJ.RemoteAccess.DirectoryManager.csproj'
       - 'tests/TJ.RemoteAccess.DirectoryManager.Tests.csproj'
       - 'tests/directory_manager_tests.cs'
       - 'tests/directory_manager_reliability_tests.cs'
+      - 'tests/desktop_update_tests.cs'
       - 'tests/test_directory_manager_update.py'
       - 'tools/tjra-directory-manager-update.sh'
       - 'docs/DIRECTORY_MANAGER_0_5_9_KO.md'
+      - 'docs/PRESENCE_UPDATE_0_5_12_KO.md'
       - '.github/workflows/directory-manager.yml'
   workflow_dispatch:
 permissions:
@@ -43,7 +46,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/manager-test-results/manager.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 30 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
+          if ([int]$counts.total -lt 45 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
       - name: Publish standalone .NET 10 LTS Windows x64 Manager
         shell: pwsh
         run: |
@@ -61,9 +64,10 @@ jobs:
           "$hash  TJ.RemoteAccess.DirectoryManager.exe" | Set-Content -Encoding ascii "$exe.sha256"
           Copy-Item LICENSE -Destination $dest
           Copy-Item docs/DIRECTORY_MANAGER_0_5_9_KO.md -Destination $dest
+          Copy-Item docs/PRESENCE_UPDATE_0_5_12_KO.md -Destination $dest
           git archive --format=zip "--output=$dest/source.zip" $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.9-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true; distribution='single-file' } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.10-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true; distribution='single-file' } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
       - name: Publish alternative ordinary self-contained folder
         shell: pwsh
         run: |
@@ -81,9 +85,10 @@ jobs:
             @{ path=[IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; bytes=$_.Length }
           })
           $files | ForEach-Object { "$($_.sha256)  $($_.path)" } | Set-Content -Encoding utf8 "$dest/SHA256SUMS"
-          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.9-preview'; runtime='net10.0-windows'; unsigned=$true; distribution='folder'; files=$files } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.10-preview'; runtime='net10.0-windows'; unsigned=$true; distribution='folder'; files=$files } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
           Copy-Item LICENSE -Destination $dest
           Copy-Item docs/DIRECTORY_MANAGER_0_5_9_KO.md -Destination $dest
+          Copy-Item docs/PRESENCE_UPDATE_0_5_12_KO.md -Destination $dest
           Copy-Item out/manager-dist/source.zip -Destination $dest
       - name: Record available Defender scan evidence (never disable or exclude)
         shell: pwsh
@@ -121,14 +126,14 @@ jobs:
       - name: Upload Directory Manager standalone EXE
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.9-Directory-Manager-win-x64
+          name: TJ.RemoteAccess-0.5.10-Directory-Manager-win-x64
           path: out/manager-dist/
           if-no-files-found: error
           retention-days: 14
       - name: Upload Directory Manager folder distribution
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.9-Directory-Manager-Folder-win-x64
+          name: TJ.RemoteAccess-0.5.10-Directory-Manager-Folder-win-x64
           path: out/manager-folder-dist/
           if-no-files-found: error
           retention-days: 14

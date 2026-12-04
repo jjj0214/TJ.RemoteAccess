@@ -16,6 +16,8 @@
     <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerProcess.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerLocalState.cs" />
     <Compile Include="directory_manager_reliability_tests.cs" />
+    <Compile Include="../src/TJRemoteAccess.Core/DesktopUpdateCatalog.cs" />
+    <Compile Include="desktop_update_tests.cs" />
     <EmbeddedResource Include="../tools/tjra-directory-manager-update.sh" LogicalName="TJRA.DirectoryUpdate" />
   </ItemGroup>
 </Project>

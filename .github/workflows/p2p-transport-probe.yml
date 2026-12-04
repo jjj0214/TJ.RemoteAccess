@@ -61,7 +61,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/p2p-test-results/p2p-integration.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 4 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Real P2P integration was not fully executed.' }
+          if ([int]$counts.total -lt 5 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Real P2P integration was not fully executed.' }
       - name: Retain Windows P2P integration result
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4

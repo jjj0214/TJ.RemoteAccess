@@ -4,9 +4,9 @@
     <TargetFramework>net9.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
-    <Version>0.5.11-preview</Version>
-    <AssemblyVersion>0.5.11.0</AssemblyVersion>
-    <FileVersion>0.5.11.0</FileVersion>
+    <Version>0.5.12-preview</Version>
+    <AssemblyVersion>0.5.12.0</AssemblyVersion>
+    <FileVersion>0.5.12.0</FileVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <AssemblyName>TJ.RemoteAccess.Server</AssemblyName>
@@ -34,6 +34,9 @@
     <Compile Include="LabCertificates.cs" />
     <Compile Include="LabServer.cs" />
     <Compile Include="LabServerTray.cs" />
+    <Compile Include="DesktopUpdateCatalog.cs" />
+    <Compile Include="DesktopUpdateDialog.cs" />
+    <Compile Include="DirectoryManagerProcess.cs" />
     <Compile Include="M3InteractiveDesktopGuard.cs" />
     <Compile Include="M3DesktopEnrollment.cs" />
     <Compile Include="LabServerLaunch.cs" />

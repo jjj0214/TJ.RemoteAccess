@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Diagnostics;
+using System.Drawing;
+using System.Text.Json;
+using System.Windows.Forms;
+
+namespace TJ.RemoteAccess.Updates;
+
+internal sealed record DesktopUpdatePreferences(string Channel, bool AutoCheck)
+{
+    private static string FileName(DesktopUpdateKind kind) => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"TJ.RemoteAccess",
+        "desktop-update-"+kind.ToString().ToLowerInvariant()+".json");
+    internal static DesktopUpdatePreferences Load(DesktopUpdateKind kind)
+    {
+        try
+        {
+            string path=FileName(kind);
+            if (File.Exists(path) && new FileInfo(path).Length<=4096)
+            {
+                var p=JsonSerializer.Deserialize<DesktopUpdatePreferences>(File.ReadAllText(path));
+                if (p is not null && DesktopUpdateCatalog.AllowedBranch(p.Channel)) return p;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { }
+        return new(DesktopUpdateCatalog.PreviewBranch,false);
+    }
+    internal void Save(DesktopUpdateKind kind)
+    {
+        string path=FileName(kind);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try { File.WriteAllText(tmp,JsonSerializer.Serialize(this)); File.Move(tmp,path,true); }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+}
+
+internal static class DesktopUpdateDialog
+{
+    internal static Button CreateButton(Form owner,DesktopUpdateKind kind)
+    {
+        var button=new Button { Text="Check updates...",AutoSize=true };
+        bool opened=false;
+        button.Click+=(_,_)=>{
+            if (opened) return;
+            opened=true;
+            try { Show(owner,kind); }
+            finally { opened=false;button.Text="Check updates..."; }
+        };
+        AttachAutoCheck(owner,kind,t=>{ if (!button.IsDisposed && !opened) button.Text=t; });
+        return button;
+    }
+    private static void AttachAutoCheck(Form owner,DesktopUpdateKind kind,Action<string> show)
+    {
+        var stop=new CancellationTokenSource();
+        owner.Disposed+=(_,_)=>{ try { stop.Cancel(); } catch(ObjectDisposedException) {} };
+        owner.Shown+=async (_,_)=>{
+            var prefs=DesktopUpdatePreferences.Load(kind);
+            if (!prefs.AutoCheck) { stop.Dispose(); return; }
+            try
+            {
+                var a=await DesktopUpdateCatalog.FindAsync(kind,prefs.Channel,stop.Token);
+                if (!owner.IsDisposed && a.Version>DesktopUpdateCatalog.InstalledVersion())
+                    show("Update available ("+a.PreviewVersion+")");
+            }
+            catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or
+                OperationCanceledException or JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException) { }
+            finally { stop.Dispose(); }
+        };
+    }
+    internal static void Show(Form owner,DesktopUpdateKind kind)
+    {
+        using var form=new Form {
+            Text=kind==DesktopUpdateKind.Product?"TJ.RemoteAccess updates":"Directory Manager app updates",
+            Font=new Font("Segoe UI",10),AutoScaleMode=AutoScaleMode.Dpi,AutoScaleDimensions=new SizeF(96,96),
+            StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(760,460),MinimumSize=new Size(580,360),
+            MinimizeBox=false,MaximizeBox=false
+        };
+        using var lifetime=new CancellationTokenSource();
+        var current=DesktopUpdateCatalog.InstalledVersion();
+        var prefs=DesktopUpdatePreferences.Load(kind);
+        var channel=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=270};
+        channel.Items.AddRange(new object[]{DesktopUpdateCatalog.PreviewBranch,"main"});
+        channel.SelectedItem=prefs.Channel;
+        var auto=new CheckBox { Text="Check automatically at startup",AutoSize=true,Checked=prefs.AutoCheck };
+        var status=new TextBox{Multiline=true,ReadOnly=true,Dock=DockStyle.Fill,ScrollBars=ScrollBars.Vertical};
+        var check=new Button{Text="Check now",AutoSize=true};
+        var browser=new Button{Text="Open Actions",AutoSize=true,Enabled=false};
+        var download=new Button{Text="Download & verify (GitHub CLI)",AutoSize=true,Enabled=false};
+        var verify=new Button{Text="Verify downloaded ZIP...",AutoSize=true,Enabled=false};
+        var open=new Button{Text="Open verified folder",AutoSize=true,Enabled=false};
+        var close=new Button{Text="Close",AutoSize=true};
+        var top=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
+        top.Controls.Add(new Label{Text="Channel",AutoSize=true,Margin=new Padding(3,8,3,3)});
+        top.Controls.Add(channel);top.Controls.Add(check);top.Controls.Add(auto);
+        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
+        actions.Controls.AddRange(new Control[]{browser,download,verify,open,close});
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=4};
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var note=new Label{AutoSize=true,MaximumSize=new Size(720,0),Text="Installed: "+current.ToString(3)+
+            "-preview. Checks successful builds on the selected channel. Packages are unsigned previews. "+
+            "Nothing is installed, executed or restarted automatically. Review and scan verified files before using them."};
+        layout.Controls.Add(note,0,0);layout.Controls.Add(top,0,1);layout.Controls.Add(status,0,2);layout.Controls.Add(actions,0,3);
+        form.Controls.Add(layout);
+        DesktopUpdate? candidate=null;
+        StagedDesktopUpdate? staged=null;
+        bool busy=false, closeAfterCancel=false;
+        void Refresh()
+        {
+            channel.Enabled=check.Enabled=auto.Enabled=!busy;
+            browser.Enabled=!busy && candidate is not null;
+            bool newer=!busy && candidate is not null && candidate.Version>current;
+            download.Enabled=newer && File.Exists(DesktopUpdateCatalog.GitHubCli);
+            verify.Enabled=newer;
+            open.Enabled=!busy && staged is not null;
+            close.Text=busy?"Cancel / close":"Close";
+        }
+        void Save()
+        {
+            try { new DesktopUpdatePreferences(channel.Text,auto.Checked).Save(kind); }
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException)
+            { status.AppendText("\r\nPreferences could not be saved."); }
+        }
+        void Invalidate() { candidate=null;staged=null;status.Text="Select Check now.";Refresh(); }
+        async Task Run(Func<Task> action)
+        {
+            if(busy)return;
+            busy=true;Refresh();
+            try { await action(); }
+            catch(OperationCanceledException) { if(!form.IsDisposed)status.AppendText("\r\nCanceled or timed out. Nothing installed."); }
+            catch(Exception e) when(e is IOException or HttpRequestException or InvalidDataException or UnauthorizedAccessException or
+                JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or System.ComponentModel.Win32Exception)
+            { if(!form.IsDisposed)status.AppendText("\r\nVerification/check failed: "+e.Message); }
+            finally
+            {
+                busy=false;
+                if (!form.IsDisposed) { if (closeAfterCancel) form.Close(); else Refresh(); }
+            }
+        }
+        async Task Check()
+        {
+            Invalidate();
+            await Run(async ()=>{
+                status.Text="Checking trusted GitHub Actions metadata...";
+                var found=await DesktopUpdateCatalog.FindAsync(kind,channel.Text,lifetime.Token);
+                if(form.IsDisposed)return;
+                candidate=found;
+                status.Text=(found.Version>current?"NEWER PREVIEW AVAILABLE":found.Version==current?"SAME VERSION":"SELECTED CHANNEL IS OLDER")+
+                    "\r\nVersion: "+found.PreviewVersion+"\r\nSource: "+found.Revision+"\r\nRun: "+found.Run+
+                    "\r\nArtifact: "+found.Name+"\r\nZIP SHA-256: "+found.Digest+
+                    "\r\n\r\nNo automatic install. Download original Actions ZIP, or use your existing GitHub CLI login.";
+            });
+        }
+        async Task Stage(bool fromCli)
+        {
+            var a=candidate;
+            if(a is null || a.Version<=current)return;
+            string? path=null;
+            if(!fromCli)
+            {
+                using var pick=new OpenFileDialog{Filter="Original Actions ZIP|*.zip",CheckFileExists=true};
+                if(pick.ShowDialog(form)!=DialogResult.OK)return;
+                path=pick.FileName;
+            }
+            if(MessageBox.Show(form,"Prepare unsigned preview "+a.PreviewVersion+" from revision "+a.Revision+
+                " in a separate folder? No application or service will be stopped or replaced.",
+                "Verify update",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            staged=null;
+            await Run(async ()=>{
+                status.Text="Rechecking reviewed artifact metadata...";
+                var confirmed=await DesktopUpdateCatalog.FindAsync(kind,a.Branch,lifetime.Token,a.Run);
+                if(confirmed!=a)throw new InvalidDataException("Reviewed artifact changed; check again.");
+                status.AppendText("\r\nVerifying ZIP and executable SHA-256...");
+                var result=fromCli?await DesktopUpdateCatalog.DownloadAsync(a,current,lifetime.Token):
+                    await DesktopUpdateCatalog.StageAsync(path!,a,current,lifetime.Token);
+                if(form.IsDisposed)return;
+                staged=result;
+                status.Text="VERIFIED STAGING COMPLETE\r\n"+result.Executable+"\r\nEXE SHA-256: "+result.Digest+
+                    "\r\n\r\nThe file is unsigned. Scan and review it. Exit all current Server/Viewer/Setup processes (including tray) before installing."+
+                    (kind==DesktopUpdateKind.Manager?" For Manager, close the old EXE and copy the verified files to a durable user-selected folder before using the new EXE; LocalAppData settings remain.":"")+
+                    "\r\nStaging is temporary; retain the original downloaded package and corresponding source.";
+            });
+        }
+        channel.SelectedIndexChanged+=(_,_)=>{Invalidate();Save();};
+        auto.CheckedChanged+=(_,_)=>Save();
+        check.Click+=async (_,_)=>await Check();
+        void OpenTarget(string target)
+        {
+            try { Process.Start(new ProcessStartInfo(target){UseShellExecute=true}); }
+            catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            { status.AppendText("\r\nCould not open target: "+e.Message); }
+        }
+        browser.Click+=(_,_)=>{if(candidate is not null)OpenTarget(
+            "https://github.com/"+DesktopUpdateCatalog.Repository+"/actions/runs/"+candidate.Run);};
+        download.Click+=async (_,_)=>await Stage(true);
+        verify.Click+=async (_,_)=>await Stage(false);
+        open.Click+=(_,_)=>{if(staged is not null && Directory.Exists(staged.Folder))
+            OpenTarget(staged.Folder);};
+        close.Click+=(_,_)=>form.Close();
+        form.FormClosing+=(_,e)=>{if(busy){e.Cancel=true;closeAfterCancel=true;lifetime.Cancel();status.AppendText("\r\nCanceling operation...");}};
+        form.Shown+=async (_,_)=>await Check();
+        form.ShowDialog(owner);
+    }
+}

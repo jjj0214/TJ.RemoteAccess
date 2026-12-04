@@ -161,7 +161,7 @@ internal sealed class LabServerForm : Form
         _clientRoster.Load();
         _desktop = SystemInformation.VirtualScreen;
 #if TJRA_STANDALONE_PREVIEW
-        Text = "TJ.RemoteAccess Server - PREVIEW (interactive desktop only)";
+        Text = "TJ.RemoteAccess Server v" + LabWire.RunningVersion + "-preview (interactive desktop only)";
 #else
         Text = "TJ.RemoteAccess Lab Server - TEST ONLY";
 #endif
@@ -180,8 +180,9 @@ internal sealed class LabServerForm : Form
         controls.Controls.Add(_idAccessButton);
         controls.Controls.Add(_copyServerId);
         controls.Controls.Add(_copyDiagnostics);
+        controls.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
         _copyDiagnostics.Click += (_, _) => LabIdDialogs.CopyText(this,
-            "TJ.RemoteAccess Server diagnostics (review before sharing)" + Environment.NewLine +
+            "TJ.RemoteAccess Server v" + LabWire.RunningVersion + " diagnostics (review before sharing)" + Environment.NewLine +
             _summary.Text + Environment.NewLine + _events.Text);
         controls.Controls.Add(_passwordButton);
         _copyServerId.Click += (_, _) =>
@@ -253,6 +254,7 @@ internal sealed class LabServerForm : Form
 #endif
             };
         UpdateSummary();
+        Log("Server v" + LabWire.RunningVersion + " | session receive 60s, write 30s, heartbeat 5s when supported.");
         Log("Interactive screen share only. Lock screen/UAC are NOT supported.");
         Log("Mutual TLS certificate access remains available; optional password TLS is disabled by default.");
     }
@@ -465,14 +467,21 @@ internal sealed class LabServerForm : Form
 
     private void Log(string value)
     {
+        // Persist the event at its origin even if the GUI thread is busy.
+        _audit.TryRecord("LabServer", value);
+        var timestamp = DateTime.Now;
         if (IsDisposed) return;
         if (InvokeRequired)
         {
-            try { BeginInvoke(new Action<string>(Log), value); } catch (InvalidOperationException) { }
+            try { BeginInvoke(new Action(() => LogUi(value,timestamp))); } catch (InvalidOperationException) { }
             return;
         }
-        _events.AppendText($"[{DateTime.Now:HH:mm:ss}] {value}{Environment.NewLine}");
-        _audit.TryRecord("LabServer", value);
+        LogUi(value,timestamp);
+    }
+    private void LogUi(string value,DateTime timestamp)
+    {
+        if (IsDisposed) return;
+        _events.AppendText($"[{timestamp:HH:mm:ss}] {value}{Environment.NewLine}");
         if (_events.TextLength > 45000)
             _events.Text = _events.Text[^25000..];
         _events.ScrollToCaret();
@@ -586,6 +595,7 @@ internal sealed class LabServerForm : Form
                             _lanApprovalState = "TCP " + lanPort + " listening (ticket required)" +
                                 (routed.Length > 0 ? " + routed CIDRs" : "");
                             if (routed.Length > 0) Log("Routed private LAN enabled for " + routed.Length + " explicitly approved source CIDR(s); signed TCP challenge, mutual TLS and approval required.");
+                            else Log("Routed private LAN is OFF: add the approved Viewer source CIDR in Server ID settings and Stop/Start.");
                             Log("LAN approval access enabled (same subnet, discovery ticket and TLS required), TCP " + lanPort);
                         }
                         catch (Exception ex) when (ex is SocketException or InvalidOperationException)
@@ -912,6 +922,12 @@ internal sealed class LabServerForm : Form
         bool registered = false;
         LabRole role = LabRole.ViewOnly;
         bool handshakePermit = false;
+        LabSessionHealth? health = null;
+        SslStream? sessionTls = null;
+        string route = peer.StartsWith("External P2P", StringComparison.Ordinal) ? "External P2P" :
+            peer.StartsWith("Routed LAN",StringComparison.Ordinal) ? "Routed LAN" :
+            consumeLanTicket is not null ? "LAN" : "Direct TCP";
+        string stage = "handshake / admission";
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         var token = lifetime.Token;
         using (transport)
@@ -923,6 +939,7 @@ internal sealed class LabServerForm : Form
                     TimeSpan.FromSeconds(2), token);
                 if (!handshakePermit) return;
                 using var tls = new SslStream(transport, leaveInnerStreamOpen: false);
+                sessionTls = tls;
                 if (interactiveMode && (passwordMode || (expectedViewerPin is null) == (consumeLanTicket is null)))
                     throw new AuthenticationException("Interactive authentication requires exactly one verified admission path.");
                 if (!interactiveMode && consumeLanTicket is not null)
@@ -945,6 +962,7 @@ internal sealed class LabServerForm : Form
                     ServerCertificate = _serverCert,
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ApplicationProtocols = LabWire.HealthProtocols(),
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, cert, _, _) =>
                         interactiveMode ? ValidateInteractive(cert) :
@@ -1072,7 +1090,10 @@ internal sealed class LabServerForm : Form
                 // semaphore to limit pending/unauthenticated sessions.
                 _handshakeLimit.Release();
                 handshakePermit = false;
-                Log($"{(approvedSession ? "Approved TLS" : passwordMode ? "Password TLS" : "Mutual TLS")} client connected ({role}).");
+                health = new LabSessionHealth(tls.NegotiatedApplicationProtocol == LabWire.HealthProtocol);
+                Log($"{(approvedSession ? "Approved TLS" : passwordMode ? "Password TLS" : "Mutual TLS")} client connected ({role}). " +
+                    "Session=" + session.ToString("N")[..8] + "; route=" + route + "; " + (health.Negotiated ? "heartbeat/RTT enabled" : "legacy heartbeat"));
+                stage = "welcome";
                 using var writeMutex = new SemaphoreSlim(1, 1);
                 await LabWire.WriteAsync(tls, writeMutex, LabMessage.Welcome,
                     LabWire.Welcome(new LabWelcome(role, _desktop.Width, _desktop.Height,
@@ -1133,9 +1154,11 @@ internal sealed class LabServerForm : Form
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
+                    var failure = LabWire.DeadlineFailure(tls) ?? task.Exception?.GetBaseException();
+                    string reason = "Screen transmission / authorization: " + failure?.GetType().Name + " / " + failure?.Message;
+                    health.EndOnce(reason);
                     if (!shutdown.IsCancellationRequested)
-                        Log("Desktop capture or client authorization ended: " +
-                            task.Exception?.GetBaseException().Message);
+                        Log("Desktop capture or client authorization ended: " + reason);
                     try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
                     transport.Dispose(); // Unblock the read loop.
                 }, CancellationToken.None,
@@ -1145,9 +1168,10 @@ internal sealed class LabServerForm : Form
                 {
                     while (!token.IsCancellationRequested)
                     {
-                        var packet = await LabWire.ReadAsync(
-                            tls, token, LabFileTransfer.MaxPacketBytes)
-                            .WaitAsync(TimeSpan.FromSeconds(25), token);
+                        stage = "receive Viewer packet";
+                        var packet = await LabWire.ReadSessionAsync(tls, token, LabFileTransfer.MaxPacketBytes);
+                        health.Received();
+                        stage = "handle " + packet.Type;
                         if (passwordMode)
                         {
                             if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
@@ -1161,8 +1185,16 @@ internal sealed class LabServerForm : Form
                         }
                         // The keepalive is still authenticated and can never
                         // turn a view-only session into a controller.
-                        if (packet.Type == LabMessage.KeepAlive && packet.Payload.Length == 0)
+                        if (packet.Type == LabMessage.KeepAlive)
+                        {
+                            if (packet.Payload.Length == 0) { health.HeartbeatReceived(); continue; }
+                            if (!health.Negotiated || packet.Payload.Length != 8)
+                                throw new InvalidDataException("Unexpected heartbeat payload.");
+                            health.HeartbeatReceived();
+                            stage = "send heartbeat echo";
+                            await LabWire.WriteAsync(tls, writeMutex, LabMessage.KeepAlive, packet.Payload, token);
                             continue;
+                        }
                         if (packet.Type == LabMessage.RefreshFrame)
                         {
                             LabWire.ValidateRefreshFrame(packet.Payload);
@@ -1250,8 +1282,11 @@ internal sealed class LabServerForm : Form
                 or OperationCanceledException or ObjectDisposedException
                 or System.Net.Sockets.SocketException or TimeoutException)
             {
+                Exception cause = sessionTls is null ? ex : LabWire.DeadlineFailure(sessionTls) ?? ex;
+                string reason = stage + ": " + cause.GetType().Name + " / " + cause.Message;
+                health?.EndOnce(reason);
                 if (!shutdown.IsCancellationRequested)
-                    Log("Connection closed: " + ex.Message);
+                    Log("Connection closed: " + (health?.Ended ?? reason));
             }
             finally
             {
@@ -1267,7 +1302,17 @@ internal sealed class LabServerForm : Form
                         _controller = null;
                     }
                 }
-                if (registered) Log("Viewer disconnected; input state released.");
+                if (registered)
+                {
+                    string carrier = "";
+#if TJRA_STANDALONE_PREVIEW
+                    if (transport is LabP2pPipe pipe) carrier = "; " + pipe.Diagnostics;
+#endif
+                    Log("Viewer disconnected; input state released. Session=" + session.ToString("N")[..8] +
+                        "; route=" + route + "; reason=" + (shutdown.IsCancellationRequested ? "Server stopped / desktop policy" : health?.Ended ?? "Session ended") +
+                        "; " + health?.Describe());
+                    if (carrier.Length > 0) Log("Carrier diagnostic " + session.ToString("N")[..8] + carrier);
+                }
             }
         }
     }
@@ -1345,10 +1390,8 @@ internal sealed class LabServerForm : Form
             var frame = frames.Latest;
             if (frame is not null && frame.Sequence != lastSequence)
             {
-                await LabWire.WriteAsync(tls, writeMutex,
-                                         LabMessage.JpegFrame, frame.Jpeg, token)
-                    .WaitAsync(TimeSpan.FromSeconds(10), token);
-                lastSequence = frame.Sequence;
+                if (await LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token))
+                    lastSequence = frame.Sequence;
             }
             await Task.Delay(50, token);
         }

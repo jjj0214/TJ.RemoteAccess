@@ -118,6 +118,14 @@ internal sealed class LabRecentServerStore
     }
     internal void Rename(string pin, string alias) => Change(pin, e => Normalize(e with { Alias = alias }));
     internal void SetFavorite(string pin, bool favorite) => Change(pin, e => e with { Favorite = favorite });
+    internal void EditConnection(string pin, bool tryLan, bool p2p, string hint) => Change(pin, e =>
+    {
+        if (!e.IsId || !e.Interactive)
+            throw new InvalidDataException("Only interactive ID entries support route preferences.");
+        if (!tryLan && !p2p) throw new InvalidDataException("Enable at least one connection route.");
+        string address = tryLan ? LabLanDiscovery.ParseHint(hint)?.ToString() ?? "" : "";
+        return Normalize(e with { TryLan = tryLan, P2p = p2p, LanHint = address });
+    });
     internal void Remove(string pin) => Change(pin, _ => null);
     private void Change(string pin, Func<LabRecentServer, LabRecentServer?> transform)
     {

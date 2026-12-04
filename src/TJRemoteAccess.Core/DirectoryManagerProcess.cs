@@ -39,15 +39,17 @@ internal sealed class ManagerProcessException : IOException
 internal static class ManagerProcess
 {
     internal static async Task<string> RunAsync(string executable, IEnumerable<string> args,
-        TimeSpan timeout, string? input = null, string? binaryOutput = null)
+        TimeSpan timeout, string? input = null, string? binaryOutput = null, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string name = Path.GetFileName(executable);
         var psi = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
             StandardInputEncoding = new UTF8Encoding(false) };
         foreach (string a in args) psi.ArgumentList.Add(a);
         using var process = Process.Start(psi) ?? throw new IOException("Unable to start " + name);
-        using var deadline = new CancellationTokenSource(timeout);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
         var token = deadline.Token;
         // Drain both streams from the beginning. For text output, continue
         // draining after the retention limit to avoid blocking the child.
@@ -75,7 +77,7 @@ internal static class ManagerProcess
             int n;
             while ((n = await process.StandardOutput.BaseStream.ReadAsync(buf.AsMemory(), token).ConfigureAwait(false)) != 0)
             {
-                if ((size += n) > ManagerCore.MaxZip) overflow = true;
+                if ((size += n) > 512L * 1024 * 1024) overflow = true;
                 if (!overflow) await f.WriteAsync(buf.AsMemory(0, n), token).ConfigureAwait(false);
             }
             return ("", overflow);
@@ -124,6 +126,7 @@ internal static class ManagerProcess
                 throw new ManagerProcessException(exit, name + " output limit", "Command response exceeded its bounded limit.", false);
             return output.Trim();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
             throw new ManagerProcessException(null, name + " timeout",
