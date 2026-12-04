@@ -1,0 +1,79 @@
+name: TJ.RemoteAccess Directory Manager
+on:
+  push:
+    branches: [main, feature/chatgpt-id-relay-connection]
+    paths:
+      - 'src/TJRemoteAccess.Core/DirectoryManager*.cs'
+      - 'src/TJRemoteAccess.Core/TJ.RemoteAccess.DirectoryManager.csproj'
+      - 'tests/TJ.RemoteAccess.DirectoryManager.Tests.csproj'
+      - 'tests/directory_manager_tests.cs'
+      - 'tests/test_directory_manager_update.py'
+      - 'tools/tjra-directory-manager-update.sh'
+      - 'docs/DIRECTORY_MANAGER_0_5_8_KO.md'
+      - '.github/workflows/directory-manager.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-transaction-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Bash syntax
+        run: bash -n tools/tjra-directory-manager-update.sh
+      - name: Isolated root filesystem transaction and rollback fixture (mock services)
+        run: sudo python3 -m unittest discover -s tests -p 'test_directory_manager_update.py' -v
+  manager-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    needs: linux-transaction-fixture
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            9.0.x
+            10.0.x
+      - name: Provenance, archive and SSH argument validation
+        shell: pwsh
+        run: |
+          dotnet test tests/TJ.RemoteAccess.DirectoryManager.Tests.csproj -c Release --logger 'trx;LogFileName=manager.trx' --results-directory out/manager-test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$trx = Get-Content out/manager-test-results/manager.trx -Raw
+          $counts = $trx.TestRun.ResultSummary.Counters
+          if ([int]$counts.total -lt 13 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
+      - name: Publish standalone .NET 10 LTS Windows x64 Manager
+        shell: pwsh
+        run: |
+          $project = 'src/TJRemoteAccess.Core/TJ.RemoteAccess.DirectoryManager.csproj'
+          $dest = 'out/manager-dist'
+          dotnet publish $project -c Release -r win-x64 --self-contained true -p:TjraManagerTargetFramework=net10.0-windows -o $dest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $dest 'TJ.RemoteAccess.DirectoryManager.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Manager EXE missing' }
+          $other = @(Get-ChildItem -LiteralPath $dest -Force | Where-Object Name -ne 'TJ.RemoteAccess.DirectoryManager.exe')
+          if ($other.Count -ne 0) { throw 'Expected a self-contained single executable' }
+          $p = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Published Manager resource startup test failed' }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "$hash  TJ.RemoteAccess.DirectoryManager.exe" | Set-Content -Encoding ascii "$exe.sha256"
+          Copy-Item LICENSE -Destination $dest
+          Copy-Item docs/DIRECTORY_MANAGER_0_5_8_KO.md -Destination $dest
+          git archive --format=zip "--output=$dest/source.zip" $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.8-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+      - name: Upload Manager test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TJRA-DirectoryManager-Tests
+          path: out/manager-test-results/
+          if-no-files-found: warn
+      - name: Upload Directory Manager standalone EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: TJ.RemoteAccess-0.5.8-Directory-Manager-win-x64
+          path: out/manager-dist/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace TJ.RemoteAccess.DirectoryManager;
+
+internal sealed record DirectoryArtifact(long Run, long Id, string Revision, string Branch, string Digest, long Bytes);
+internal static class ManagerCore
+{
+    internal const string Repository = "jjj0214/TJ.RemoteAccess";
+    internal const string SshTarget = "ubuntu@161.33.174.88";
+    internal const string Origin = "https://161.33.174.88:8443";
+    internal const string Admin = "sudo -n -u tjra-directory /opt/tjra-directory/current/TJ.RemoteAccess.Directory --enrollment-admin /var/lib/tjra-directory/enrollment.json";
+    internal const long MaxZip = 512L * 1024 * 1024;
+    internal static bool Hex(string s, int n) => s.Length == n && s.All(Uri.IsHexDigit);
+    internal static bool BranchAllowed(string s) => s is "main" or "feature/chatgpt-id-relay-connection";
+    private static HttpClient CreateHttp()
+    {
+        var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = 1024 * 1024 };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.8");
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        return http;
+    }
+    internal static async Task HealthAsync()
+    {
+        using var http = CreateHttp();
+        using var doc = JsonDocument.Parse(await http.GetStringAsync(Origin + "/health"));
+        var h = doc.RootElement;
+        if (h.GetProperty("status").GetString() != "ready" ||
+            h.GetProperty("relay").ValueKind != JsonValueKind.False ||
+            h.GetProperty("enrollment").ValueKind != JsonValueKind.True)
+            throw new InvalidDataException("Expected trusted HTTPS ready / relay=false / enrollment=true.");
+    }
+    private static async Task<JsonDocument> ApiAsync(HttpClient http, string path) =>
+        JsonDocument.Parse(await http.GetStringAsync("https://api.github.com/repos/" + Repository + "/" + path));
+    internal static async Task<DirectoryArtifact> FindAsync(long run, string branch)
+    {
+        if (!BranchAllowed(branch) || run < 0) throw new InvalidDataException("Invalid release channel or run.");
+        using var http = CreateHttp();
+        if (run == 0)
+        {
+            using var list = await ApiAsync(http, "actions/workflows/id-directory.yml/runs?status=success&branch=" +
+                Uri.EscapeDataString(branch) + "&per_page=1");
+            var rows = list.RootElement.GetProperty("workflow_runs");
+            if (rows.GetArrayLength() != 1) throw new InvalidDataException("No successful Directory workflow.");
+            run = rows[0].GetProperty("id").GetInt64();
+        }
+        using var details = await ApiAsync(http, "actions/runs/" + run);
+        using var artifacts = await ApiAsync(http, "actions/runs/" + run + "/artifacts?per_page=100");
+        return ParseArtifact(run, branch, details.RootElement, artifacts.RootElement);
+    }
+    internal static DirectoryArtifact ParseArtifact(long run, string branch, JsonElement info, JsonElement artifacts)
+    {
+        string? revision = info.GetProperty("head_sha").GetString();
+        if (run <= 0 || !BranchAllowed(branch) || info.GetProperty("id").GetInt64() != run ||
+            info.GetProperty("path").GetString() != ".github/workflows/id-directory.yml" ||
+            info.GetProperty("head_branch").GetString() != branch ||
+            info.GetProperty("status").GetString() != "completed" ||
+            info.GetProperty("conclusion").GetString() != "success" ||
+            info.GetProperty("repository").GetProperty("full_name").GetString() != Repository ||
+            info.GetProperty("head_repository").GetProperty("full_name").GetString() != Repository ||
+            revision is null || !Hex(revision, 40))
+            throw new InvalidDataException("Run is not a successful trusted Directory build on the selected branch.");
+        var rows = artifacts.GetProperty("artifacts").EnumerateArray().Where(a =>
+            a.GetProperty("name").GetString() == "tjra-id-directory-linux").ToArray();
+        if (rows.Length != 1) throw new InvalidDataException("Expected exactly one Directory artifact.");
+        var a = rows[0];
+        string digest = a.GetProperty("digest").GetString() ?? "";
+        long id = a.GetProperty("id").GetInt64(), bytes = a.GetProperty("size_in_bytes").GetInt64();
+        var arun = a.GetProperty("workflow_run");
+        if (id <= 0 || bytes <= 0 || bytes > MaxZip ||
+            a.GetProperty("expired").ValueKind != JsonValueKind.False ||
+            !digest.StartsWith("sha256:", StringComparison.Ordinal) || !Hex(digest[7..], 64) ||
+            arun.GetProperty("id").GetInt64() != run ||
+            arun.GetProperty("head_sha").GetString() != revision ||
+            arun.GetProperty("head_branch").GetString() != branch ||
+            arun.GetProperty("repository_id").GetInt64() != arun.GetProperty("head_repository_id").GetInt64() ||
+            arun.GetProperty("repository_id").GetInt64() != info.GetProperty("repository").GetProperty("id").GetInt64())
+            throw new InvalidDataException("Artifact provenance, expiration, or SHA-256 is invalid.");
+        return new(run, id, revision.ToLowerInvariant(), branch, digest[7..].ToLowerInvariant(), bytes);
+    }
+    // Copy to an exclusively-created file before verification. Keep the verified
+    // bytes locked against modification while scp reads them.
+    internal static async Task VerifyZipAsync(string path, DirectoryArtifact artifact)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length <= 0 || stream.Length > MaxZip || stream.Length != artifact.Bytes)
+            throw new InvalidDataException("ZIP length does not match GitHub metadata.");
+        string hash = Convert.ToHexString(await SHA256.HashDataAsync(stream));
+        if (!hash.Equals(artifact.Digest, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("ZIP SHA-256 differs from the successful Actions artifact.");
+        stream.Position = 0;
+        using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+        if (zip.Entries.Count is < 1 or > 20000) throw new InvalidDataException("Invalid archive count.");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        long total = 0;
+        foreach (var entry in zip.Entries)
+        {
+            string pathName = entry.FullName.TrimEnd('/');
+            string[] parts = pathName.Split('/');
+            int mode = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (parts[0] is not ("linux-x64" or "linux-arm64") ||
+                parts.Any(p => p is "" or "." or ".." || p.Contains('\\') || p.Contains(':') || p.Any(char.IsControl)) ||
+                !seen.Add(pathName) || mode is not (0 or 0x4000 or 0x8000) ||
+                (parts.Length == 1 && !entry.FullName.EndsWith('/')) ||
+                entry.Length < 0 || entry.Length > 256L*1024*1024 ||
+                (total += entry.Length) > 1024L*1024*1024)
+                throw new InvalidDataException("Unexpected ZIP path, type or size.");
+        }
+        foreach (string rid in new[] { "linux-x64", "linux-arm64" })
+            foreach (string file in new[] { "TJ.RemoteAccess.Directory", "TJ.RemoteAccess.Directory.runtimeconfig.json", "TJ.RemoteAccess.Directory.deps.json" })
+                if (zip.GetEntry(rid + "/" + file) is null) throw new InvalidDataException("Missing Directory files.");
+    }
+    internal static string OpenSsh(string name)
+    {
+        if (name is not ("ssh.exe" or "scp.exe")) throw new ArgumentException("Unsupported executable.");
+        string path = Path.Combine(Environment.SystemDirectory, "OpenSSH", name);
+        return File.Exists(path) ? path : throw new FileNotFoundException("Install Windows OpenSSH Client: " + name);
+    }
+    internal static List<string> SshOptions(string key)
+    {
+        if (!File.Exists(key)) throw new FileNotFoundException("Choose the existing SSH key file.");
+        return ["-i", Path.GetFullPath(key), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"];
+    }
+    internal static async Task<string> RunAsync(string executable, IEnumerable<string> args,
+        TimeSpan timeout, string? input = null, string? binaryOutput = null)
+    {
+        var psi = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null };
+        foreach (string a in args) psi.ArgumentList.Add(a);
+        using var process = Process.Start(psi) ?? throw new IOException("Unable to start required program.");
+        using var stop = new CancellationTokenSource(timeout);
+        async Task<string> ReadBounded(StreamReader reader, int max)
+        {
+            char[] buf = new char[4096];
+            var result = new StringBuilder();
+            int n;
+            while ((n = await reader.ReadAsync(buf.AsMemory(), stop.Token)) != 0)
+            {
+                if (result.Length + n > max) throw new IOException("Command response exceeds limit.");
+                result.Append(buf, 0, n);
+            }
+            return result.ToString();
+        }
+        async Task<string> ReadBinary()
+        {
+            await using var f = new FileStream(binaryOutput!, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            byte[] buf = new byte[65536]; long size = 0; int n;
+            while ((n = await process.StandardOutput.BaseStream.ReadAsync(buf.AsMemory(), stop.Token)) != 0)
+            {
+                if ((size += n) > MaxZip) throw new IOException("Artifact exceeds size limit.");
+                await f.WriteAsync(buf.AsMemory(0, n), stop.Token);
+            }
+            return "";
+        }
+        Task<string> stdout = binaryOutput is null ? ReadBounded(process.StandardOutput, 262144) : ReadBinary();
+        Task<string> stderr = ReadBounded(process.StandardError, 32768);
+        try
+        {
+            if (input is not null)
+            {
+                await process.StandardInput.WriteAsync(input.AsMemory(), stop.Token);
+                process.StandardInput.Close();
+            }
+            await process.WaitForExitAsync(stop.Token);
+            string output = await stdout;
+            string error = await stderr;
+            if (process.ExitCode != 0)
+                throw new IOException("Command exit " + process.ExitCode + ": " +
+                    (input is not null ? output + "\n" : "") + error);
+            return output.Trim();
+        }
+        catch
+        {
+            // Do not assume terminating the local SSH process cancels a remote
+            // operation. The caller reports UNKNOWN on transport interruption.
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            throw;
+        }
+    }
+    internal static Task<string> SshAsync(string key, string command, string? input = null, int seconds = 45) =>
+        RunAsync(OpenSsh("ssh.exe"), SshOptions(key).Concat(["-T", SshTarget, command]), TimeSpan.FromSeconds(seconds), input);
+    internal static async Task<string> ApplyAsync(string key, string path, DirectoryArtifact artifact, string expectedCurrent)
+    {
+        if (!Hex(expectedCurrent,40) || !Hex(artifact.Revision,40) || !Hex(artifact.Digest,64))
+            throw new InvalidDataException("Expected reviewed revision and artifact digest.");
+        await HealthAsync();
+        await VerifyZipAsync(path, artifact);
+        string remote = await SshAsync(key, "umask 077; mktemp -d /tmp/tjra-manager.XXXXXXXX");
+        if (!Regex.IsMatch(remote, @"\A/tmp/tjra-manager\.[A-Za-z0-9]{8}\z"))
+            throw new IOException("Unexpected remote staging path; no deployment attempted.");
+        try
+        {
+            await using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                // Re-hash while holding the file open against replacement.
+                if (!Convert.ToHexString(await SHA256.HashDataAsync(locked)).Equals(artifact.Digest, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("ZIP changed after verification.");
+                await RunAsync(OpenSsh("scp.exe"), SshOptions(key).Concat(["--", Path.GetFullPath(path), SshTarget + ":" + remote + "/artifact.zip"]), TimeSpan.FromMinutes(5));
+            }
+            return await SshAsync(key, "sudo -n bash -s -- apply " + expectedCurrent + " " +
+                artifact.Revision + " " + artifact.Digest + " " + remote + "/artifact.zip",
+                UpdateScript(), 240);
+        }
+        finally
+        {
+            try { await SshAsync(key, "rm -f -- " + remote + "/artifact.zip; rmdir -- " + remote); }
+            catch { /* staging cleanup is best effort; never delete other paths */ }
+        }
+    }
+    internal static Task<string> RollbackAsync(string key, string expectedCurrent, string expectedTarget)
+    {
+        if (!Hex(expectedCurrent,40) || !Hex(expectedTarget,40))
+            throw new InvalidDataException("Expected current and rollback revisions.");
+        return SshAsync(key, "sudo -n bash -s -- rollback " + expectedCurrent + " " + expectedTarget, UpdateScript(), 240);
+    }
+    internal static Task<string> PreflightAsync(string key) =>
+        SshAsync(key, "sudo -n bash -s -- inspect", UpdateScript());
+    internal static string UpdateScript()
+    {
+        using var stream = typeof(ManagerCore).Assembly.GetManifestResourceStream("TJRA.DirectoryUpdate")
+            ?? throw new IOException("Missing reviewed updater resource.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd().Replace("\r\n", "\n");
+    }
+}
