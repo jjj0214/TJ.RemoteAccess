@@ -208,7 +208,7 @@ internal sealed class LabIdLeaseStore
         lock (_sync)
         {
             if (!_leases.TryGetValue(id, out var item)) return null;
-            if (item.Endpoint.ExpiresUnix < now.ToUnixTimeSeconds())
+            if (item.Endpoint.ExpiresUnix < now.ToUnixTimeSeconds() || !_allowPin(item.Endpoint.Pin))
             {
                 _leases.Remove(id);
                 return null;
@@ -232,6 +232,20 @@ internal sealed class LabIdDirectoryClient : IDisposable
              MaxResponseContentBufferSize = LabIdDirectory.MaxBody };
     }
 
+    internal async Task<bool> CheckHealthAsync(CancellationToken stop)
+    {
+        using var response = await _http.GetAsync(new Uri(_origin, "/health"), stop).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(stop).ConfigureAwait(false));
+        var root = json.RootElement;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String ||
+            status.GetString() != "ready" ||
+            !root.TryGetProperty("relay", out var relay) || relay.ValueKind != JsonValueKind.False)
+            throw new InvalidDataException("Directory did not report ready/direct-only health.");
+        return root.TryGetProperty("enrollment", out var enrollment) && enrollment.ValueKind == JsonValueKind.True;
+    }
+
     internal async Task<string> ObservedAddressAsync(CancellationToken stop)
     {
         using var response = await _http.GetAsync(new Uri(_origin, "/v1/address"), stop)
@@ -239,6 +253,21 @@ internal sealed class LabIdDirectoryClient : IDisposable
         response.EnsureSuccessStatusCode();
         return LabIdDirectory.NormalizeAddress(
             (await response.Content.ReadAsStringAsync(stop).ConfigureAwait(false)).Trim());
+    }
+
+    internal async Task EnrollAsync(X509Certificate2 cert, string code, CancellationToken stop)
+    {
+        var proof = LabEnrollmentWire.Create(cert, code, DateTimeOffset.UtcNow);
+        using var response = await _http.PostAsJsonAsync(new Uri(_origin, "/v1/enrollment"), proof, stop)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+            throw new UnauthorizedAccessException("Enrollment code is invalid, expired or already used.");
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new InvalidOperationException("This Directory does not have managed enrollment enabled.");
+        if ((int)response.StatusCode == 429)
+            throw new InvalidOperationException("Enrollment request limit reached. Try again later.");
+        if (response.StatusCode != HttpStatusCode.NoContent)
+            throw new IOException("Enrollment failed: HTTP " + (int)response.StatusCode + ".");
     }
 
     internal async Task RegisterAsync(LabIdLease lease, CancellationToken stop)
@@ -295,7 +324,9 @@ internal sealed class LabIdDirectoryClient : IDisposable
             catch (Exception ex) when (ex is IOException or HttpRequestException or
                 InvalidDataException or CryptographicException or OperationCanceledException or ArgumentException)
             {
-                Report("ID directory unavailable; direct IP remains available. " + ex.GetType().Name);
+                Report(ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden }
+                    ? "ID registration denied: Server not enrolled. Open Server ID and use Enroll server."
+                    : "ID directory unavailable; direct IP remains available. " + ex.GetType().Name);
             }
             try { await Task.Delay(TimeSpan.FromSeconds(LabIdDirectory.HeartbeatSeconds), stop)
                 .ConfigureAwait(false); }
@@ -313,4 +344,65 @@ internal sealed class LabIdDirectoryClient : IDisposable
     }
 
     public void Dispose() => _http.Dispose();
+}
+
+// One explicit Binding check against the operator-selected IPv4 STUN server.
+// A valid reply proves STUN access, not peer-to-peer NAT traversal.
+internal static class LabStunBindingProbe
+{
+    private const uint Cookie = 0x2112A442;
+
+    internal static byte[] CreateRequest()
+    {
+        byte[] request = new byte[20];
+        request[1] = 1; // Binding Request
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(request.AsSpan(4, 4), Cookie);
+        RandomNumberGenerator.Fill(request.AsSpan(8, 12));
+        return request;
+    }
+
+    internal static bool IsValidReply(ReadOnlySpan<byte> reply, ReadOnlySpan<byte> request)
+    {
+        if (request.Length != 20 || reply.Length < 20 || reply.Length > 2048 ||
+            reply[0] != 1 || reply[1] != 1 ||
+            !reply.Slice(4, 16).SequenceEqual(request.Slice(4, 16)))
+            return false;
+        int body = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(reply.Slice(2, 2));
+        if (body != reply.Length - 20 || body % 4 != 0) return false;
+        bool mapped = false;
+        for (int i = 20; i < reply.Length;)
+        {
+            if (reply.Length - i < 4) return false;
+            int kind = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(reply.Slice(i, 2));
+            int size = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(reply.Slice(i + 2, 2));
+            int padded = (size + 3) & ~3;
+            i += 4;
+            if (padded > reply.Length - i) return false;
+            if (kind == 0x0020 && size == 8 && reply[i] == 0 && reply[i + 1] == 1)
+            {
+                int port = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(reply.Slice(i + 2, 2)) ^ (int)(Cookie >> 16);
+                uint ip = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(reply.Slice(i + 4, 4)) ^ Cookie;
+                if (port != 0 && ip != 0) mapped = true;
+            }
+            i += padded;
+        }
+        return mapped;
+    }
+
+    internal static async Task CheckAsync(string host, int port, CancellationToken stop)
+    {
+        if (port is < 1 or > 65535) throw new InvalidDataException("Invalid STUN port.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var ct = deadline.Token;
+        var addresses = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
+        var address = addresses.FirstOrDefault() ?? throw new IOException("No IPv4 STUN address.");
+        using var udp = new UdpClient(AddressFamily.InterNetwork);
+        udp.Connect(address, port);
+        byte[] request = CreateRequest();
+        await udp.SendAsync(request.AsMemory(), ct).ConfigureAwait(false);
+        var response = await udp.ReceiveAsync(ct).ConfigureAwait(false);
+        if (!IsValidReply(response.Buffer, request))
+            throw new InvalidDataException("Invalid STUN Binding reply.");
+    }
 }

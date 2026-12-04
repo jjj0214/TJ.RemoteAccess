@@ -18,6 +18,8 @@
     </PackageReference>
     <Compile Include="lab_p2p_integration_tests.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/LabIdDirectory.cs" />
+    <Compile Include="../src/TJRemoteAccess.Core/LabEnrollmentWire.cs" />
+    <Compile Include="../src/TJRemoteAccess.Core/LabEnrollmentStore.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/LabIdDirectoryProgram.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/LabP2pSignaling.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/LabP2pTransport.cs" />

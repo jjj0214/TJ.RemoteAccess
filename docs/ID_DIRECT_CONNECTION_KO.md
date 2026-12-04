@@ -9,7 +9,8 @@
 - Directory: 서명된 lease, 30초 heartbeat, 120초 expiry. 정상 Stop 시 서명된 등록 해제 시도. P2P 가능 여부(ExternalP2p)도 서명에 포함하며 엔진이 없거나 P2P가 비활성화되면 Viewer가 외부 연결을 시작하지 않는다. 등록은 직접 연결 성공을 보장하지 않는다.
 - P2P: 서명된 offer/answer/reject/poll/fetch, 일회성 세션 ID, 90초 만료, pin과 세션 일치 확인, 제한된 mailbox 및 HTTP 요청 제한. 기존 인증서/비밀번호 모드는 종전 승인을 유지한다. 신규 Interactive 모드는 서명된 capability 및 임시 Viewer 인증서로 직접 TLS를 먼저 수립하고, 사용자 승인 또는 비밀번호 중 최초 확정된 하나의 결정으로 해당 세션을 승인한다. 승인 전 화면, 입력, 파일, 클립보드 접근은 불가하다.
 - IPv4/UDP만 지원한다. NAT 유형, CGNAT, UDP 차단, 네트워크 정책에 따라 직접 연결 불가능할 수 있다.
-- 신규 Interactive 모드는 로컬 .NET 빌드와 회귀 시험을 통과했다. 해당 변경사항의 .NET 10 CI, 실제 carrier 통합, 새 설치본 및 물리 PC 간 외부망 시험은 아직 완료되지 않았다. 검증된 출시본으로 간주하지 않는다.
+- 0.5.5-preview(20bda0f7)는 Core, Directory, P2P 및 Compact CI를 통과했으며 운영자의 외부망 접속 성공 보고를 받았다. 0.5.6-preview는 관리 등록, 진단 및 UI 개선 후보이다. 신규 CI와 물리 PC 인수 시험은 별도다.
+- 신규 Server 등록 및 업데이트 방법은 ID_ENROLLMENT_0_5_6_KO.md를 참고한다.
 
 ### 신규 승인 또는 비밀번호 인증 (Interactive)
 
@@ -37,9 +38,12 @@ x64 VM은 linux-x64를 지정한다. 비관리자 서비스 계정과 보호된 
 
 ```text
 ASPNETCORE_URLS=https://0.0.0.0:8443
-ASPNETCORE_Kestrel__Certificates__Default__Path=/etc/tjra/tls/directory.pfx
+ASPNETCORE_Kestrel__Certificates__Default__Path=/etc/tjra-directory/tls/directory.pfx
 ASPNETCORE_Kestrel__Certificates__Default__Password=<보호된 환경 파일에서 제공>
 Directory__AllowedServerPins=<Server 전체 SHA-256 64hex, 복수이면 쉼표 구분>
+Directory__AllowOpenRegistration=false
+# Optional after explicit initialization:
+# Directory__EnrollmentStatePath=/var/lib/tjra-directory/enrollment.json
 ```
 
 Server 등록은 명시적 allowlist를 기본으로 유지한다. AllowOpenRegistration은 공개 운영에서 활성화하지 않는다. HTTPS 인증서의 도메인 일치와 신뢰 체인을 확인하고 전달 헤더를 무조건 신뢰하지 않는다. GET /health의 relay=false를 확인한다. 전역 HTTP 요청 제한은 1200/분, 등록 상한은 10000이나 heartbeat와 약 4초 간격 P2P poll 등의 실제 부하 때문에 동시 운영 가능 수는 이보다 낮다. 운영 부하에 맞춰 용량/제한을 검증한다.
@@ -84,7 +88,7 @@ no-cli
 python3 tools/check_tjra_directory.py --directory https://directory.example.com:8443 --stun stun:directory.example.com:3478 --authorized-endpoints
 ```
 
-두 항목 PASS 후에도 4절의 실제 P2P 인수 시험이 필요하다. 업데이트 실패 시 기존 검증 릴리즈로 current 링크를 복구하고 서비스를 재시작한다. 등록 정보는 메모리에만 저장되므로 재시작 후 heartbeat로 재등록된다.
+두 항목 PASS 후에도 4절의 실제 P2P 인수 시험이 필요하다. 업데이트 실패 시 기존 검증 릴리즈로 current 링크 및 변경 설정을 복구하고 서비스를 재시작한다. 온라인 lease는 메모리에만 저장되므로 재시작 후 heartbeat로 재등록된다. 0.5.6 관리 등록 상태는 /var/lib/tjra-directory/enrollment.json에 영구 보존한다.
 
 ## 3. 설치본 생성 및 검증 게이트
 
@@ -101,9 +105,9 @@ python3 tools/check_tjra_directory.py --directory https://directory.example.com:
 ## 4. 외부망 최종 검증 (가장 중요한 인수 시험)
 
 1. 서로 다른 인터넷망에 연결한 테스트 PC 2대를 준비한다. 예: Server는 가정용 공유기, Viewer는 모바일 핫스팟. 같은 LAN이나 VPN이 아닌지 확인한다. 승인된 환경의 중앙 Directory 및 STUN이 동작해야 한다.
-2. 동일한 신규 설치본 설치 후 Server UI의 Server ID...를 연다. Copy ID로 고유 ID를 복사하고 Copy SHA-256으로 전체 pin을 확보한다. Directory 등록 allowlist에는 전체 pin을 추가한다.
+2. 동일한 신규 설치본 설치 후 Server UI의 Server ID...를 연다. 기존 정적 pin은 유지한다. 신규 Server는 관리자가 발급한 일회용 코드를 Enroll server...에 입력한다. 수동 허용 목록도 지원한다. Copy ID로 고유 ID를 복사한다.
 3. Server에서 HTTPS directory와 External P2P (no relay)를 활성화한다. 실제 Directory URL과 승인된 STUN URL을 지정한다. LAN discovery는 OFF. Save 후 Stop/Start하여 등록 상태를 확인한다. Advertised IP는 별도 직접 TCP 접속에 필요한 경우만 지정한다.
-4. Viewer의 Connect by ID...에서 같은 Directory URL, STUN URL, Server ID를 입력한다. 외부 P2P를 활성화하고 LAN 검색은 OFF로 한다. ID access (approval or password)를 선택한다. 기존 모드의 회귀는 Saved paired identity 및 Password TLS로 별도 확인한다.
+4. Viewer의 Connect by ID...에서 Server ID를 입력한다. 기본 설정은 외부 P2P 및 승인 또는 비밀번호 방식이다. Advanced...에서 Directory/STUN 주소 및 기존 인증 방식을 선택한다. 기존 모드의 회귀는 Saved paired identity 및 Password TLS로 별도 확인한다.
 5. 승인 창 표시와 Viewer의 인증 대기를 확인한다. 비밀번호 미설정/정상 비밀번호/오입력 후 승인/거절/타임아웃/동시 승인·비밀번호 경합을 각각 시험한다. 최초 사용 시 Server ID를 신뢰할 수 있는 경로에서 전달받고 표시된 전체 SHA-256 pin도 확인한다.
 6. Connection info에서 ID / External P2P / direct TLS 경로를 확인한다. 실제 화면, 입력, View-only, 파일 양방향 전송과 SHA-256, 클립보드 승인 정책을 확인한다. 중앙 호스트에서 화면/파일 데이터가 중계되지 않는지 네트워크 사용량으로 확인한다.
 7. 승인 거부, 틀린 비밀번호, 잘못된 ID/pin, 만료/재생, Server Stop, 네트워크 변경/재접속, Directory 장애, UDP 차단과 CGNAT 환경을 검증한다. 불가능한 경로는 명시적 실패로 종료되어야 한다. 자동 Relay 전환은 없다.

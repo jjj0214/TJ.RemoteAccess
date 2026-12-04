@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.5-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.6-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -48,7 +48,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.5-preview compact offline installer (new parallel delivery):**
+- **0.5.6-preview compact offline installer (new parallel delivery):**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -68,6 +68,10 @@ for concrete implementation blockers. The static audit never approves deployment
   or file access before authorization. Direct UDP only, no TURN/relay.
   Public IPv4 candidate restrictions may prevent same-NAT connections.
   Use direct IP for the LAN fallback. See docs/ID_DIRECT_CONNECTION_KO.md.
+  0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
+  enrollment state, Server registration/Binding diagnostics and a compact
+  ID-only Viewer dialog. Existing static pins and consent/password remain.
+  See docs/ID_ENROLLMENT_0_5_6_KO.md for migration and revocation.
   This is not yet accepted for unrestricted Internet deployment.
 - **Current feature work (development branch, not yet two-PC accepted):**
   authenticated Controller-only bidirectional file transfer over existing TLS,
@@ -81,7 +85,7 @@ for concrete implementation blockers. The static audit never approves deployment
   signed-in user Server; Windows locked desktop, Winlogon and UAC remain blocked.
   See docs/PRODUCT_UX_M3_FOLLOWUP_20261118_KO.md and the isolated Windows
   service-preview-ci.yml gates. Do not enable this in production.
-- Standalone **0.5.5-preview graphical installer**:
+- Standalone **0.5.6-preview graphical installer**:
   `TJ.RemoteAccess.Installer.exe` is self-contained for Windows x64,
   double-clickable (no PowerShell or .NET SDK needed on the target PC).
   It accepts an offline ZIP and SHA-256, shows progress/logs/active

@@ -24,6 +24,8 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabLanDiscovery.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabIdDirectory.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabEnrollmentWire.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabEnrollmentStore.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabP2pSignaling.cs" />
     <Compile Include="lab_clipboard_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabClipboardWire.cs" />

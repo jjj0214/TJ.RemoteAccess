@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Drawing;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
 
 namespace TJ.RemoteAccess.Lab;
@@ -31,8 +33,9 @@ internal static class LabIdDialogs
         return settings;
     }
 
-    internal static void ConfigureServer(IWin32Window owner, string pin)
+    internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate)
     {
+        string pin = LabCertificates.Hash(certificate);
         var existing = LoadServer();
         using var dialog = NewDialog("Server ID access (direct TLS)");
         var enabled = new CheckBox { Text = "HTTPS directory",
@@ -74,7 +77,89 @@ internal static class LabIdDialogs
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
             "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
             "Stop/start Server after saving.");
-        AddButtons(dialog, table, "Save");
+        var enroll = new Button { Text = "Enroll server...", AutoSize = true };
+        bool enrolling = false;
+        dialog.FormClosing += (_, e) => { if (enrolling) e.Cancel = true; };
+        enroll.Click += async (_, _) =>
+        {
+            if (enrolling) return;
+            try
+            {
+                string origin = LabIdDirectory.DirectoryUri(directory.Text.Trim()).AbsoluteUri;
+                string? code = PromptEnrollmentCode(dialog, origin);
+                if (code is null) return;
+                enrolling = true;
+                table.Enabled = false;
+                enroll.Text = "Enrolling...";
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                using var client = new LabIdDirectoryClient(origin);
+                await client.EnrollAsync(certificate, code, stop.Token);
+                enabled.Checked = true;
+                p2p.Checked = true;
+                if (string.IsNullOrWhiteSpace(stun.Text) && origin == DefaultDirectory + "/")
+                    stun.Text = DefaultStun;
+                MessageBox.Show(dialog, "Enrollment successful. Save settings and stop/start Server. " +
+                    "No enrollment code is stored; this certificate is now authorized.",
+                    "Server enrollment", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or UnauthorizedAccessException or
+                InvalidDataException or InvalidOperationException or CryptographicException or OperationCanceledException)
+            {
+                MessageBox.Show(dialog, ex is OperationCanceledException ?
+                    "Enrollment timed out. Check HTTPS connectivity and retry with the same valid code." : ex.Message,
+                    "Server enrollment", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                enrolling = false;
+                if (!dialog.IsDisposed) { table.Enabled = true; enroll.Text = "Enroll server..."; }
+            }
+        };
+        var check = new Button { Text = "Check connection", AutoSize = true };
+        check.Click += async (_, _) =>
+        {
+            if (enrolling) return;
+            enrolling = true;
+            table.Enabled = false;
+            var report = new List<string>();
+            try
+            {
+                using var client = new LabIdDirectoryClient(directory.Text.Trim());
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                bool enrollment = await client.CheckHealthAsync(deadline.Token);
+                report.Add("HTTPS Directory: ready (no relay)");
+                report.Add("Managed enrollment: " + (enrollment ? "available" : "not enabled"));
+                try
+                {
+                    var lease = await client.ResolveAsync(LabIdDirectory.IdFromPin(pin), pin, deadline.Token);
+                    report.Add("Server ID: registered");
+                    report.Add("External P2P: " + (lease.ExternalP2p ? "enabled" : "disabled"));
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException or CryptographicException or
+                    InvalidDataException or OperationCanceledException or FormatException or System.Text.Json.JsonException)
+                { report.Add("Server ID lookup: " + ex.Message); }
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidDataException or
+                CryptographicException or OperationCanceledException or ArgumentException or System.Text.Json.JsonException)
+            { report.Add("HTTPS Directory check failed: " + ex.Message); }
+            try
+            {
+                var uri = new Uri("udp://" + LabP2pPipe.ValidateStun(stun.Text.Trim())[5..]);
+                await LabStunBindingProbe.CheckAsync(uri.Host, uri.Port, CancellationToken.None);
+                report.Add("STUN: valid IPv4 Binding reply (direct P2P not tested)");
+            }
+            catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or
+                InvalidDataException or OperationCanceledException or ArgumentException)
+            { report.Add("STUN check failed: " + ex.Message); }
+            finally
+            {
+                enrolling = false;
+                if (!dialog.IsDisposed) table.Enabled = true;
+            }
+            MessageBox.Show(dialog, string.Join(Environment.NewLine, report),
+                "Server connection check", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        AddButtons(dialog, table, "Save", enroll, check);
         if (dialog.ShowDialog(owner) != DialogResult.OK) return;
         var url = directory.Text.Trim();
         var host = address.Text.Trim();
@@ -117,12 +202,24 @@ internal static class LabIdDialogs
             }
             catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { }
         }
-        using var dialog = NewDialog("Connect by Server ID");
+        string initialId = selectedPin is null ? "" :
+            LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(selectedPin));
+        var quick = PromptQuickViewer(owner, initialId, lastDirectory, stunServer);
+        if (quick is null) return null;
+        if (!quick.Value.Advanced)
+        {
+            string origin = LabIdDirectory.DirectoryUri(lastDirectory).AbsoluteUri;
+            string approvedStun = LabP2pPipe.ValidateStun(stunServer);
+            string normalizedId = LabIdDirectory.NormalizeId(quick.Value.Id);
+            LabCertificates.WriteSettings(ViewerSettingsPath,
+                new LabIdAccessSettings(false, origin, LanEnabled: false,
+                    P2pEnabled: true, StunServer: approvedStun));
+            return new(origin, normalizedId, false, false, true, approvedStun, true);
+        }
+        using var dialog = NewDialog("Connect by Server ID - advanced");
         var directory = new TextBox { Text = lastDirectory, Dock = DockStyle.Fill,
             PlaceholderText = "Optional: https://directory.example.com" };
-        var id = new TextBox { Dock = DockStyle.Fill,
-            Text = selectedPin is null ? "" :
-                LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(selectedPin)) };
+        var id = new TextBox { Dock = DockStyle.Fill, Text = quick.Value.Id };
         var method = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList,
             Dock = DockStyle.Fill };
         method.Items.Add("Saved paired identity");
@@ -167,7 +264,87 @@ internal static class LabIdDialogs
             externalBox.Checked, stun.Text.Trim(), method.SelectedIndex == 2);
     }
 
-    private static void CopyText(IWin32Window owner, string text)
+    private static (string Id, bool Advanced)? PromptQuickViewer(IWin32Window owner, string id,
+        string directory, string stun)
+    {
+        using var dialog = new Form {
+            Text = "Connect by Server ID", StartPosition = FormStartPosition.CenterParent,
+            AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F, 96F),
+            ClientSize = new Size(660, 300), MinimumSize = new Size(440, 260),
+            Font = new Font("Segoe UI", 10f), MinimizeBox = false, MaximizeBox = false
+        };
+        var table = new TableLayoutPanel {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5,
+            Padding = new Padding(16), AutoScroll = true
+        };
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var heading = new Label { Text = "Server ID", AutoSize = true };
+        var input = new TextBox { Text = id, Dock = DockStyle.Fill, MaxLength = 64 };
+        var summary = new Label { Dock = DockStyle.Fill, Text =
+            "Direct encrypted connection. Server approval or password required." + Environment.NewLine +
+            "Directory: " + directory + Environment.NewLine + "STUN: " + stun };
+        var error = new Label { AutoSize = true, ForeColor = Color.DarkRed };
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = true,
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
+        var connect = new Button { Text = "Resolve & connect", AutoSize = true };
+        var advanced = new Button { Text = "Advanced...", AutoSize = true };
+        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        bool advancedSelected = false;
+        connect.Click += (_, _) => {
+            try
+            {
+                _ = LabIdDirectory.NormalizeId(input.Text);
+                _ = LabIdDirectory.DirectoryUri(directory);
+                _ = LabP2pPipe.ValidateStun(stun);
+                dialog.DialogResult = DialogResult.OK;
+            }
+            catch (InvalidDataException ex)
+            { error.Text = ex.Message + " (Use Advanced to edit connection settings.)"; }
+        };
+        advanced.Click += (_, _) => { advancedSelected = true; dialog.DialogResult = DialogResult.OK; };
+        buttons.Controls.Add(connect); buttons.Controls.Add(cancel); buttons.Controls.Add(advanced);
+        table.Controls.Add(heading, 0, 0); table.Controls.Add(input, 0, 1);
+        table.Controls.Add(summary, 0, 2); table.Controls.Add(error, 0, 3); table.Controls.Add(buttons, 0, 4);
+        dialog.Controls.Add(table); dialog.AcceptButton = connect; dialog.CancelButton = cancel;
+        return dialog.ShowDialog(owner) == DialogResult.OK ? (input.Text, advancedSelected) : null;
+    }
+
+    private static string? PromptEnrollmentCode(IWin32Window owner, string origin)
+    {
+        using var dialog = new Form {
+            Text = "One-time Server enrollment", StartPosition = FormStartPosition.CenterParent,
+            AutoScaleMode = AutoScaleMode.Dpi, Width = 630, Height = 260,
+            MinimizeBox = false, MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog
+        };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(12) };
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var note = new Label { Dock = DockStyle.Fill, Text =
+            "Enroll this PC with " + origin + "\n\nEnter a one-time code from your Directory administrator. " +
+            "It authorizes this Server certificate, not a Viewer session. It expires after 30 minutes." };
+        var input = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 64 };
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
+        var ok = new Button { Text = "Enroll", AutoSize = true };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true };
+        string? result = null;
+        ok.Click += (_, _) => {
+            try { result = LabEnrollmentWire.NormalizeCode(input.Text); dialog.DialogResult = DialogResult.OK; }
+            catch (InvalidDataException ex) { MessageBox.Show(dialog, ex.Message, "Enrollment code", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        };
+        buttons.Controls.Add(ok); buttons.Controls.Add(cancel);
+        layout.Controls.Add(note, 0, 0); layout.Controls.Add(input, 0, 1); layout.Controls.Add(buttons, 0, 2);
+        dialog.Controls.Add(layout); dialog.AcceptButton = ok; dialog.CancelButton = cancel;
+        var accepted = dialog.ShowDialog(owner) == DialogResult.OK;
+        input.Clear();
+        return accepted ? result : null;
+    }
+
+    internal static void CopyText(IWin32Window owner, string text)
     {
         try { Clipboard.SetText(text); }
         catch (System.Runtime.InteropServices.ExternalException)
@@ -178,20 +355,20 @@ internal static class LabIdDialogs
     }
 
     private static Form NewDialog(string title) => new() {
-        Text = title, Width = 960, Height = 520, MinimumSize = new Size(850, 480),
-        AutoScaleMode = AutoScaleMode.Dpi, Font = new Font("Segoe UI", 10f),
+        Text = title, Width = 960, Height = 560, MinimumSize = new Size(680, 480),
+        AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F, 96F), Font = new Font("Segoe UI", 10f),
         StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false
     };
 
     private static TableLayoutPanel NewTable()
     {
         var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16),
-            ColumnCount = 2, RowCount = 7 };
+            ColumnCount = 2, RowCount = 7, AutoScroll = true };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (int i = 0; i < 5; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         return table;
     }
 
@@ -209,14 +386,15 @@ internal static class LabIdDialogs
         table.SetColumnSpan(label, 2);
     }
 
-    private static void AddButtons(Form dialog, TableLayoutPanel table, string title)
+    private static void AddButtons(Form dialog, TableLayoutPanel table, string title, params Button[] extras)
     {
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft };
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true,
+            FlowDirection = FlowDirection.RightToLeft, WrapContents = true };
         var ok = new Button { Text = title, AutoSize = true, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
         bar.Controls.Add(ok);
         bar.Controls.Add(cancel);
+        foreach (var extra in extras) bar.Controls.Add(extra);
         table.Controls.Add(bar, 0, 6);
         table.SetColumnSpan(bar, 2);
         dialog.Controls.Add(table);

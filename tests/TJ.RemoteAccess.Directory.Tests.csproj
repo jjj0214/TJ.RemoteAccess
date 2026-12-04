@@ -19,6 +19,8 @@
     </PackageReference>
     <Compile Include="lab_id_directory_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabIdDirectory.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabEnrollmentWire.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabEnrollmentStore.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabP2pSignaling.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabIdDirectoryProgram.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabLanDiscovery.cs" />

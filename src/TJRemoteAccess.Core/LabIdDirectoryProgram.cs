@@ -10,6 +10,11 @@ using Microsoft.Extensions.DependencyInjection;
 using TJ.RemoteAccess.Lab;
 
 #if !TJRA_TEST
+if (args.Length > 0 && args[0] == "--enrollment-admin")
+{
+    Environment.ExitCode = LabEnrollmentStore.Admin(args[1..], Console.Out, Console.Error);
+    return;
+}
 await LabIdDirectoryHost.Create(args).RunAsync();
 #endif
 
@@ -34,13 +39,27 @@ internal static class LabIdDirectoryHost
         var allowed = new HashSet<string>(pins, StringComparer.OrdinalIgnoreCase);
         bool open = string.Equals(builder.Configuration["Directory:AllowOpenRegistration"],
             "true", StringComparison.OrdinalIgnoreCase);
-        if (allowed.Count == 0 && !open)
-            throw new InvalidOperationException("Enroll Server SHA-256 pins or explicitly enable restricted-network test registration.");
+        string? statePath = builder.Configuration["Directory:EnrollmentStatePath"];
+        LabEnrollmentStore? enrollment = null;
+        if (!string.IsNullOrWhiteSpace(statePath))
+        {
+            enrollment = new LabEnrollmentStore(statePath);
+            enrollment.Validate(); // no implicit recreation of lost/corrupt state
+        }
+        if (open && enrollment is not null)
+            throw new InvalidOperationException("Open registration and managed enrollment cannot be combined.");
+        if (allowed.Count == 0 && !open && enrollment is null)
+            throw new InvalidOperationException("Configure an initialized enrollment state or enroll Server SHA-256 pins.");
         builder.Services.AddSingleton(new LabIdLeaseStore(
-            allowPin: pin => open || allowed.Contains(pin)));
+            allowPin: pin => open || allowed.Contains(pin) || enrollment?.IsEnrolled(pin) == true));
         builder.Services.AddSingleton(sp => new LabP2pMailbox(sp.GetRequiredService<LabIdLeaseStore>()));
         builder.Services.AddRateLimiter(o => {
             o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            o.AddFixedWindowLimiter("enrollment", options => {
+                options.PermitLimit = 12;
+                options.Window = TimeSpan.FromMinutes(1);
+                options.QueueLimit = 0;
+            });
             // A bounded global limiter avoids allocating an unbounded
             // dictionary keyed by remote (potentially spoofed) identities.
             o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(_ =>
@@ -60,7 +79,30 @@ internal static class LabIdDirectoryHost
             await next();
         });
         app.UseRateLimiter();
-        app.MapGet("/health", () => Results.Ok(new { status = "ready", relay = false }));
+        app.MapGet("/health", () =>
+        {
+            try { enrollment?.Validate(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                System.Text.Json.JsonException or InvalidDataException)
+            { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+            return Results.Ok(new { status = "ready", relay = false, enrollment = enrollment is not null });
+        });
+        if (enrollment is not null)
+        {
+            app.MapPost("/v1/enrollment", (LabEnrollmentRequest proof) =>
+            {
+                try
+                {
+                    return enrollment.Redeem(proof, DateTimeOffset.UtcNow)
+                        ? Results.NoContent() : Results.StatusCode(StatusCodes.Status403Forbidden);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or CryptographicException or FormatException or ArgumentException)
+                { return Results.BadRequest(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                    System.Text.Json.JsonException or InvalidOperationException)
+                { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+            }).RequireRateLimiting("enrollment");
+        }
         app.MapGet("/v1/address", (HttpContext ctx) =>
             ctx.Connection.RemoteIpAddress is { } ip ?
                 Results.Text(ip.ToString()) : Results.BadRequest());

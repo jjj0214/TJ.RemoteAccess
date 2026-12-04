@@ -38,7 +38,9 @@ class PreviewProductUXContracts(unittest.TestCase):
         self.assertIn('"Password / quick access..."', access)
         self.assertIn("LabPasswordAccess.NeedsListenerRestart", server)
         self.assertNotIn('_menu.Items.Add("Password access..."', tray)
-        self.assertNotIn('controls.Controls.Add(_passwordButton)', server)
+        # 0.5.6 adds a local convenience entry, but retains the same password policy dialog.
+        self.assertIn('controls.Controls.Add(_passwordButton)', server)
+        self.assertIn('_passwordButton.Click += (_, _) => ShowPasswordAccess();', server)
 
     def test_service_and_file_transfer_remain_unclaimed(self):
         server = (CORE / "LabServer.cs").read_text(encoding="utf-8-sig")

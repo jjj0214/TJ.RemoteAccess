@@ -243,10 +243,15 @@ internal sealed class LabP2pMailbox
     {
         if (proof.Kind != "fetch") throw new InvalidDataException("Fetch proof required.");
         var signer = LabP2pWire.Verify(proof, now);
+        var lease = _leases.Resolve(proof.ServerId, now);
+        if (lease is null || !lease.ExternalP2p)
+            throw new InvalidOperationException("External P2P is offline.");
+        string currentPin = LabIdDirectory.Verify(lease, now).Pin;
         lock (_gate)
         {
             Prune(now.ToUnixTimeSeconds());
             if (!_entries.TryGetValue(proof.Session, out var item) ||
+                currentPin != item.ServerPin ||
                 signer.Pin != item.Offer.ViewerPin || proof.ServerId != item.Offer.ServerId ||
                 proof.Password != item.Offer.Password || proof.Interactive != item.Offer.Interactive)
                 throw new InvalidDataException("Unknown session or viewer.");

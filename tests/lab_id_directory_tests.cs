@@ -354,6 +354,276 @@ public class LabIdDirectoryTests
         }
     }
 
+    private static byte[] BindingReply(byte[] request)
+    {
+        byte[] reply = new byte[32];
+        request.CopyTo(reply, 0);
+        reply[0] = 1; reply[1] = 1; reply[3] = 12;
+        reply[21] = 0x20; reply[23] = 8; reply[25] = 1;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(26, 2),
+            (ushort)(12345 ^ 0x2112));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(reply.AsSpan(28, 4),
+            0xC0000201 ^ 0x2112A442);
+        return reply;
+    }
+
+    [Fact]
+    public void StunDiagnosticRequiresExactBindingTransactionAndMappedAddress()
+    {
+        var request = LabStunBindingProbe.CreateRequest();
+        var reply = BindingReply(request);
+        Assert.True(LabStunBindingProbe.IsValidReply(reply, request));
+        Assert.False(LabStunBindingProbe.IsValidReply(reply, LabStunBindingProbe.CreateRequest()));
+        Assert.False(LabStunBindingProbe.IsValidReply(reply[..^1], request));
+        Assert.False(LabStunBindingProbe.IsValidReply(reply.Concat(new byte[] { 0 }).ToArray(), request));
+        var noMapping = reply.ToArray(); noMapping[21] = 0x21;
+        Assert.False(LabStunBindingProbe.IsValidReply(noMapping, request));
+        var errorReply = reply.ToArray(); errorReply[1] = 0x11;
+        Assert.False(LabStunBindingProbe.IsValidReply(errorReply, request));
+        var malformed = reply.ToArray(); malformed[23] = 255;
+        Assert.False(LabStunBindingProbe.IsValidReply(malformed, request));
+        var zeroPort = reply.ToArray(); zeroPort[26] = 0x21; zeroPort[27] = 0x12;
+        Assert.False(LabStunBindingProbe.IsValidReply(zeroPort, request));
+    }
+
+    [Fact]
+    public async Task StunDiagnosticUsesActualUdpBindingAndHonorsCancellation()
+    {
+        using var responder = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int port = ((IPEndPoint)responder.Client.LocalEndPoint!).Port;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var check = LabStunBindingProbe.CheckAsync("127.0.0.1", port, stop.Token);
+        var request = await responder.ReceiveAsync(stop.Token);
+        Assert.Equal(20, request.Buffer.Length);
+        Assert.Equal(1, request.Buffer[1]);
+        await responder.SendAsync(BindingReply(request.Buffer).AsMemory(), request.RemoteEndPoint, stop.Token);
+        await check;
+        using var cancel = new CancellationTokenSource();
+        var pending = LabStunBindingProbe.CheckAsync("127.0.0.1", port, cancel.Token);
+        await responder.ReceiveAsync(stop.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+    }
+
+    [Fact]
+    public void EnrollmentStateIsExplicitPersistentAndNeverStoresRawCodes()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "enrollment.json");
+            var now = DateTimeOffset.UtcNow;
+            var store = new LabEnrollmentStore(path);
+            Assert.Throws<FileNotFoundException>(() => store.Validate());
+            store.Initialize();
+            Assert.Throws<InvalidOperationException>(() => store.Initialize());
+            using var server = TestServerCertificate();
+            string pin = LabCertificates.Hash(server);
+            string code = store.Issue(now);
+            Assert.Equal(32, code.Length);
+            Assert.DoesNotContain(code, File.ReadAllText(path), StringComparison.Ordinal);
+            Assert.Contains(LabEnrollmentWire.HashCode(code), File.ReadAllText(path));
+            Assert.False(store.IsEnrolled(pin));
+            Assert.True(store.Redeem(LabEnrollmentWire.Create(server, code, now), now));
+            var reopened = new LabEnrollmentStore(path);
+            Assert.True(reopened.IsEnrolled(pin));
+            Assert.Equal(new[] { pin }, reopened.ListPins());
+            Assert.DoesNotContain(code, File.ReadAllText(path), StringComparison.Ordinal);
+            Assert.True(reopened.Redeem(LabEnrollmentWire.Create(server, code, now.AddSeconds(1)), now.AddSeconds(1)));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task EnrollmentCodeCanBeConsumedByOnlyOneCertificateAcrossStoreInstances()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "enrollment.json");
+            var first = new LabEnrollmentStore(path);
+            first.Initialize();
+            var now = DateTimeOffset.UtcNow;
+            string code = first.Issue(now);
+            using var a = TestServerCertificate();
+            using var b = TestServerCertificate();
+            var aProof = LabEnrollmentWire.Create(a, code, now);
+            var bProof = LabEnrollmentWire.Create(b, code, now);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<bool> Claim(LabEnrollmentRequest proof)
+            {
+                await gate.Task;
+                return new LabEnrollmentStore(path).Redeem(proof, now);
+            }
+            var aTask = Task.Run(() => Claim(aProof));
+            var bTask = Task.Run(() => Claim(bProof));
+            gate.SetResult();
+            bool[] result = await Task.WhenAll(aTask, bTask);
+            Assert.Single(result, x => x);
+            string winner = LabCertificates.Hash(result[0] ? a : b);
+            Assert.Equal(new[] { winner }, first.ListPins());
+            Assert.True(first.Redeem(result[0] ? aProof : bProof, now));
+            Assert.False(first.Redeem(result[0] ? bProof : aProof, now));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void ExpiredForgedOrWrongCodeCannotEnrollAndDoesNotConsumeValidCode()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            var store = new LabEnrollmentStore(Path.Combine(folder.FullName, "enrollment.json"));
+            store.Initialize();
+            var now = DateTimeOffset.UtcNow;
+            using var server = TestServerCertificate();
+            using var other = TestServerCertificate();
+            using var clientOnly = TestServerCertificate(LabCertificates.ClientEku);
+            string code = store.Issue(now), second = store.Issue(now);
+            var proof = LabEnrollmentWire.Create(server, code, now);
+            Assert.Throws<CryptographicException>(() => store.Redeem(proof with { Code = second }, now));
+            Assert.Throws<CryptographicException>(() => store.Redeem(proof with {
+                Certificate = Convert.ToBase64String(other.RawData) }, now));
+            Assert.Throws<CryptographicException>(() => LabEnrollmentWire.Create(clientOnly, code, now));
+            Assert.Throws<InvalidDataException>(() => store.Redeem(proof, now.AddSeconds(121)));
+            Assert.False(store.Redeem(LabEnrollmentWire.Create(server, new string('0', 32), now), now));
+            Assert.True(store.Redeem(proof, now));
+            var expired = now.AddMinutes(30);
+            Assert.False(store.Redeem(LabEnrollmentWire.Create(other, second, expired), expired));
+            Assert.Equal(new[] { LabCertificates.Hash(server) }, store.ListPins());
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void RevocationRejectsReplayedEnrollmentAndRemovesLiveDirectoryLease()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            var store = new LabEnrollmentStore(Path.Combine(folder.FullName, "enrollment.json"));
+            store.Initialize();
+            var now = DateTimeOffset.UtcNow;
+            using var server = TestServerCertificate();
+            using var viewer = TestServerCertificate(LabCertificates.ClientEku);
+            string pin = LabCertificates.Hash(server), id = LabIdDirectory.IdFromPin(pin);
+            string code = store.Issue(now);
+            var proof = LabEnrollmentWire.Create(server, code, now);
+            Assert.True(store.Redeem(proof, now));
+            var leases = new LabIdLeaseStore(allowPin: store.IsEnrolled);
+            var lease = LabIdDirectory.CreateLease(server, "192.168.1.20", 15544, 0, now, externalP2p: true);
+            leases.Register(lease, now);
+            var box = new LabP2pMailbox(leases);
+            string vp = LabP2pWire.Pin(viewer), sid = LabP2pWire.NewSession();
+            box.Offer(LabP2pWire.Sign(viewer, "offer", sid, id, vp, false, DirectSdp, now), now);
+            Assert.NotNull(box.Poll(LabP2pWire.Sign(server, "poll", LabP2pWire.NewSession(), id, pin, false, "", now), now));
+            box.Answer(LabP2pWire.Sign(server, "answer", sid, id, vp, false, DirectSdp, now), now);
+            Assert.True(store.Revoke(pin, now));
+            Assert.False(store.IsEnrolled(pin));
+            Assert.Null(leases.Resolve(id, now));
+            Assert.Throws<UnauthorizedAccessException>(() => leases.Register(lease, now));
+            Assert.Throws<InvalidOperationException>(() => box.Fetch(LabP2pWire.Sign(viewer, "fetch", sid, id, vp, false, "", now), now));
+            Assert.False(store.Redeem(proof, now));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void DamagedEnrollmentStoreFailsClosedAndCannotBeImplicitlyReset()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "enrollment.json");
+            var store = new LabEnrollmentStore(path);
+            store.Initialize();
+            var now = DateTimeOffset.UtcNow;
+            using var server = TestServerCertificate();
+            string code = store.Issue(now), pin = LabCertificates.Hash(server);
+            Assert.True(store.Redeem(LabEnrollmentWire.Create(server, code, now), now));
+            File.WriteAllText(path, "{invalid");
+            Assert.False(store.IsEnrolled(pin));
+            Assert.Throws<JsonException>(() => store.Validate());
+            Assert.Throws<JsonException>(() => store.Issue(now));
+            Assert.Throws<InvalidOperationException>(() => store.Initialize());
+            Assert.Throws<JsonException>(() => LabIdDirectoryHost.Create([], builder =>
+                builder.Configuration["Directory:EnrollmentStatePath"] = path));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task ManagedEnrollmentHttpsRegistersNewServerAndKeepsStaticPins()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "enrollment.json");
+            var store = new LabEnrollmentStore(path);
+            store.Initialize();
+            using var staticServer = TestServerCertificate();
+            using var server = TestServerCertificate();
+            using var other = TestServerCertificate();
+            string staticPin = LabCertificates.Hash(staticServer), pin = LabCertificates.Hash(server);
+            string code = store.Issue(DateTimeOffset.UtcNow);
+            await using var app = LabIdDirectoryHost.Create([], builder => {
+                builder.Configuration["Directory:AllowedServerPins"] = staticPin;
+                builder.Configuration["Directory:EnrollmentStatePath"] = path;
+                builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(staticServer)));
+            });
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await app.StartAsync(stop.Token);
+            try
+            {
+                string url = Assert.Single(app.Urls);
+                HttpClientHandler Handler() => new() {
+                    AllowAutoRedirect = false, UseProxy = false,
+                    ServerCertificateCustomValidationCallback = (_, remote, _, _) =>
+                        remote is not null && LabCertificates.Hash(remote) == staticPin
+                };
+                using var directory = new LabIdDirectoryClient(url, Handler());
+                using var http = new HttpClient(Handler()) { BaseAddress = new Uri(url) };
+                var now = DateTimeOffset.UtcNow;
+                var lease = LabIdDirectory.CreateLease(server, "192.168.1.20", 15544, 0, now, externalP2p: true, interactive: true);
+                using var denied = await http.PostAsJsonAsync("/v1/leases", lease, stop.Token);
+                Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+                await directory.RegisterAsync(LabIdDirectory.CreateLease(staticServer, "192.168.1.21", 15544, 0, now), stop.Token);
+                await directory.EnrollAsync(server, code, stop.Token);
+                await directory.EnrollAsync(server, code, stop.Token); // lost-response retry
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(() => directory.EnrollAsync(other, code, stop.Token));
+                await directory.RegisterAsync(lease, stop.Token);
+                Assert.True((await directory.ResolveAsync(LabIdDirectory.IdFromPin(pin), pin, stop.Token)).Interactive);
+                Assert.Contains("\"enrollment\":true", await http.GetStringAsync("/health", stop.Token));
+                Assert.True(await directory.CheckHealthAsync(stop.Token));
+                Assert.Equal(new[] { pin }, new LabEnrollmentStore(path).ListPins());
+                Assert.True(store.Revoke(pin, DateTimeOffset.UtcNow));
+                await Assert.ThrowsAsync<IOException>(() => directory.ResolveAsync(LabIdDirectory.IdFromPin(pin), pin, stop.Token));
+                Assert.Equal(staticPin, (await directory.ResolveAsync(LabIdDirectory.IdFromPin(staticPin), staticPin, stop.Token)).Pin);
+                using var noAdmin = await http.PostAsync("/v1/enrollment/issue", null, stop.Token);
+                Assert.Equal(HttpStatusCode.NotFound, noAdmin.StatusCode);
+            }
+            finally { await app.StopAsync(CancellationToken.None); }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void ManagedEnrollmentAndOpenRegistrationCannotBeCombined()
+    {
+        var folder = Directory.CreateTempSubdirectory("tjra-enrollment-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "enrollment.json");
+            new LabEnrollmentStore(path).Initialize();
+            Assert.Throws<InvalidOperationException>(() => LabIdDirectoryHost.Create([], builder => {
+                builder.Configuration["Directory:EnrollmentStatePath"] = path;
+                builder.Configuration["Directory:AllowOpenRegistration"] = "true";
+            }));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task DirectoryHttpsEndpointsRegisterAndResolveSignedLease()
     {

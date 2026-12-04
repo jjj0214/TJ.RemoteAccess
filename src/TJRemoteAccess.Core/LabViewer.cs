@@ -95,9 +95,12 @@ internal sealed class LabViewerForm : Form
     private LabTransferFilesForm? _transferFilesWindow;
     private string? _managerDownloadFolder;
     private string? _managerExpectedFile;
-    private readonly Label _status = new() {
-        Dock = DockStyle.Bottom, Height = 28, TextAlign = ContentAlignment.MiddleLeft,
-        Padding = new Padding(8)
+    // Selectable, wrapped diagnostics remain visible at narrow widths.
+    private readonly TextBox _status = new() {
+        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
+        WordWrap = true, ScrollBars = ScrollBars.Vertical,
+        BackColor = SystemColors.Control, ForeColor = SystemColors.ControlText,
+        BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(4)
     };
     private readonly RemoteCanvas _picture = new() {
         Dock = DockStyle.Fill, BackColor = Color.FromArgb(30, 30, 30),
@@ -136,14 +139,16 @@ internal sealed class LabViewerForm : Form
 #else
         Text = "TJ.RemoteAccess Lab Viewer - TEST ONLY";
 #endif
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);
         MinimumSize = new Size(720, 440);
         Width = 1210;
         Height = 790;
         KeyPreview = true;
         _port.Value = LabCertificates.DefaultPort;
         var toolbar = new FlowLayoutPanel {
-            Dock = DockStyle.Top, Height = 98, Padding = new Padding(5),
-            AutoScroll = true, WrapContents = true
+            Dock = DockStyle.Fill, Padding = new Padding(5),
+            Margin = Padding.Empty, AutoScroll = true, WrapContents = true
         };
         toolbar.Controls.Add(new Label { Text = "Saved server", AutoSize = true,
             Padding = new Padding(0, 6, 0, 0) });
@@ -184,10 +189,54 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_sendTaskManager);
         toolbar.Controls.Add(_transferFiles);
         _canvasHost.Controls.Add(_picture);
-        Controls.Add(_canvasHost);
-        Controls.Add(_status);
-        Controls.Add(toolbar);
-        InstallViewerMenu(toolbar);
+        // Separate layout rows keep the canvas from covering controls or status.
+        var layout = new TableLayoutPanel {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
+            Margin = Padding.Empty, Padding = Padding.Empty
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+        Controls.Add(layout);
+        layout.Controls.Add(InstallViewerMenu(toolbar), 0, 0);
+        layout.Controls.Add(toolbar, 0, 1);
+        _canvasHost.Margin = Padding.Empty;
+        layout.Controls.Add(_canvasHost, 0, 2);
+        layout.Controls.Add(_status, 0, 3);
+        bool measuring = false;
+        void MeasureChrome()
+        {
+            if (measuring || layout.IsDisposed || layout.ClientSize.Width <= 0) return;
+            measuring = true;
+            try
+            {
+                int statusHeight = Math.Max(_status.Font.Height * 3 + 16,
+                    (int)Math.Ceiling(60 * DeviceDpi / 96.0));
+                int toolbarHeight = 0;
+                if (toolbar.Visible)
+                {
+                    int available = Math.Max(1, layout.ClientSize.Width - 8);
+                    int desired = toolbar.GetPreferredSize(new Size(available, 0)).Height + 4;
+                    // Preserve canvas space; very small windows may scroll only the toolbar.
+                    int cap = Math.Max(toolbar.Font.Height * 3,
+                        layout.ClientSize.Height - statusHeight - 120 - (MainMenuStrip?.Height ?? 28));
+                    toolbarHeight = Math.Min(desired, cap);
+                }
+                if (layout.RowStyles[1].Height != toolbarHeight)
+                    layout.RowStyles[1].Height = toolbarHeight;
+                if (layout.RowStyles[3].Height != statusHeight)
+                    layout.RowStyles[3].Height = statusHeight;
+            }
+            finally { measuring = false; }
+        }
+        layout.SizeChanged += (_, _) => MeasureChrome();
+        toolbar.Layout += (_, _) => MeasureChrome();
+        toolbar.VisibleChanged += (_, _) => MeasureChrome();
+        _status.FontChanged += (_, _) => MeasureChrome();
+        DpiChanged += (_, _) => MeasureChrome();
+        Shown += (_, _) => MeasureChrome();
         _connect.Click += async (_, _) => await ConnectAsync();
         _profilePicker.SelectedIndexChanged += (_, _) => ApplySelectedProfile();
         _addProfile.Click += (_, _) => AddServerProfile();
@@ -268,9 +317,9 @@ internal sealed class LabViewerForm : Form
     }
 
     // TightVNC-style commands remain reachable even with the crowded toolbar hidden.
-    private void InstallViewerMenu(FlowLayoutPanel toolbar)
+    private MenuStrip InstallViewerMenu(FlowLayoutPanel toolbar)
     {
-        var menu = new MenuStrip { Dock = DockStyle.Top };
+        var menu = new MenuStrip { Dock = DockStyle.Fill, Margin = Padding.Empty };
         var session = new ToolStripMenuItem("&Connection");
         session.DropDownItems.Add("Connection &info...", null, (_, _) => ShowConnectionInfo());
 #if TJRA_STANDALONE_PREVIEW
@@ -319,8 +368,8 @@ internal sealed class LabViewerForm : Form
         menu.Items.Add(keyMenu);
         menu.Items.Add(clipboardMenu);
         menu.Items.Add(filesMenu);
-        Controls.Add(menu);
         MainMenuStrip = menu;
+        return menu;
     }
 
     private void OpenTransferFiles()
@@ -814,6 +863,7 @@ private LabViewerProfile? SelectedProfile =>
         _port.Enabled = !busy && SelectedProfile is not null;
         _connect.Enabled = !busy && SelectedProfile is not null;
         _disconnect.Enabled = busy;
+        _disconnect.Text = _connecting && !_connected ? "Cancel connection" : "Disconnect";
 #if TJRA_STANDALONE_PREVIEW
         _reconnect.Enabled = !_connecting && (_idSession ?
             _lastIdRequest is not null : SelectedProfile is not null);
@@ -889,6 +939,8 @@ private LabViewerProfile? SelectedProfile =>
         LabViewerProfile? selected = null;
         string? password = null;
         string route = "ID / LAN / direct TLS";
+        string phase = "Connection settings";
+        _manualDisconnect = false;
         _connecting = true;
         using var lookup = new CancellationTokenSource();
         _idLookup = lookup;
@@ -900,6 +952,7 @@ private LabViewerProfile? SelectedProfile =>
             if (request is null || lookup.IsCancellationRequested) return;
             _lastIdRequest = request;
             _idSession = true;
+            _status.Text = "Preparing Server ID connection...";
             UpdateProfileControls();
             string? expectedPin = null;
             if (!request.Password && !request.Interactive)
@@ -913,6 +966,7 @@ private LabViewerProfile? SelectedProfile =>
             lookup.CancelAfter(TimeSpan.FromSeconds(15));
             if (request.TryLan)
             {
+                phase = "LAN discovery";
                 _status.Text = "Searching local LAN for signed Server ID...";
                 try
                 {
@@ -928,11 +982,13 @@ private LabViewerProfile? SelectedProfile =>
                 if (string.IsNullOrEmpty(request.Directory))
                     throw new IOException("Server ID not found on the local IPv4 LAN. Check its discovery setting and firewall.");
                 route = "ID / Directory / direct TLS";
-                _status.Text = "Resolving signed Server ID via HTTPS directory...";
+                phase = "HTTPS Directory lookup";
+                _status.Text = "Resolving signed Server ID via HTTPS directory (up to 15 seconds)...";
                 using var directory = new LabIdDirectoryClient(request.Directory);
                 endpoint = await directory.ResolveAsync(request.Id, expectedPin, lookup.Token);
             }
             lookup.Token.ThrowIfCancellationRequested();
+            phase = "Server capability and identity";
             lookup.CancelAfter(Timeout.InfiniteTimeSpan);
             if (request.P2p && route == "ID / Directory / direct TLS" && !endpoint.ExternalP2p)
                 throw new IOException("This Server has not enabled external P2P, or its P2P engine is missing.");
@@ -976,7 +1032,9 @@ private LabViewerProfile? SelectedProfile =>
                 using var signing = request.Interactive ? null : passwordMode ? LabP2pConnect.CreateViewerIdentity() :
                     LabCertificates.LoadPrivateCertificate(selected!.ClientCertificateThumbprint);
                 route = "ID / External P2P / direct TLS";
-                _status.Text = request.Interactive ? "Negotiating encrypted direct P2P (no relay)..." :
+                phase = "Direct P2P / STUN / ICE";
+                _status.Text = request.Interactive ?
+                    "Negotiating encrypted direct P2P (up to 75 seconds). Approval/password appears AFTER a direct connection is ready. Cancel connection to stop." :
                     "Negotiating direct external P2P; approve the request on the Server (no relay)...";
                 p2p = await LabP2pConnect.ConnectAsync(request.Directory, request.Stun,
                     request.Id, endpoint.Pin, interactiveIdentity ?? signing!, passwordMode, lookup.Token,
@@ -987,7 +1045,11 @@ private LabViewerProfile? SelectedProfile =>
         {
             p2p?.Dispose();
             interactiveIdentity?.Dispose();
-            if (!IsDisposed) _status.Text = "ID connection failed: " + ex.Message;
+            if (!IsDisposed && !Disposing)
+            {
+                if (_manualDisconnect) _status.Text = "ID connection canceled.";
+                else ShowConnectionFailure("ID connection", phase, ex);
+            }
             return;
         }
         finally
@@ -1023,6 +1085,8 @@ private LabViewerProfile? SelectedProfile =>
         _idSession = directoryPin is not null;
         _connectionRoute = _idSession ? idRoute ?? "ID / direct TLS" : "IP / direct TLS";
         _connecting = true;
+        _manualDisconnect = false;
+        string phase = "Connection settings";
         try
         {
             UpdateProfileControls();
@@ -1076,6 +1140,7 @@ private LabViewerProfile? SelectedProfile =>
                     suppliedPassword ?? LabViewerPasswordDialogs.PromptPassword(this) : null;
                 if (profile.AuthMode == "Password" && loginPassword is null) return;
             }
+            phase = "TLS authentication";
             _status.Text = $"Authenticating TLS: {profile.Name}...";
             bool passwordMode = profile.AuthMode == "Password";
             bool firstUseApproved = false;
@@ -1120,6 +1185,7 @@ private LabViewerProfile? SelectedProfile =>
             Stream transport;
             if (externalTransport is null)
             {
+                phase = "Direct TCP connection";
                 _tcp = new TcpClient();
                 _tcp.NoDelay = true;
                 await _tcp.ConnectAsync(profile.Host, profile.Port, token)
@@ -1149,11 +1215,15 @@ private LabViewerProfile? SelectedProfile =>
                                                           LabCertificates.ServerEku);
                 }
             };
+            phase = "TLS authentication";
             await _tls.AuthenticateAsClientAsync(options, token)
                       .WaitAsync(TimeSpan.FromSeconds(12), token);
 #if TJRA_STANDALONE_PREVIEW
             if (interactiveIdentity is not null)
+            {
+                phase = "Server approval or password";
                 await AwaitInteractiveAdmissionAsync(_tls, profile.ServerSha256, token);
+            }
 #endif
             if (passwordMode)
             {
@@ -1177,6 +1247,7 @@ private LabViewerProfile? SelectedProfile =>
                                      LabMessage.Hello,
                                      _options.ViewOnly ? new byte[] { LabWire.Version, 1 } :
                                      new byte[] { LabWire.Version }, token);
+            phase = "Authenticated session start";
             var welcome = await LabWire.ReadAsync(_tls, token)
                                        .WaitAsync(TimeSpan.FromSeconds(8), token);
             if (welcome.Type != LabMessage.Welcome)
@@ -1212,7 +1283,12 @@ private LabViewerProfile? SelectedProfile =>
         catch (Exception ex)
         {
             Disconnect();
-            _status.Text = "Connection failed: " + ex.Message;
+            if (!IsDisposed && !Disposing)
+            {
+                if (_manualDisconnect) _status.Text = "Connection canceled.";
+                else if (_idSession) ShowConnectionFailure("ID connection", phase, ex);
+                else _status.Text = "Connection failed: " + ex.Message;
+            }
             if (!_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
                 _options.MayAutoReconnect(SelectedProfile?.AuthMode == "Certificate", _manualDisconnect))
             {
@@ -1229,6 +1305,16 @@ private LabViewerProfile? SelectedProfile =>
             _connecting = false;
             UpdateProfileControls();
         }
+    }
+
+    private void ShowConnectionFailure(string title, string phase, Exception ex)
+    {
+        string detail = $"{title} failed [{phase}]: {ex.Message}";
+        if (ex.InnerException is { } inner)
+            detail += Environment.NewLine + inner.GetType().Name + ": " + inner.Message;
+        _status.Text = detail;
+        MessageBox.Show(this, detail, "TJ.RemoteAccess - connection failed",
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
 #if TJRA_STANDALONE_PREVIEW
@@ -1279,7 +1365,9 @@ private LabViewerProfile? SelectedProfile =>
         }
         submit.Click += (_, _) => Submit();
         cancel.Click += (_, _) => dialog.Close();
-        dialog.FormClosed += (_, _) => { if (!completed) deadline.Cancel(); };
+        dialog.FormClosed += (_, _) => {
+            if (!completed) { _manualDisconnect = true; deadline.Cancel(); }
+        };
         _status.Text = "Waiting for Server approval or password...";
         dialog.Show(this);
         try

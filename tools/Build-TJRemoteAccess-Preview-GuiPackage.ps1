@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9.+-]{1,40}$')]
-    [string]$Version = '0.5.5-preview',
+    [string]$Version = '0.5.6-preview',
     [switch]$UseExistingOfflinePackage
 )
 Set-StrictMode -Version Latest
@@ -64,7 +64,7 @@ try {
         Copy-Item -LiteralPath $source -Destination (Join-Path $stage (Split-Path -Leaf $source)) -ErrorAction Stop
     }
     $instructions = @'
-TJ.RemoteAccess 0.5.5-preview - Windows GUI Installer
+TJ.RemoteAccess 0.5.6-preview - Windows GUI Installer
 =====================================================
 1. Extract THIS OUTER ZIP into a normal folder (do not run from inside ZIP).
 2. Double-click TJ.RemoteAccess.Installer.exe.

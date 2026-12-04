@@ -122,6 +122,10 @@ internal sealed class LabServerForm : Form
     private readonly Button _clientsButton = new() { Text = "Access & transfers", AutoSize = true };
 #if TJRA_STANDALONE_PREVIEW
     private readonly Button _idAccessButton = new() { Text = "Server ID...", AutoSize = true };
+    private readonly Button _copyServerId = new() { Text = "Copy ID", AutoSize = true };
+    private readonly Button _passwordButton = new() { Text = "Password access...", AutoSize = true };
+    private string _directoryState = "Stopped";
+    private string _p2pState = "Stopped";
 #endif
     private readonly object _guard = new();
     private readonly HashSet<Guid> _sessions = new();
@@ -157,10 +161,12 @@ internal sealed class LabServerForm : Form
 #else
         Text = "TJ.RemoteAccess Lab Server - TEST ONLY";
 #endif
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);
         MinimumSize = new Size(660, 330);
-        Width = 830;
-        Height = 440;
-        var controls = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 45 };
+        Width = 930;
+        Height = 520;
+        var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true };
         _start.AutoSize = true;
         _stopButton.AutoSize = true;
         controls.Controls.Add(_start);
@@ -168,9 +174,14 @@ internal sealed class LabServerForm : Form
         controls.Controls.Add(_clientsButton);
 #if TJRA_STANDALONE_PREVIEW
         controls.Controls.Add(_idAccessButton);
+        controls.Controls.Add(_copyServerId);
+        controls.Controls.Add(_passwordButton);
+        _copyServerId.Click += (_, _) =>
+            LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))));
+        _passwordButton.Click += (_, _) => ShowPasswordAccess();
         _idAccessButton.Click += (_, _) => {
             try {
-                LabIdDialogs.ConfigureServer(this, LabCertificates.Hash(_serverCert));
+                LabIdDialogs.ConfigureServer(this, _serverCert);
                 Log("ID access settings checked. Stop/start Server to apply changes.");
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or
@@ -178,9 +189,22 @@ internal sealed class LabServerForm : Form
             { MessageBox.Show(this, ex.Message, "ID access settings", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
 #endif
-        Controls.Add(_events);
-        Controls.Add(_summary);
-        Controls.Add(controls);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        controls.AutoSize = true;
+        controls.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        _summary.Dock = DockStyle.Fill;
+        Controls.Add(layout);
+        layout.Controls.Add(controls, 0, 0);
+        layout.Controls.Add(_summary, 0, 1);
+        layout.Controls.Add(_events, 0, 2);
+        layout.SizeChanged += (_, _) => {
+            controls.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - 8), 0);
+            _summary.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - 8), 0);
+        };
         _start.Click += (_, _) => StartServer();
         _stopButton.Click += (_, _) => StopServer();
         _clientsButton.Click += (_, _) => ShowClientAccess();
@@ -417,7 +441,9 @@ internal sealed class LabServerForm : Form
                 $"Desktop {_desktop.Width} x {_desktop.Height}";
 #if TJRA_STANDALONE_PREVIEW
             _summary.Text += Environment.NewLine + "Server ID: " +
-                LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert)));
+                LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))) +
+                Environment.NewLine + "Directory: " + _directoryState +
+                Environment.NewLine + "External P2P: " + _p2pState;
 #endif
 #if TJRA_STANDALONE_PREVIEW
             _tray?.Update(new ServerTraySnapshot(_running && _listener is not null,
@@ -443,6 +469,22 @@ internal sealed class LabServerForm : Form
         _events.ScrollToCaret();
         UpdateSummary();
     }
+
+#if TJRA_STANDALONE_PREVIEW
+    private void ReportDirectoryState(CancellationToken token, string message)
+    {
+        if (IsDisposed || token.IsCancellationRequested) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(() => ReportDirectoryState(token, message))); }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        if (token.IsCancellationRequested) return;
+        _directoryState = message;
+        Log(message);
+    }
+#endif
 
     private void StartServer()
     {
@@ -490,6 +532,11 @@ internal sealed class LabServerForm : Form
                 var idSettings = LabIdDialogs.LoadServer();
                 bool externalP2p = idSettings.Enabled && idSettings.P2pEnabled &&
                     !IPAddress.IsLoopback(_address) && LabP2pPipe.IsAvailable;
+                _directoryState = !idSettings.Enabled ? "Disabled" : IPAddress.IsLoopback(_address) ?
+                    "Unavailable (loopback only)" : "Registering...";
+                _p2pState = externalP2p ? "Enabled (direct only; STUN tested on connection)" :
+                    idSettings.P2pEnabled ? "Unavailable (check listener/engine)" : "Disabled";
+                UpdateSummary();
                 if (externalP2p) LabP2pPipe.ValidateStun(idSettings.StunServer);
                 if (idSettings.LanEnabled)
                     _ = Task.Run(() => LabLanDiscovery.RunAsync(_serverCert, _address,
@@ -500,9 +547,9 @@ internal sealed class LabServerForm : Form
                     _ = Task.Run(async () => {
                         using var directory = new LabIdDirectoryClient(idSettings.DirectoryUrl);
                         await directory.PublishAsync(_serverCert, idSettings.AdvertisedAddress,
-                            _settings.Port, passwordEnabled ? _settings.Port + 1 : 0, message => {
-                                if (!token.IsCancellationRequested) Log(message);
-                            }, token, externalP2p: externalP2p, interactive: externalP2p);
+                            _settings.Port, passwordEnabled ? _settings.Port + 1 : 0,
+                            message => ReportDirectoryState(token, message),
+                            token, externalP2p: externalP2p, interactive: externalP2p);
                     }, token);
                 }
                 else if (idSettings.Enabled)
@@ -525,7 +572,11 @@ internal sealed class LabServerForm : Form
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or
                 UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
-            { Log("ID registration disabled: " + ex.GetType().Name + ". Direct IP remains available."); }
+            {
+                _directoryState = "Invalid settings";
+                _p2pState = "Unavailable";
+                Log("ID registration disabled: " + ex.GetType().Name + ". Direct IP remains available.");
+            }
 #endif
         }
         catch (Exception ex)
@@ -661,6 +712,10 @@ internal sealed class LabServerForm : Form
     private void StopServerCore()
     {
         _shutdown?.Cancel();
+#if TJRA_STANDALONE_PREVIEW
+        _directoryState = "Stopped";
+        _p2pState = "Stopped";
+#endif
         _listener?.Stop();
         _passwordListener?.Stop();
         _passwordListener = null;
