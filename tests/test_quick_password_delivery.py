@@ -19,7 +19,7 @@ class QuickPasswordDelivery(unittest.TestCase):
         viewer = (SRC / "LabViewer.cs").read_text(encoding="utf-8-sig")
         preview_project = (SRC / "TJ.RemoteAccess.Viewer.csproj").read_text(encoding="utf-8-sig")
         lab_project = (SRC / "TJ.RemoteAccess.Lab.Viewer.csproj").read_text(encoding="utf-8-sig")
-        self.assertIn("Quick connect (IP + password)", viewer)
+        self.assertIn("Connect (ID or IP)...", viewer)
         self.assertIn("LabViewerQuickPasswordDialog.Prompt", viewer)
         self.assertIn("LabViewerQuickPasswordDialog.ConfirmFirstUse", viewer)
         self.assertIn("LabQuickPasswordTrust.ProbeServerIdentityAsync", viewer)
@@ -75,10 +75,10 @@ class QuickPasswordDelivery(unittest.TestCase):
         for file in ("TJ.RemoteAccess.Server.csproj", "TJ.RemoteAccess.Viewer.csproj",
                      "TJ.RemoteAccess.Setup.csproj", "TJ.RemoteAccess.M3.Agent.csproj",
                      "TJ.RemoteAccess.M3.ControlService.csproj"):
-            self.assertIn("0.5.10-preview", (SRC / file).read_text(encoding="utf-8-sig"))
+            self.assertIn("0.5.11-preview", (SRC / file).read_text(encoding="utf-8-sig"))
         for file in ("Build-TJRemoteAccess-Preview-OfflinePackage.ps1",
                      "Build-TJRemoteAccess-ServicePreviewPackage.ps1"):
-            self.assertIn("0.5.10-preview", (TOOLS / file).read_text(encoding="utf-8-sig"))
+            self.assertIn("0.5.11-preview", (TOOLS / file).read_text(encoding="utf-8-sig"))
         doc = (DOCS / "QUICK_PASSWORD_ACCESS_0_5_2_20261116_KO.md").read_text(
             encoding="utf-8-sig")
         for phrase in ("15544", "15545", "Q01", "Q13", "TLS", "SHA-256"):

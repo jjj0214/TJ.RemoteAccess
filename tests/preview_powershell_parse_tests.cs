@@ -17,6 +17,7 @@ public sealed class TJRemoteAccessPowerShellParseTests
     [InlineData("Install-TJRemoteAccess-Preview-Offline.ps1")]
     [InlineData("Test-TJRemoteAccess-Preview.ps1")]
     [InlineData("Uninstall-TJRemoteAccess-Preview.ps1")]
+    [InlineData("Uninstall-TJRemoteAccess-Lab.ps1")]
     [InlineData("Set-TJRemoteAccess-Preview-Startup.ps1")]
     [InlineData("Measure-TJRemoteAccess-Preview.ps1")]
     [InlineData("Build-TJRemoteAccess-M3-LabPackage.ps1")]

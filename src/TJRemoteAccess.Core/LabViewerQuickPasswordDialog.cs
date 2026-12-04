@@ -10,71 +10,110 @@ namespace TJ.RemoteAccess.Lab;
 
 internal static class LabViewerQuickPasswordDialog
 {
-    internal static LabQuickPasswordRequest? Prompt(IWin32Window owner, string? defaultHost)
+    internal sealed record ConnectionChoice(string? Id, string Hint, bool Advanced, LabQuickPasswordRequest? Password);
+
+    internal static ConnectionChoice? Prompt(IWin32Window owner, string? defaultTarget)
     {
         using var dialog = new Form {
-            Text = "Quick connect - IP + password (encrypted TLS)",
-            Width = 530, Height = 285, MinimumSize = new Size(490, 265),
-            FormBorderStyle = FormBorderStyle.FixedDialog,
-            StartPosition = FormStartPosition.CenterParent,
+            Text = "Connect to remote Server",
+            ClientSize = new Size(650, 350), MinimumSize = new Size(520, 350),
+            AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F, 96F),
+            Font = new Font("Segoe UI", 10f), StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false, MaximizeBox = false
         };
         var table = new TableLayoutPanel {
-            Dock = DockStyle.Fill, Padding = new Padding(14),
-            ColumnCount = 2, RowCount = 5
+            Dock = DockStyle.Fill, Padding = new Padding(16),
+            ColumnCount = 2, RowCount = 7, AutoScroll = true
         };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 3; i++)
-            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+        for (int i = 0; i < 4; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
-
-        var host = new TextBox {
-            Text = string.IsNullOrWhiteSpace(defaultHost) ? "" : defaultHost,
-            Dock = DockStyle.Fill
-        };
-        var port = new NumericUpDown {
-            Minimum = 1024, Maximum = 65535, Value = LabCertificates.DefaultPort + 1,
-            Width = 110
-        };
-        var password = new TextBox { UseSystemPasswordChar = true, Dock = DockStyle.Fill };
-        AddRow("Server IP / host", host, 0);
-        AddRow("Password TLS port", port, 1);
-        AddRow("Password", password, 2);
-        var info = new Label {
-            Text = "No Viewer certificate needed. TLS encryption is mandatory.\n" +
-                   "First connection requires confirming the Server fingerprint.\n" +
-                   "The password is never saved in Viewer profiles.",
-            AutoSize = true, Dock = DockStyle.Fill
-        };
-        table.Controls.Add(info, 0, 3);
-        table.SetColumnSpan(info, 2);
-        var buttons = new FlowLayoutPanel {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft
-        };
-        var connect = new Button { Text = "Connect", AutoSize = true, DialogResult = DialogResult.OK };
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var target = new TextBox { Text = defaultTarget ?? "", Dock = DockStyle.Fill,
+            PlaceholderText = "Server ID or IP / host", MaxLength = 253 };
+        var kind = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+        var port = new NumericUpDown { Minimum = 1024, Maximum = 65535,
+            Value = LabCertificates.DefaultPort + 1, Width = 115 };
+        var password = new TextBox { UseSystemPasswordChar = true, Dock = DockStyle.Fill, MaxLength = 128 };
+        var hint = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "Optional exact private Server IPv4", MaxLength = 64 };
+        var portLabel = new Label { Text = "Password TLS port", AutoSize = true, Anchor = AnchorStyles.Left };
+        var passwordLabel = new Label { Text = "Password", AutoSize = true, Anchor = AnchorStyles.Left };
+        var hintLabel = new Label { Text = "Internal IPv4", AutoSize = true, Anchor = AnchorStyles.Left };
+        var info = new Label { Dock = DockStyle.Fill, AutoEllipsis = true };
+        var error = new Label { AutoSize = true, ForeColor = Color.DarkRed, MaximumSize = new Size(580,0) };
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true,
+            FlowDirection = FlowDirection.RightToLeft };
+        var connect = new Button { Text = "Connect", AutoSize = true };
+        var advanced = new Button { Text = "Advanced ID settings...", AutoSize = true };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
-        buttons.Controls.Add(connect);
-        buttons.Controls.Add(cancel);
-        table.Controls.Add(buttons, 0, 4);
-        table.SetColumnSpan(buttons, 2);
-        dialog.Controls.Add(table);
-        dialog.AcceptButton = connect;
-        dialog.CancelButton = cancel;
-        host.Select();
-        if (dialog.ShowDialog(owner) != DialogResult.OK) return null;
-        string resultPassword = password.Text;
-        password.Clear();
-        return new LabQuickPasswordRequest(host.Text.Trim(), (int)port.Value, resultPassword);
-
-        void AddRow(string title, Control control, int index)
+        ConnectionChoice? choice = null;
+        string? Id()
         {
-            table.Controls.Add(new Label {
-                Text = title, AutoSize = true, Anchor = AnchorStyles.Left
-            }, 0, index);
-            table.Controls.Add(control, 1, index);
+            try { return LabIdDirectory.NormalizeId(target.Text.Trim()); }
+            catch (InvalidDataException) { return null; }
         }
+        void RefreshMode()
+        {
+            bool isId = Id() is not null;
+            bool empty = string.IsNullOrWhiteSpace(target.Text);
+            kind.Text = empty ? "Enter Server ID or IP / hostname" : isId ? "Server ID / automatic direct connection" : "Direct IP / password TLS";
+            port.Visible = portLabel.Visible = password.Visible = passwordLabel.Visible = !isId;
+            hint.Visible = hintLabel.Visible = isId;
+            if (isId) password.Clear();
+            advanced.Enabled = isId || empty;
+            info.Text = isId
+                ? "Try same-subnet discovery, then an exact authorized private route, then direct external P2P. Server approval or password required. No relay."
+                : "No Viewer certificate needed. First connection requires verifying the full Server fingerprint. The password is never saved in Viewer profiles.";
+            error.Text = "";
+        }
+        void Choose(bool useAdvanced)
+        {
+            try
+            {
+                string? id = Id();
+                if (id is not null || (useAdvanced && string.IsNullOrWhiteSpace(target.Text)))
+                {
+                    _ = LabLanDiscovery.ParseHint(hint.Text);
+                    choice = new(id ?? "", hint.Text.Trim(), useAdvanced, null);
+                }
+                else
+                {
+                    string host = target.Text.Trim();
+                    if (Uri.CheckHostName(host) == UriHostNameType.Unknown)
+                        throw new InvalidDataException("Enter a valid Server ID or IP / hostname.");
+                    if (!LabWire.ValidPassword(password.Text))
+                        throw new InvalidDataException("Enter the configured Server password (6..128 printable characters).");
+                    choice = new(null, "", false, new LabQuickPasswordRequest(host, (int)port.Value, password.Text));
+                }
+                password.Clear();
+                dialog.DialogResult = DialogResult.OK;
+            }
+            catch (InvalidDataException ex) { error.Text = ex.Message; }
+        }
+        table.Controls.Add(new Label { Text = "Remote Server", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
+        table.Controls.Add(target, 1, 0);
+        table.Controls.Add(kind, 1, 1);
+        var detailLabel = new Panel { Dock = DockStyle.Fill };
+        var detailInput = new Panel { Dock = DockStyle.Fill };
+        portLabel.Dock = hintLabel.Dock = DockStyle.Fill;
+        port.Dock = DockStyle.Left;
+        detailLabel.Controls.Add(portLabel); detailLabel.Controls.Add(hintLabel);
+        detailInput.Controls.Add(port); detailInput.Controls.Add(hint);
+        table.Controls.Add(detailLabel, 0, 2); table.Controls.Add(detailInput, 1, 2);
+        table.Controls.Add(passwordLabel, 0, 3); table.Controls.Add(password, 1, 3);
+        table.Controls.Add(info, 0, 4); table.SetColumnSpan(info, 2);
+        table.Controls.Add(error, 0, 5); table.SetColumnSpan(error, 2);
+        buttons.Controls.Add(connect); buttons.Controls.Add(cancel); buttons.Controls.Add(advanced);
+        table.Controls.Add(buttons, 0, 6); table.SetColumnSpan(buttons, 2);
+        target.TextChanged += (_, _) => RefreshMode();
+        connect.Click += (_, _) => Choose(false);
+        advanced.Click += (_, _) => Choose(true);
+        dialog.Controls.Add(table); dialog.AcceptButton = connect; dialog.CancelButton = cancel;
+        RefreshMode();
+        target.Select();
+        return dialog.ShowDialog(owner) == DialogResult.OK ? choice : null;
     }
 
     internal static bool ConfirmFirstUse(IWin32Window owner, string host, int port,

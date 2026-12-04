@@ -581,8 +581,11 @@ internal sealed class LabServerForm : Form
                             lanPort = _settings.Port + 2;
                             tickets = new LabLanDiscovery.InteractiveTickets();
                             var grants = tickets;
-                            _ = Task.Run(() => AcceptLanInteractiveAsync(listener, frames, grants, token), token);
-                            _lanApprovalState = "TCP " + lanPort + " listening (ticket required)";
+                            var routed = LabLanDiscovery.ParseRoutedNetworks(idSettings.RoutedNetworks);
+                            _ = Task.Run(() => AcceptLanInteractiveAsync(listener, frames, grants, token, routed), token);
+                            _lanApprovalState = "TCP " + lanPort + " listening (ticket required)" +
+                                (routed.Length > 0 ? " + routed CIDRs" : "");
+                            if (routed.Length > 0) Log("Routed private LAN enabled for " + routed.Length + " explicitly approved source CIDR(s); signed TCP challenge, mutual TLS and approval required.");
                             Log("LAN approval access enabled (same subnet, discovery ticket and TLS required), TCP " + lanPort);
                         }
                         catch (Exception ex) when (ex is SocketException or InvalidOperationException)
@@ -817,10 +820,11 @@ internal sealed class LabServerForm : Form
 
 #if TJRA_STANDALONE_PREVIEW
     private async Task AcceptLanInteractiveAsync(TcpListener listener, LabSharedFrameStore frames,
-        LabLanDiscovery.InteractiveTickets tickets, CancellationToken token)
+        LabLanDiscovery.InteractiveTickets tickets, CancellationToken token, LabLanDiscovery.PrivateNetwork[] routed)
     {
         var gate = new SemaphoreSlim(3, 3);
         long lastRejection = long.MinValue / 2;
+        long lastRoutedChallenge = long.MinValue / 2;
         void Reject(string reason)
         {
             long now = Environment.TickCount64;
@@ -835,31 +839,52 @@ internal sealed class LabServerForm : Form
             {
                 tcp = await listener.AcceptTcpClientAsync(token);
                 if (tcp.Client.LocalEndPoint is not IPEndPoint local ||
-                    tcp.Client.RemoteEndPoint is not IPEndPoint remote ||
-                    !LabLanDiscovery.GetSubnets(local.Address).Any(s => s.Contains(remote.Address)) ||
-                    !tickets.HasPending(local.Address, remote.Address, Environment.TickCount64))
-                { Reject("same-subnet discovery ticket missing or expired"); tcp.Dispose(); continue; }
+                    tcp.Client.RemoteEndPoint is not IPEndPoint remote)
+                { Reject("invalid endpoints"); tcp.Dispose(); continue; }
+                bool sameSubnet = LabLanDiscovery.GetSubnets(local.Address).Any(s => s.Contains(remote.Address));
+                bool useTicket = sameSubnet && tickets.HasPending(local.Address, remote.Address, Environment.TickCount64);
+                bool useRouted = !sameSubnet && LabLanDiscovery.RoutedAllowed(routed, local.Address, remote.Address);
+                if (!useTicket && !useRouted)
+                { Reject("same-subnet discovery ticket missing or expired, or routed source not allowlisted"); tcp.Dispose(); continue; }
+                long now = Environment.TickCount64;
+                if (useRouted && now - lastRoutedChallenge < 200)
+                { Reject("routed challenge rate limit"); tcp.Dispose(); continue; }
                 tcp.NoDelay = true;
                 if (!gate.Wait(0)) { Reject("handshake capacity busy"); tcp.Dispose(); continue; }
-                Log("LAN TCP accepted for pinned TLS: " + remote.Address + " -> " + local.Address);
+                if (useRouted) lastRoutedChallenge = now;
+                Log((useRouted ? "Routed LAN TCP accepted for signed challenge: " : "LAN TCP accepted for pinned TLS: ") + remote.Address + " -> " + local.Address);
                 var accepted = tcp;
                 tcp = null;
-                _ = HandleLan(accepted, local, remote);
+                _ = HandleLan(accepted, local, remote, useRouted);
             }
             catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException || token.IsCancellationRequested)
             { tcp?.Dispose(); break; }
             catch (Exception ex)
             { tcp?.Dispose(); Log("LAN accept failed: " + ex.GetType().Name); }
         }
-        async Task HandleLan(TcpClient tcp, IPEndPoint local, IPEndPoint remote)
+        async Task HandleLan(TcpClient tcp, IPEndPoint local, IPEndPoint remote, bool useRouted)
         {
             try
             {
                 using (tcp)
-                    await HandleStreamAsync(tcp.GetStream(), "LAN / " + remote, "interactive-lan",
-                        frames, false, token, interactiveMode: true,
-                        consumeLanTicket: pin => tickets.Consume(local.Address, remote.Address, pin,
-                            Environment.TickCount64));
+                {
+                    var stream = tcp.GetStream();
+                    if (useRouted)
+                    {
+                        string expected = await LabLanDiscovery.AcceptRoutedAsync(stream, _serverCert, local.Address, local.Port, token);
+                        // One stream, one exact TLS identity. A signed challenge
+                        // is not permission: the ordinary interactive gate follows.
+                        int consumed = 0;
+                        await HandleStreamAsync(stream, "Routed LAN / " + remote, "interactive-lan",
+                            frames, false, token, interactiveMode: true,
+                            consumeLanTicket: pin => pin == expected && Interlocked.Exchange(ref consumed, 1) == 0);
+                    }
+                    else
+                        await HandleStreamAsync(stream, "LAN / " + remote, "interactive-lan",
+                            frames, false, token, interactiveMode: true,
+                            consumeLanTicket: pin => tickets.Consume(local.Address, remote.Address, pin,
+                                Environment.TickCount64));
+                }
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             { Log("LAN connection ended: " + ex.GetType().Name); }

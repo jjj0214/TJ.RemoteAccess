@@ -22,7 +22,7 @@ internal sealed record LabIdEndpoint(string Id, string Pin, string Address, int 
     bool LanInteractive = false);
 internal sealed record LabIdAccessSettings(bool Enabled = false, string DirectoryUrl = "",
     string AdvertisedAddress = "", bool LanEnabled = false, bool P2pEnabled = false,
-    string StunServer = "", bool LanInteractiveEnabled = false);
+    string StunServer = "", bool LanInteractiveEnabled = false, string RoutedNetworks = "");
 
 internal static class LabIdDirectory
 {

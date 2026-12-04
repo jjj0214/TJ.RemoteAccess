@@ -89,7 +89,7 @@ jobs:
           $stderr = Join-Path $logDir 'compact-stderr.txt'
           $args = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
             '-File','.\tools\Build-TJRemoteAccess-CompactInstaller.ps1',
-            '-Version','0.5.10-preview','-RuntimeVersion','10.0.15')
+            '-Version','0.5.11-preview','-RuntimeVersion','10.0.15')
           $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList $args -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
           Get-Content -LiteralPath $stdout -Tail 50 | ForEach-Object { Write-Host $_ }
           Get-Content -LiteralPath $stderr -Tail 50 | ForEach-Object { Write-Host $_ }
@@ -126,7 +126,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = (Resolve-Path '.\out\compact-dist\TJ.RemoteAccess-0.5.10-preview-Compact-Setup-win-x64.exe').Path
+          $exe = (Resolve-Path '.\out\compact-dist\TJ.RemoteAccess-0.5.11-preview-Compact-Setup-win-x64.exe').Path
           $installed = Join-Path $env:RUNNER_TEMP 'TJRA-Compact-Install-Check'
           $logs = Join-Path $env:RUNNER_TEMP 'TJRA-Compact-Install-Logs'
           [IO.Directory]::CreateDirectory($logs) | Out-Null
@@ -138,8 +138,45 @@ jobs:
             $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "Setup failed, exit $($p.ExitCode)" }
           }
+          # Disposable hosted-runner legacy fixture; refuse to overwrite any preexisting Lab install.
+          $legacy = Join-Path $env:LOCALAPPDATA 'Programs\TJ.RemoteAccess.Lab'
+          $legacyMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TJ.RemoteAccess Lab'
+          $legacyState = Join-Path $env:LOCALAPPDATA 'TJ.RemoteAccess.Lab'
+          $legacySentinel = Join-Path $legacyState 'ci_lab_preservation_test.txt'
+          $legacyTask = 'TJ.RemoteAccess.Lab.CurrentUser.Server'
+          if ((Test-Path -LiteralPath $legacy) -or (Test-Path -LiteralPath $legacyMenu) -or
+              (Test-Path -LiteralPath $legacySentinel) -or
+              (Get-ScheduledTask -TaskName $legacyTask -ErrorAction SilentlyContinue)) {
+            throw 'Unexpected preexisting Lab installation or task on isolated runner.'
+          }
+          New-Item -ItemType Directory -Path (Join-Path $legacy 'Server'),$legacyMenu,$legacyState -Force | Out-Null
+          $legacyExe = Join-Path $legacy 'Server\TJ.RemoteAccess.Lab.Server.exe'
+          [IO.File]::WriteAllText($legacyExe,'disposable fixture; never execute')
+          $shell = New-Object -ComObject WScript.Shell
+          $legacyLink = $shell.CreateShortcut((Join-Path $legacyMenu 'fixture.lnk'))
+          $legacyLink.TargetPath = $legacyExe
+          $legacyLink.Save()
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          if (-not $desktop) { throw 'Desktop fixture directory unavailable' }
+          New-Item -ItemType Directory -Path $desktop -Force | Out-Null
+          $desktopLink = Join-Path $desktop 'TJRA-legacy-cleanup-fixture.lnk'
+          if (Test-Path -LiteralPath $desktopLink) { throw 'Unexpected preexisting desktop fixture' }
+          $link = $shell.CreateShortcut($desktopLink)
+          $link.TargetPath = $legacyExe
+          $link.Save()
+          $unrelatedLink = Join-Path $desktop 'TJ.RemoteAccess Lab unrelated-fixture.lnk'
+          if (Test-Path -LiteralPath $unrelatedLink) { throw 'Unexpected unrelated shortcut fixture' }
+          $unrelated = $shell.CreateShortcut($unrelatedLink)
+          $unrelated.TargetPath = Join-Path $env:SystemRoot 'System32\notepad.exe'
+          $unrelated.Save()
+          [IO.File]::WriteAllText($legacySentinel,'must-preserve-legacy-settings')
+          $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+          Register-ScheduledTask -TaskName $legacyTask -TaskPath '\' -Action (New-ScheduledTaskAction -Execute $legacyExe) -Principal $principal -ErrorAction Stop | Out-Null
           Run-Installer @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
-            "/DIR=$installed",'/COMPONENTS=viewer,setup,runtime',"/LOG=$(Join-Path $logs 'viewer.log')")
+            "/DIR=$installed",'/COMPONENTS=viewer,setup,runtime','/TASKS=',"/LOG=$(Join-Path $logs 'viewer.log')")
+          if (-not (Test-Path -LiteralPath $legacyExe) -or -not (Get-ScheduledTask -TaskName $legacyTask -TaskPath '\' -ErrorAction Stop)) {
+            throw 'Legacy Lab cleanup occurred without opt-in'
+          }
           foreach ($file in @('Viewer\TJ.RemoteAccess.Viewer.exe','Viewer\TJ.RemoteAccess.P2p.exe','Setup\TJ.RemoteAccess.Setup.exe',
             'Runtime\dotnet.exe','GPL-Source\source.zip','GPL-Source\p2p-dependencies.zip')) {
             if (-not (Test-Path -LiteralPath (Join-Path $installed $file) -PathType Leaf)) {
@@ -161,7 +198,16 @@ jobs:
             $env:DOTNET_ROOT_X64 = $priorX
           }
           Run-Installer @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',
-            "/DIR=$installed",'/COMPONENTS=server,viewer,setup,runtime',"/LOG=$(Join-Path $logs 'update.log')")
+            "/DIR=$installed",'/COMPONENTS=server,viewer,setup,runtime','/TASKS=cleanuplab',"/LOG=$(Join-Path $logs 'update.log')")
+          if ((Test-Path -LiteralPath $legacy) -or (Test-Path -LiteralPath $legacyMenu) -or
+              (Test-Path -LiteralPath $desktopLink) -or
+              (Get-ScheduledTask -TaskName $legacyTask -TaskPath '\' -ErrorAction SilentlyContinue) -or
+              [IO.File]::ReadAllText($legacySentinel) -ne 'must-preserve-legacy-settings') {
+            throw 'Legacy Lab cleanup or settings preservation failed'
+          }
+          if (-not (Test-Path -LiteralPath $unrelatedLink)) { throw 'Cleanup removed unrelated shortcut' }
+          Remove-Item -LiteralPath $unrelatedLink,$legacySentinel -Force
+          Write-Host 'LEGACY LAB OPT-IN CLEANUP SMOKE PASS'
           if (-not (Test-Path (Join-Path $installed 'Server\TJ.RemoteAccess.Server.exe'))) {
             throw 'Upgrade did not install Server'
           }
@@ -194,6 +240,28 @@ jobs:
           }
           $uninstall = Join-Path $installed 'unins000.exe'
           if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstall EXE missing' }
+          # A disposable local-loopback ping fixture has the exact Server image
+          # name but never starts the real application or opens a remote listener.
+          $fixtureDir = Join-Path $env:RUNNER_TEMP 'TJRA-Uninstall-Guard-Fixture'
+          New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+          $fixtureExe = Join-Path $fixtureDir 'TJ.RemoteAccess.Server.exe'
+          Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $fixtureExe
+          $fixture = Start-Process -FilePath $fixtureExe -ArgumentList @('-t','127.0.0.1') -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Milliseconds 500
+            if ($fixture.HasExited) { throw 'Guard fixture process exited unexpectedly' }
+            $blocked = Start-Process -FilePath $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$(Join-Path $logs 'uninstall-blocked.log')") -Wait -PassThru
+            if ($blocked.ExitCode -eq 0 -or $fixture.HasExited -or
+                -not (Test-Path -LiteralPath (Join-Path $installed 'Server\TJ.RemoteAccess.Server.exe')) -or
+                -not (Test-Path -LiteralPath $uninstall)) {
+              throw 'Running process must block uninstallation without killing it or removing binaries'
+            }
+            Write-Host 'RUNNING SERVER UNINSTALL GUARD PASS'
+          } finally {
+            if (-not $fixture.HasExited) { $fixture.Kill(); $fixture.WaitForExit() }
+            $fixture.Dispose()
+            Remove-Item -LiteralPath $fixtureDir -Recurse -Force
+          }
           $p = Start-Process -FilePath $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$(Join-Path $logs 'uninstall.log')") -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Uninstall failed: $($p.ExitCode)" }
           if ([IO.File]::ReadAllText($sentinel) -ne 'must-preserve-user-configuration') {
@@ -251,10 +319,10 @@ jobs:
       - name: Upload compact one-EXE for final PC validation
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.10-preview-Compact-Setup-win-x64
+          name: TJ.RemoteAccess-0.5.11-preview-Compact-Setup-win-x64
           path: |
-            out/compact-dist/TJ.RemoteAccess-0.5.10-preview-Compact-Setup-win-x64.exe
-            out/compact-dist/TJ.RemoteAccess-0.5.10-preview-Compact-Setup-win-x64.exe.sha256
+            out/compact-dist/TJ.RemoteAccess-0.5.11-preview-Compact-Setup-win-x64.exe
+            out/compact-dist/TJ.RemoteAccess-0.5.11-preview-Compact-Setup-win-x64.exe.sha256
             out/compact-dist/compact-size-report.json
             out/compact-dist/runtime-provenance.json
             out/compact-dist/source.zip
@@ -270,6 +338,7 @@ jobs:
             tools/Manage-TJRemoteAccess-Directory.ps1
             docs/ID_LAN_0_5_7_KO.md
             docs/ID_LAN_RECENT_0_5_10_KO.md
+            docs/ID_ROUTED_UNIFIED_0_5_11_KO.md
           if-no-files-found: error
           retention-days: 14
 

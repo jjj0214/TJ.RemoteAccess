@@ -27,6 +27,9 @@ internal static class LabIdDialogs
         }
         if (settings.LanInteractiveEnabled && (!settings.LanEnabled || !settings.Enabled))
             throw new InvalidDataException("LAN approval access requires LAN discovery and HTTPS directory.");
+        var routed = LabLanDiscovery.ParseRoutedNetworks(settings.RoutedNetworks);
+        if (routed.Length > 0 && !settings.LanInteractiveEnabled)
+            throw new InvalidDataException("Routed networks require local ID approval access.");
         if (settings.P2pEnabled)
         {
             if (!settings.Enabled) throw new InvalidDataException("External P2P requires an HTTPS directory.");
@@ -70,15 +73,20 @@ internal static class LabIdDialogs
             PlaceholderText = "https://directory.example.com" };
         var address = new TextBox { Text = existing.AdvertisedAddress, Dock = DockStyle.Fill,
             PlaceholderText = "Optional reachable LAN/public IP" };
-        var table = NewTable(6);
+        var routedNetworks = new TextBox { Text = existing.RoutedNetworks, Dock = DockStyle.Fill,
+            PlaceholderText = "Optional: 192.168.110.0/24 or exact viewer IP/32" };
+        var table = NewTable(7);
         Row(table, "Server identity", idBar, 0);
         Row(table, "HTTPS directory", directory, 1);
         Row(table, "Advertised IP", address, 2);
         Row(table, "Discovery", modes, 3);
         Row(table, "Approved STUN", stun, 4);
         Row(table, "Local ID access", lanInteractive, 5);
+        Row(table, "Allowed routed CIDRs", routedNetworks, 6);
         AddNote(table, "LAN approval access is opt-in: requires LAN discovery, Directory, same-subnet discovery ticket and TLS. " +
-            "TCP uses the Server port + 2; UDP discovery uses 15546. No firewall changes are automatic. " +
+            "TCP uses the Server port + 2; UDP discovery uses 15546. Routed access is optional: enter only approved private source CIDRs. " +
+            "Advertised IP may be set to the exact private Server IPv4 for automatic ID routing; this publishes that address to the Directory. " +
+            "No firewall changes are automatic. " +
             "External P2P needs an HTTPS directory and an approved STUN server. " +
             "New ID requests allow local approval or the configured Password access password. " +
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
@@ -182,6 +190,15 @@ internal static class LabIdDialogs
         }
         if (lanInteractive.Checked && (!enabled.Checked || !lan.Checked))
             throw new InvalidDataException("Enable HTTPS directory and LAN discovery for local approval access.");
+        string routed = routedNetworks.Text.Trim();
+        if (LabLanDiscovery.ParseRoutedNetworks(routed).Length > 0)
+        {
+            if (!lanInteractive.Checked) throw new InvalidDataException("Enable local ID access for routed CIDRs.");
+            if (routed != existing.RoutedNetworks && MessageBox.Show(owner,
+                "Allow the explicitly listed private source networks to request access through signed TCP, mutual TLS and local approval/password? No relay or firewall changes. " +
+                "Only enter networks you administer.", "Enable routed private LAN", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        }
         if (lanInteractive.Checked && !existing.LanInteractiveEnabled && MessageBox.Show(owner,
             "Allow same-subnet clients to request remote access using a short-lived discovery ticket and verified TLS? " +
             "Local approval or the configured password is still required. The existing paired and password listeners are unchanged.",
@@ -194,13 +211,14 @@ internal static class LabIdDialogs
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         LabCertificates.WriteSettings(ServerSettingsPath,
             new LabIdAccessSettings(enabled.Checked, url, host, lan.Checked,
-                p2p.Checked, stun.Text.Trim(), lanInteractive.Checked));
+                p2p.Checked, stun.Text.Trim(), lanInteractive.Checked, routed));
     }
 
     internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
         bool P2p, string Stun, bool Interactive = false, string LanHint = "", string? ExpectedPin = null, string? ProfileId = null, bool SavedHint = false);
 
-    internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode)
+    internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode,
+        string? initialTarget = null, string initialHint = "", bool openAdvanced = false)
     {
         string lastDirectory = DefaultDirectory;
         bool tryLan = false, external = true;
@@ -218,22 +236,24 @@ internal static class LabIdDialogs
         }
         string initialId = selectedPin is null ? "" :
             LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(selectedPin));
-        var quick = PromptQuickViewer(owner, initialId, lastDirectory, stunServer);
+        var quick = initialTarget is null ? PromptQuickViewer(owner, initialId, lastDirectory, stunServer) :
+            (initialTarget, openAdvanced);
         if (quick is null) return null;
-        if (!quick.Value.Advanced)
+        if (!quick.Value.Item2)
         {
             string origin = LabIdDirectory.DirectoryUri(lastDirectory).AbsoluteUri;
             string approvedStun = LabP2pPipe.ValidateStun(stunServer);
-            string normalizedId = LabIdDirectory.NormalizeId(quick.Value.Id);
+            string normalizedId = LabIdDirectory.NormalizeId(quick.Value.Item1);
             LabCertificates.WriteSettings(ViewerSettingsPath,
                 new LabIdAccessSettings(false, origin, LanEnabled: true,
                     P2pEnabled: true, StunServer: approvedStun));
-            return new(origin, normalizedId, false, true, true, approvedStun, true);
+            _ = LabLanDiscovery.ParseHint(initialHint);
+            return new(origin, normalizedId, false, true, true, approvedStun, true, initialHint);
         }
         using var dialog = NewDialog("Connect by Server ID - advanced");
         var directory = new TextBox { Text = lastDirectory, Dock = DockStyle.Fill,
             PlaceholderText = "Optional: https://directory.example.com" };
-        var id = new TextBox { Dock = DockStyle.Fill, Text = quick.Value.Id };
+        var id = new TextBox { Dock = DockStyle.Fill, Text = quick.Value.Item1 };
         var method = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList,
             Dock = DockStyle.Fill };
         method.Items.Add("Saved paired identity");
@@ -243,7 +263,7 @@ internal static class LabIdDialogs
         var lan = new CheckBox { Text = "Try verified local LAN",
             Checked = tryLan, AutoSize = true };
         var externalBox = new CheckBox { Text = "External direct P2P (no relay)", Checked = external, AutoSize = true };
-        var lanHint = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "Optional: exact Server IPv4 on this LAN" };
+        var lanHint = new TextBox { Dock = DockStyle.Fill, Text = initialHint, PlaceholderText = "Optional: exact Server private IPv4" };
         var stun = new TextBox { Text = stunServer, Dock = DockStyle.Fill,
             PlaceholderText = "stun:your-approved-host:3478" };
         var modes = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true };
@@ -265,7 +285,7 @@ internal static class LabIdDialogs
         Row(table, "LAN IP (optional)", lanHint, 5);
         AddNote(table, "For external access, select P2P and enter the same HTTPS directory and an approved STUN endpoint. " +
             "ID access tries signed same-subnet discovery when selected, then external P2P. Approval or the configured password is required after TLS. Legacy paired/password modes remain available. " +
-            "LAN-only: select local LAN, uncheck external P2P. Optional LAN IP sends a signed query to that exact same-subnet IP (no scan). " +
+            "LAN-only: select local LAN, uncheck external P2P. Optional LAN IP uses signed discovery or an exact private routed TCP target (no scan). Routed access requires Server CIDR approval. " +
             "Interactive ID still requires HTTPS Directory identity. No relay or automatic firewall changes.");
         AddButtons(dialog, table, "Resolve & connect");
         if (dialog.ShowDialog(owner) != DialogResult.OK) return null;

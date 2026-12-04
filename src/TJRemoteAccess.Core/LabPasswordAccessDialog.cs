@@ -49,7 +49,7 @@ internal static class LabPasswordAccessDialog
             Dock = DockStyle.Fill,
 #if TJRA_STANDALONE_PREVIEW
             Text = $"Password TLS port: {settings.Port + 1} (certificate port: {settings.Port}).\n" +
-                   "Viewer > Quick connect: enter IP + password. No Viewer certificate required.\n" +
+                   "Viewer > Connect (ID or IP)...: enter IP + password. No Viewer certificate required.\n" +
                    "FIRST connection: verify the shown SHA-256 against 'Copy Server pin'.\n" +
                    "TLS always encrypted. No password is saved in the Viewer."
 #else
@@ -104,7 +104,7 @@ internal static class LabPasswordAccessDialog
                 MessageBox.Show(form,
                     "Password verifier saved; plaintext password was NOT stored.\n" +
                     "Active Server will restart TLS listeners and disconnect existing sessions.\n" +
-                    "Viewer: Quick connect (IP + password) on port " + (settings.Port + 1) + ".",
+                    "Viewer: Connect (ID or IP)... using IP on port " + (settings.Port + 1) + ".",
                     "Password access configured");
 #else
                 MessageBox.Show(form,

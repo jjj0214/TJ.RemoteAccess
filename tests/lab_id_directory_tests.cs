@@ -380,6 +380,123 @@ public class LabIdDirectoryTests
         }
     }
 
+    [Theory]
+    [InlineData("192.168.110.0/24", "192.168.110.103", true)]
+    [InlineData("192.168.110.103/32", "192.168.110.103", true)]
+    [InlineData("192.168.110.103/32", "192.168.110.104", false)]
+    [InlineData("192.168.110.0/24", "192.168.20.103", false)]
+    [InlineData("10.0.0.0/8", "8.8.8.8", false)]
+    [InlineData("", "192.168.110.103", false)]
+    public void RoutedPrivateAdmissionRequiresExplicitSourceCidr(string cidrs,string peer,bool allowed)
+    {
+        var networks=LabLanDiscovery.ParseRoutedNetworks(cidrs);
+        Assert.Equal(allowed,LabLanDiscovery.RoutedAllowed(networks,
+            IPAddress.Parse("192.168.193.115"),IPAddress.Parse(peer)));
+        Assert.False(LabLanDiscovery.RoutedAllowed(networks,IPAddress.Parse("8.8.8.8"),IPAddress.Parse(peer)));
+    }
+
+    [Theory]
+    [InlineData("0.0.0.0/0")]
+    [InlineData("192.168.110.0/8")]
+    [InlineData("192.168.110.103/24")]
+    [InlineData("172.16.0.0/11")]
+    [InlineData("8.8.8.8/32")]
+    [InlineData("::1/128")]
+    [InlineData("192.168.110.0/33")]
+    public void RoutedPolicyRejectsNoncanonicalOrNonPrivateNetworks(string value) =>
+        Assert.Throws<InvalidDataException>(() => LabLanDiscovery.ParseRoutedNetworks(value));
+
+    [Fact]
+    public void RoutedTargetNeverProbesPublicAddressOrSubnetRange()
+    {
+        var endpoint = new LabIdEndpoint(new string('A',32),new string('A',64),
+            "192.168.193.115",15544,0,0);
+        Assert.Equal(IPAddress.Parse("192.168.193.115"),LabLanDiscovery.RoutedTarget("",endpoint));
+        Assert.Equal(IPAddress.Parse("192.168.20.33"),LabLanDiscovery.RoutedTarget("192.168.20.33",endpoint));
+        Assert.Null(LabLanDiscovery.RoutedTarget("",endpoint with { Address="8.8.8.8" }));
+        Assert.Null(LabLanDiscovery.RoutedTarget("",endpoint with { Address="2001:db8::1" }));
+        Assert.Null(LabLanDiscovery.RoutedTarget("8.8.8.8",endpoint));
+        Assert.Throws<InvalidDataException>(()=>LabLanDiscovery.RoutedTarget("192.168.193.0/24",endpoint));
+    }
+
+    [Fact]
+    public async Task RoutedSignedTcpChallengeThenMutualTlsOnSameSocket()
+    {
+        using var cert=TestServerCertificate();
+        using var viewer=TestServerCertificate(LabCertificates.ClientEku);
+        string pin=LabCertificates.Hash(cert), viewerPin=LabCertificates.Hash(viewer);
+        var local=LabLanDiscovery.GetSubnets().Select(s=>s.Local).FirstOrDefault(LabLanDiscovery.IsPrivate)
+            ?? throw new InvalidOperationException("A private IPv4 interface is required.");
+        using var listener=new TcpListener(local,0);
+        listener.Start();
+        int port=((IPEndPoint)listener.LocalEndpoint).Port;
+        var trusted=new LabIdEndpoint(LabIdDirectory.IdFromPin(pin),pin,local.ToString(),port-2,0,0);
+        using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        async Task Server()
+        {
+            using var tcp=await listener.AcceptTcpClientAsync(stop.Token);
+            using var stream=tcp.GetStream();
+            string expected=await LabLanDiscovery.AcceptRoutedAsync(stream,cert,local,port,stop.Token);
+            Assert.Equal(viewerPin,expected);
+            using var tls=new SslStream(stream,false);
+            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
+                ServerCertificate=cert, ClientCertificateRequired=true,
+                EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
+                RemoteCertificateValidationCallback=(_,remote,_,_)=>LabCertificates.ValidatePinned(remote,expected,LabCertificates.ClientEku)
+            },stop.Token);
+            // No desktop/approval is granted by the preflight or TLS alone.
+            byte[] packet=new byte[1];
+            await tls.ReadExactlyAsync(packet,stop.Token);
+            Assert.Equal(0x42,packet[0]);
+        }
+        var server=Server();
+        try
+        {
+            var result=await LabLanDiscovery.ConnectRoutedAsync(trusted,local,viewerPin,stop.Token);
+            Assert.NotNull(result);
+            Assert.Equal(pin,result.Value.Endpoint.Pin);
+            Assert.Equal(port,result.Value.Endpoint.Port);
+            using var stream=result.Value.Stream;
+            using var tls=new SslStream(stream,false);
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
+                TargetHost="localhost",ClientCertificates=new X509CertificateCollection{viewer},
+                EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
+                RemoteCertificateValidationCallback=(_,remote,_,_)=>LabCertificates.ValidatePinned(remote,pin,LabCertificates.ServerEku)
+            },stop.Token);
+            await tls.WriteAsync(new byte[]{0x42},stop.Token);
+            await server;
+        }
+        finally { stop.Cancel(); try { await server; } catch (OperationCanceledException) {} }
+    }
+
+    [Fact]
+    public async Task RoutedReplyWithWrongPinnedIdentityIsTerminal()
+    {
+        using var cert=TestServerCertificate();
+        using var viewer=TestServerCertificate(LabCertificates.ClientEku);
+        string pin=LabCertificates.Hash(cert);
+        var local=LabLanDiscovery.GetSubnets().Select(s=>s.Local).FirstOrDefault(LabLanDiscovery.IsPrivate)
+            ?? throw new InvalidOperationException("A private IPv4 interface is required.");
+        using var listener=new TcpListener(local,0);
+        listener.Start();
+        int port=((IPEndPoint)listener.LocalEndpoint).Port;
+        var trusted=new LabIdEndpoint(LabIdDirectory.IdFromPin(pin),new string('F',64),local.ToString(),port-2,0,0);
+        using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        async Task Serve()
+        {
+            using var tcp=await listener.AcceptTcpClientAsync(stop.Token);
+            await LabLanDiscovery.AcceptRoutedAsync(tcp.GetStream(),cert,local,port,stop.Token);
+        }
+        var server=Serve();
+        try
+        {
+            await Assert.ThrowsAsync<CryptographicException>(()=>LabLanDiscovery.ConnectRoutedAsync(
+                trusted,local,LabCertificates.Hash(viewer),stop.Token));
+            await server;
+        }
+        finally { stop.Cancel(); try { await server; } catch (OperationCanceledException) {} }
+    }
+
     [Fact]
     public async Task LanDiscoveryRetriesAfterDroppedQueryWithoutAcceptingWrongPin()
     {

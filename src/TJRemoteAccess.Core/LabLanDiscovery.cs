@@ -284,6 +284,136 @@ internal static class LabLanDiscovery
 
     internal sealed record Route(LabIdEndpoint Endpoint, IPAddress LocalAddress);
 
+    // Cross-subnet admission is separate from same-subnet discovery. Only
+    // operator-approved RFC1918 source CIDRs and private local listeners qualify.
+    internal sealed record PrivateNetwork(uint Network, uint Mask)
+    {
+        internal bool Contains(IPAddress address) => IsPrivate(address) && (V4(address) & Mask) == Network;
+    }
+    private static uint V4(IPAddress ip) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes());
+    internal static bool IsPrivate(IPAddress ip)
+    {
+        if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+        uint n = V4(ip);
+        return (n & 0xff000000u) == 0x0a000000u ||
+            (n & 0xfff00000u) == 0xac100000u || (n & 0xffff0000u) == 0xc0a80000u;
+    }
+    internal static PrivateNetwork[] ParseRoutedNetworks(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return [];
+        if (value.Length > 512) throw new InvalidDataException("Too many routed LAN networks.");
+        var parts = value.Split(new[] { ',', ';', ' ', '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 16) throw new InvalidDataException("Use at most 16 explicit private CIDRs.");
+        return parts.Select(s => {
+            var pair = s.Split('/');
+            if (pair.Length != 2 || !IPAddress.TryParse(pair[0], out var ip) || !IsPrivate(ip) ||
+                ip.ToString() != pair[0] || !int.TryParse(pair[1], out int bits) || bits is < 8 or > 32)
+                throw new InvalidDataException("Use explicit RFC1918 network CIDRs, e.g. 192.168.110.0/24.");
+            uint mask = uint.MaxValue << (32 - bits), network = V4(ip);
+            if ((network & mask) != network || !IsPrivate(new IPAddress(
+                new byte[] { (byte)((network | ~mask) >> 24), (byte)((network | ~mask) >> 16),
+                    (byte)((network | ~mask) >> 8), (byte)(network | ~mask) })))
+                throw new InvalidDataException("CIDR must be canonical and wholly within private IPv4 space.");
+            return new PrivateNetwork(network, mask);
+        }).Distinct().ToArray();
+    }
+    internal static bool RoutedAllowed(PrivateNetwork[] allowed, IPAddress local, IPAddress peer) =>
+        IsPrivate(local) && allowed.Any(n => n.Contains(peer));
+
+    // No address scanning or directory protocol change: use only one exact
+    // explicit/saved private address, or the Server's signed advertised IP.
+    internal static IPAddress? RoutedTarget(string? hint, LabIdEndpoint endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(hint))
+            return IPAddress.TryParse(endpoint.Address, out var advertised) && IsPrivate(advertised) ? advertised : null;
+        var ip = ParseHint(hint);
+        return ip is not null && IsPrivate(ip) ? ip : null;
+    }
+    private const int RoutedQueryLength = 1 + 32 + 1 + 32 + 1 + 64;
+    private const string RoutedMarker = "TJRA-ROUTED-v1";
+    private static string RoutedChallenge(string nonce, string pin) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(RoutedMarker + "\n" + nonce + "\n" + pin)))[..32];
+
+    // A fresh, exact identity challenge on the SAME TCP stream binds the
+    // subsequent mutual TLS authentication to this preflight. It does not
+    // grant desktop access. Only the allowlisted listener calls this method.
+    internal static async Task<string> AcceptRoutedAsync(Stream stream, X509Certificate2 cert,
+        IPAddress local, int port, CancellationToken stop)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        var ct = deadline.Token;
+        byte[] query = new byte[RoutedMarker.Length + RoutedQueryLength];
+        await stream.ReadExactlyAsync(query, ct).ConfigureAwait(false);
+        var id = LabIdDirectory.IdFromPin(LabCertificates.Hash(cert));
+        string[] fields = Encoding.ASCII.GetString(query).Split('\n');
+        if (fields.Length != 4 || fields[0] != RoutedMarker || fields[1] != id ||
+            !LabIdDirectory.IsChallenge(fields[2]) || !ValidPin(fields[3]))
+            throw new InvalidDataException("Invalid routed LAN identity challenge.");
+        byte[] response = JsonSerializer.SerializeToUtf8Bytes(LabIdDirectory.CreateLease(cert,
+            local.ToString(), port, 0, DateTimeOffset.UtcNow, RoutedChallenge(fields[2], fields[3]),
+            lanInteractive: true));
+        if (response.Length > MaxReplyBytes) throw new InvalidDataException("Routed reply too large.");
+        byte[] length = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(length, response.Length);
+        await stream.WriteAsync(length, ct).ConfigureAwait(false);
+        await stream.WriteAsync(response, ct).ConfigureAwait(false);
+        return fields[3];
+    }
+
+    internal static async Task<(NetworkStream Stream, LabIdEndpoint Endpoint)?> ConnectRoutedAsync(
+        LabIdEndpoint trusted, IPAddress ip, string viewerPin, CancellationToken stop, Action<string>? trace = null)
+    {
+        if (!IsPrivate(ip) || !ValidPin(viewerPin) || trusted.Port > 65533)
+            throw new InvalidDataException("Routed LAN requires an exact private address and valid port/identity.");
+        int port = trusted.Port + 2;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        var ct = deadline.Token;
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        NetworkStream? stream = null;
+        bool success = false;
+        try
+        {
+            trace?.Invoke("Routed LAN TCP: " + ip + ":" + port);
+            try { await socket.ConnectAsync(ip, port, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (!stop.IsCancellationRequested && (ex is SocketException or OperationCanceledException))
+            { trace?.Invoke("Routed LAN unreachable: " + ex.Message); return null; }
+            if (socket.LocalEndPoint is not IPEndPoint source || !IsPrivate(source.Address))
+                throw new InvalidDataException("Routed LAN must originate from a private IPv4 address.");
+            stream = new NetworkStream(socket, ownsSocket: true);
+            string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            byte[] query = Encoding.ASCII.GetBytes(RoutedMarker + "\n" + trusted.Id + "\n" + nonce + "\n" + viewerPin);
+            byte[] length = new byte[4];
+            byte[] bytes;
+            // Transport failure before a signed identity is received is not
+            // authentication denial. Automatic mode may try external P2P.
+            // A malformed reply, bad signature/pin or later TLS/admission
+            // failure remains terminal: never retry via another route.
+            try
+            {
+                await stream.WriteAsync(query, ct).ConfigureAwait(false);
+                await stream.ReadExactlyAsync(length, ct).ConfigureAwait(false);
+                int size = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(length);
+                if (size is < 1 or > MaxReplyBytes) throw new InvalidDataException("Invalid routed reply length.");
+                bytes = new byte[size];
+                await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested &&
+                (ex is SocketException or OperationCanceledException ||
+                    ex is IOException && ex is not InvalidDataException))
+            { trace?.Invoke("Routed LAN signed preflight unavailable: " + ex.GetType().Name); return null; }
+            var endpoint = ValidateReply(bytes, ip, trusted.Id, trusted.Pin,
+                RoutedChallenge(nonce, viewerPin), DateTimeOffset.UtcNow);
+            if (!endpoint.LanInteractive || endpoint.Port != port)
+                throw new InvalidDataException("Routed LAN signed response does not match the connection.");
+            trace?.Invoke("Routed LAN signed identity verified; mutual TLS and approval still required.");
+            success = true;
+            return (stream, endpoint);
+        }
+        finally { if (!success) { stream?.Dispose(); socket.Dispose(); } }
+    }
+
     // The same local address used for signed UDP discovery must be used
     // for TCP, otherwise the endpoint-bound admission ticket will fail.
     internal static async Task<NetworkStream> ConnectRouteAsync(Route route, CancellationToken stop)

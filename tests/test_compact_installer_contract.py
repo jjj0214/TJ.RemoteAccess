@@ -131,11 +131,38 @@ class CompactNativeInstallerContract(unittest.TestCase):
             self.assertNotIn(forbidden, self.script)
         self.assertIn("GPL-Source", self.iss)
 
+    def test_tray_resident_server_blocks_mutation_and_legacy_cleanup_is_opt_in(self):
+        for token in (r"AppMutex=Local\TJ.RemoteAccess.Preview.Server.Instance",
+                      "UninstallLogging=yes", "function PrepareToInstall",
+                      "function InitializeUninstall", "usAppMutexCheck",
+                      "Win32_Process", "TJ.RemoteAccess.Server.exe",
+                      "TJ.RemoteAccess.Viewer.exe", "TJ.RemoteAccess.P2p.exe",
+                      "Exit TJ.RemoteAccess", "GetExceptionMessage"):
+            self.assertIn(token, self.iss)
+        self.assertIn('Name: "cleanuplab";', self.iss)
+        task = next(line for line in self.iss.splitlines() if line.startswith('Name: "cleanuplab";'))
+        self.assertIn("Flags: unchecked", task)
+        self.assertIn("WizardIsTaskSelected('cleanuplab')", self.iss)
+        self.assertIn("ssPostInstall", self.iss)
+        self.assertIn("LegacyCleanupFailed", self.iss)
+        self.assertIn("GetCustomSetupExitCode", self.iss)
+        self.assertNotIn("taskkill", self.iss.lower())
+        cleanup = (ROOT / "tools/Uninstall-TJRemoteAccess-Lab.ps1").read_text(encoding="utf-8-sig")
+        for token in (r"Programs\TJ.RemoteAccess.Lab", "TJ.RemoteAccess.Lab.CurrentUser.Server",
+                      "Assert-LabStopped", "Assert-SafeTree", "ReparsePoint",
+                      "SecurityIdentifier", "Unregister-ScheduledTask", "LEGACY LAB CLEANUP PASS"):
+            self.assertIn(token, cleanup)
+        for forbidden in ("Stop-Process", "Stop-Service", "Remove-NetFirewallRule",
+                          "Remove-Item -Path Cert:", "Invoke-Expression"):
+            self.assertNotIn(forbidden, cleanup)
+        self.assertIn("Running process must block uninstallation", self.ci)
+        self.assertIn("LEGACY LAB OPT-IN CLEANUP SMOKE PASS", self.ci)
+
     def test_actions_perform_real_installer_e2e_and_upload_artifact(self):
         for token in (
             "on:", "windows-latest", "10.0.x", "Inno Setup",
             "Build-TJRemoteAccess-CompactInstaller.ps1",
-            "0.5.10-preview", "10.0.15",
+            "0.5.11-preview", "10.0.15",
             "silent install, upgrade, runtime resolution, uninstall smoke",
             "/VERYSILENT", "/COMPONENTS=viewer,setup,runtime",
             "/COMPONENTS=server,viewer,setup,runtime",

@@ -46,9 +46,8 @@ internal sealed class LabViewerForm : Form
     private readonly Button _addPassword = new() { Text = "Add password server", AutoSize = true };
 #if TJRA_STANDALONE_PREVIEW
     private readonly Button _quickConnect = new() {
-        Text = "Quick connect (IP + password)", AutoSize = true
+        Text = "Connect (ID or IP)...", AutoSize = true
     };
-    private readonly Button _idConnect = new() { Text = "Connect by ID...", AutoSize = true };
     private CancellationTokenSource? _idLookup;
     private LabIdDialogs.ConnectRequest? _lastIdRequest;
     private readonly LabRecentServerStore _recentStore = new();
@@ -160,12 +159,8 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_addPassword);
 #if TJRA_STANDALONE_PREVIEW
         toolbar.Controls.Add(_quickConnect);
-        toolbar.Controls.Add(_idConnect);
-        _idConnect.Click += async (_, _) => await ConnectByIdAsync();
-        _quickConnect.Click += async (_, _) => {
-            var request = LabViewerQuickPasswordDialog.Prompt(this, _host.Text);
-            if (request is not null) await ConnectAsync(request);
-        };
+        _connect.Text = "Connect saved";
+        _quickConnect.Click += async (_, _) => await ConnectUnifiedAsync();
 #endif
         toolbar.Controls.Add(_editProfile);
         toolbar.Controls.Add(_removeProfile);
@@ -318,8 +313,8 @@ internal sealed class LabViewerForm : Form
         }
 #if TJRA_STANDALONE_PREVIEW
         _status.Text = SelectedProfile is null
-            ? "Quick connect with IP + password, or add a certificate server."
-            : "Ready. Select a server or use Quick connect.";
+            ? "Connect (ID or IP)... or add a certificate server."
+            : "Ready. Select a saved server or enter a Server ID / IP.";
 #else
         _status.Text = SelectedProfile is null ? "No server paired. Click Add server." : "Ready. Select a saved server to connect.";
 #endif
@@ -332,7 +327,8 @@ internal sealed class LabViewerForm : Form
         var session = new ToolStripMenuItem("&Connection");
         session.DropDownItems.Add("Connection &info...", null, (_, _) => ShowConnectionInfo());
 #if TJRA_STANDALONE_PREVIEW
-        session.DropDownItems.Add("Connect by Server &ID...", null, async (_, _) => await ConnectByIdAsync());
+        session.DropDownItems.Add("Connect (&ID or IP)...", null, async (_, _) => await ConnectUnifiedAsync());
+        session.DropDownItems.Add("ID connection check / advanced...", null, async (_, _) => await ConnectByIdAsync());
         session.DropDownItems.Add("Copy connection diagnostics", null, (_, _) =>
             LabIdDialogs.CopyText(this, _status.Text.Contains(_idDiagnostics, StringComparison.Ordinal) ? _status.Text :
                 _status.Text + Environment.NewLine + _idDiagnostics));
@@ -865,7 +861,6 @@ private LabViewerProfile? SelectedProfile =>
         _addPassword.Enabled = !busy;
 #if TJRA_STANDALONE_PREVIEW
         _quickConnect.Enabled = !busy;
-        _idConnect.Enabled = !busy;
         if (_recentView is not null) { _recentView.Visible = !_connected; _recentView.Enabled = !busy; }
 #endif
         _editProfile.Enabled = !busy && SelectedProfile is not null;
@@ -942,6 +937,36 @@ private LabViewerProfile? SelectedProfile =>
         }
     }
 #if TJRA_STANDALONE_PREVIEW
+    private async Task ConnectUnifiedAsync()
+    {
+        if (_connecting || _connected || _tcp is not null || _externalTransport is not null) return;
+        try
+        {
+            var choice = LabViewerQuickPasswordDialog.Prompt(this,
+                SelectedProfile is { } p ? p.Host : "");
+            if (choice is null) return;
+            if (choice.Password is { } password)
+                await ConnectAsync(password);
+            else
+            {
+                var request = LabIdDialogs.PromptViewer(this, SelectedProfile?.ServerSha256,
+                    SelectedProfile?.AuthMode == "Certificate", choice.Id ?? "", choice.Hint, choice.Advanced);
+                if (request is not null)
+                {
+                    // Recall the exact identity and last verified private target for
+                    // this ID; never carry a prior Server's IP into another ID.
+                    var saved = _recentStore.Load().Where(e => e.IsId && e.ServerId == request.Id).ToArray();
+                    if (saved.Length == 1 && saved[0].Directory == request.Directory)
+                        request = request with { ExpectedPin = saved[0].Pin,
+                            LanHint = string.IsNullOrWhiteSpace(request.LanHint) ? saved[0].LanHint : request.LanHint,
+                            SavedHint = string.IsNullOrWhiteSpace(request.LanHint) };
+                    await ConnectByIdAsync(explicitRequest: request);
+                }
+            }
+        }
+        catch (Exception ex) { ShowConnectionFailure("Connection", "Settings", ex); }
+    }
+
     private async Task ConnectRecentAsync(LabRecentServer entry)
     {
         if (_connecting || _connected || _tcp is not null || _externalTransport is not null) return;
@@ -975,7 +1000,7 @@ private LabViewerProfile? SelectedProfile =>
                 byId ? request!.Directory : "", byId ? request!.Stun : "",
                 byId && request!.Password, byId && request!.Interactive,
                 byId && request!.TryLan, byId && request!.P2p,
-                byId && _connectionRoute == "ID / LAN / direct TLS" ? profile.Host : ""));
+                byId && (_connectionRoute == "ID / LAN / direct TLS" || _connectionRoute == "ID / Routed LAN / direct TLS") ? profile.Host : ""));
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
             System.Text.Json.JsonException or ArgumentException)
@@ -1062,8 +1087,12 @@ private LabViewerProfile? SelectedProfile =>
                     LabLanDiscovery.Route? local = null;
                     try
                     {
-                        local = await LabLanDiscovery.FindRouteAsync(request.Id, endpoint.Pin, false,
-                            lookup.Token, LabP2pWire.Pin(interactiveIdentity), request.LanHint, Trace, request.SavedHint);
+                        var hint = LabLanDiscovery.ParseHint(request.LanHint);
+                        bool hintOnSubnet = hint is null || LabLanDiscovery.GetSubnets().Any(s => s.Contains(hint));
+                        if (hintOnSubnet || request.SavedHint)
+                            local = await LabLanDiscovery.FindRouteAsync(request.Id, endpoint.Pin, false,
+                                lookup.Token, LabP2pWire.Pin(interactiveIdentity), request.LanHint, Trace, request.SavedHint);
+                        else Trace("Exact private hint is on another subnet; skipping broadcast and trying authorized routed TCP.");
                     }
                     catch (Exception ex) when (ex is SocketException or System.Net.NetworkInformation.NetworkInformationException)
                     { Trace("LAN discovery unavailable: " + ex.GetType().Name + ": " + ex.Message); }
@@ -1083,6 +1112,24 @@ private LabViewerProfile? SelectedProfile =>
                             (ex is SocketException or OperationCanceledException or IOException))
                         { Trace("LAN TCP failed: " + ex.GetType().Name + ": " + ex.Message); }
                     }
+                }
+                if (p2p is null && request.TryLan)
+                {
+                    phase = "Routed private LAN";
+                    var target = LabLanDiscovery.RoutedTarget(request.LanHint, endpoint);
+                    if (target is not null && !LabLanDiscovery.GetSubnets().Any(s => s.Contains(target)))
+                    {
+                        _status.Text = "Trying exact authorized private IPv4 over TCP...";
+                        var routed = await LabLanDiscovery.ConnectRoutedAsync(endpoint, target,
+                            LabP2pWire.Pin(interactiveIdentity), lookup.Token, Trace);
+                        if (routed is { } direct)
+                        {
+                            p2p = direct.Stream;
+                            endpoint = direct.Endpoint;
+                            route = "ID / Routed LAN / direct TLS";
+                        }
+                    }
+                    else Trace("Routed LAN skipped: no exact cross-subnet private IPv4 hint or signed advertised address.");
                 }
                 if (p2p is null && !request.P2p)
                     throw new IOException("LAN-only connection failed. No external P2P attempted. See LAN discovery/TCP diagnostics.");
@@ -1164,7 +1211,7 @@ private LabViewerProfile? SelectedProfile =>
             { p2p?.Dispose(); return; }
             _lastIdRequest = request with { ExpectedPin = endpoint.Pin,
                 ProfileId = request.Interactive || request.Password ? null : selected?.Id,
-                LanHint = route == "ID / LAN / direct TLS" ? endpoint.Address : request.LanHint,
+                LanHint = route is "ID / LAN / direct TLS" or "ID / Routed LAN / direct TLS" ? endpoint.Address : request.LanHint,
                 SavedHint = true };
             if (request.Password)
                 await ConnectAsync(new LabQuickPasswordRequest(endpoint.Address,

@@ -49,13 +49,13 @@ jobs:
       - name: Build corresponding-source Service Preview ZIP
         shell: pwsh
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-TJRemoteAccess-ServicePreviewPackage.ps1 -Version '0.5.10-preview'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-TJRemoteAccess-ServicePreviewPackage.ps1 -Version '0.5.11-preview'
           if ($LASTEXITCODE -ne 0) { throw 'M3 ZIP build failed' }
 
       - name: Verify exact archive SHA-256, source and manifest before installer
         shell: pwsh
         run: |
-          $zip = '.\out\packages\TJ.RemoteAccess.ServicePreview-0.5.10-preview-win-x64.zip'
+          $zip = '.\out\packages\TJ.RemoteAccess.ServicePreview-0.5.11-preview-win-x64.zip'
           $line = (Get-Content "$zip.sha256" -Raw).Trim()
           if ($line -notmatch ('^([A-Fa-f0-9]{64})  ' + [regex]::Escape([IO.Path]::GetFileName($zip)) + '$')) {
             throw 'No external-looking package SHA-256 report'
@@ -190,10 +190,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: TJRA-0.5.10-ServicePreview-isolated
+          name: TJRA-0.5.11-ServicePreview-isolated
           path: |
-            out/packages/TJ.RemoteAccess.ServicePreview-0.5.10-preview-win-x64.zip
-            out/packages/TJ.RemoteAccess.ServicePreview-0.5.10-preview-win-x64.zip.sha256
+            out/packages/TJ.RemoteAccess.ServicePreview-0.5.11-preview-win-x64.zip
+            out/packages/TJ.RemoteAccess.ServicePreview-0.5.11-preview-win-x64.zip.sha256
           if-no-files-found: warn
           retention-days: 7
 
