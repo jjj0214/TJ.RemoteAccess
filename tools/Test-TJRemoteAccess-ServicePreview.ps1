@@ -14,7 +14,8 @@ $name = 'TJRA.ControlService'
 $dir = Join-Path (Join-Path $env:ProgramFiles 'TJ.RemoteAccess') 'ServicePreview'
 $exeNames = @(
     'TJ.RemoteAccess.M3.ControlService.exe', 'TJ.RemoteAccess.M3.Agent.exe',
-    'TJ.RemoteAccess.Server.exe', 'TJ.RemoteAccess.Viewer.exe', 'TJ.RemoteAccess.Setup.exe'
+    'TJ.RemoteAccess.Server.exe', 'TJ.RemoteAccess.Viewer.exe', 'TJ.RemoteAccess.Setup.exe',
+    'TJ.RemoteAccess.P2p.exe'
 )
 $files = @()
 foreach ($exeName in $exeNames) {
@@ -71,6 +72,25 @@ if (Test-Path -LiteralPath $ownerPolicyPath -PathType Leaf) {
         } else { 'INVALID' }
     } catch { $operatorPolicyStatus = 'INVALID' }
 }
+# Read-only system configuration; never infer the current prompt type from it.
+$uacPolicy = [ordered]@{
+    ReadStatus = 'Unavailable'
+    EnableLUA = $null
+    PromptOnSecureDesktop = $null
+    ConsentPromptBehaviorAdmin = $null
+    ConsentPromptBehaviorUser = $null
+}
+try {
+    $systemPolicy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction Stop
+    foreach ($key in @('EnableLUA','PromptOnSecureDesktop','ConsentPromptBehaviorAdmin','ConsentPromptBehaviorUser')) {
+        $property = $systemPolicy.PSObject.Properties[$key]
+        if ($null -ne $property -and $property.Value -is [int]) {
+            $uacPolicy[$key] = $property.Value
+        }
+    }
+    $uacPolicy.ReadStatus = 'ReadOnlySnapshot'
+} catch { }
+
 $hostListeners = @()
 try {
     $hostListeners = @(Get-NetTCPConnection -LocalPort 15544 -State Listen -ErrorAction Stop |
@@ -98,5 +118,7 @@ $tightVnc = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
     AgentProcesses = $processes
     TightVncServices = $tightVnc
     RemoteAccessEnabled = $false
+    SecureDesktopControlAvailable = $false
+    UacPolicy = $uacPolicy
     Note = 'Visible desktop only after TWO opt-ins; Winlogon/UAC never authorized. Listener presence does not imply TLS acceptance.'
 } | ConvertTo-Json -Depth 6

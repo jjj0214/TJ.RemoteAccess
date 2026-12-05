@@ -47,4 +47,54 @@ public sealed class M3ServiceStatusTests
         Assert.Throws<ArgumentException>(() => status.TryWrite("AgentFailed", diagnostic: "secret path\\file"));
         Assert.Throws<ArgumentException>(() => status.TryWrite("Stopped", agentPid: 123));
     }
+
+    [Fact]
+    public void SuspendedHostIsStatusOnlyAndNeverClaimsTransportReady()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "TJRA-M3-Suspended-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var status = new M3ServiceStatus(folder);
+            status.TryWrite("DesktopHostStarted", agentPid: 123, sessionId: 2);
+            status.TryWrite("DesktopHostSuspended");
+            using var json = JsonDocument.Parse(File.ReadAllText(status.StatusPath));
+            Assert.Equal("DesktopHostSuspended", json.RootElement.GetProperty("State").GetString());
+            Assert.True(json.RootElement.GetProperty("StatusOnly").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("DesktopHostProcessStarted").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("RemoteAccessEnabled").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("TransportVerified").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("AgentPid").ValueKind);
+            Assert.Throws<ArgumentException>(() => status.TryWrite("DesktopHostSuspended", agentPid: 123));
+        }
+        finally
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DesktopHostStatusHasOnlyThreeFixedNonPrivilegedValues()
+    {
+        Assert.Equal(M3DesktopHostStatus.NotEnrolled, M3Wire.ParseDesktopHostStatus(new byte[] { 0 }));
+        Assert.Equal(M3DesktopHostStatus.Started, M3Wire.ParseDesktopHostStatus(new byte[] { 1 }));
+        Assert.Equal(M3DesktopHostStatus.Suspended, M3Wire.ParseDesktopHostStatus(new byte[] { 2 }));
+        foreach (byte[] bad in new byte[][] { [], [3], [255], [2, 1] })
+            Assert.Throws<System.Security.Authentication.AuthenticationException>(() => M3Wire.ParseDesktopHostStatus(bad));
+    }
+
+    [Fact]
+    public void StagedElevatedPolicyNeverAdvertisesSecureDesktopAvailability()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "TJRA-M4-Status-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var status = new M3ServiceStatus(folder, () => TJ.RemoteAccess.M4.ElevatedPolicyState.StagedNotActive);
+            status.TryWrite("AgentAuthenticated", agentPid: 12, sessionId: 2);
+            using var json = JsonDocument.Parse(File.ReadAllText(status.StatusPath));
+            Assert.Equal("StagedNotActive", json.RootElement.GetProperty("ElevatedPolicyState").GetString());
+            Assert.False(json.RootElement.GetProperty("SecureDesktopControlAvailable").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("RemoteAccessEnabled").GetBoolean());
+        }
+        finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+    }
 }

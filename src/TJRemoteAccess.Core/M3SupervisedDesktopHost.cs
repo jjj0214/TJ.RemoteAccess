@@ -94,6 +94,9 @@ internal sealed class M3SupervisedDesktopHost : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetExitCodeProcess(SafeFileHandle process, out uint exitCode);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);
+
     private readonly SafeFileHandle _job;
     private readonly SafeFileHandle _process;
     private bool _disposed;
@@ -131,6 +134,7 @@ internal sealed class M3SupervisedDesktopHost : IDisposable
     {
         if (!OperatingSystem.IsWindows() || !Environment.UserInteractive ||
             Process.GetCurrentProcess().SessionId == 0 ||
+            !M3ServiceHostPolicyStore.IsEnabled() ||
             !M3DesktopEnrollmentStore.IsEnabledForCurrentUser() ||
             !M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
             return null;
@@ -186,6 +190,22 @@ internal sealed class M3SupervisedDesktopHost : IDisposable
             }
         }
         catch { job.Dispose(); throw; }
+    }
+
+    // Never start a replacement until the old Job-owned process has actually
+    // exited. On timeout the Agent fails closed and no successor is launched.
+    internal void StopForProtectedDesktop()
+    {
+        if (_disposed || !IsRunning)
+            throw new IOException("Supervised Server already stopped.");
+        _disposed = true;
+        try
+        {
+            _job.Dispose();
+            if (WaitForSingleObject(_process, 2500) != 0)
+                throw new IOException("Supervised Server did not exit before recovery.");
+        }
+        finally { _process.Dispose(); }
     }
 
     public void Dispose()

@@ -73,23 +73,60 @@ internal static class M3SessionAgentProgram
             // The desktop is only started with BOTH a service-owned operator
             // policy and an enrolled CURRENT USER. Its visible GUI runs in
             // this user's session; the child belongs to a kill-on-close Job.
-            using M3SupervisedDesktopHost? supervised = options.SuperviseDesktop
+            if (options.SuperviseDesktop && !M3ServiceHostPolicyStore.IsEnabled())
+                throw new AuthenticationException("Service desktop hosting policy unavailable.");
+            M3SupervisedDesktopHost? supervised = options.SuperviseDesktop
                 ? M3SupervisedDesktopHost.StartIfEnrolled() : null;
-            if (options.SuperviseDesktop)
+            bool resumePending = false;
+            async Task ReportHostStatusAsync(M3DesktopHostStatus status) =>
                 await M3Wire.WriteAsync(pipe, M3MessageType.AgentStatus,
-                    new byte[] { supervised is null ? (byte)0 : (byte)1 }, stop)
-                    .ConfigureAwait(false);
-            while (!stop.IsCancellationRequested)
+                    new byte[] { (byte)status }, stop).ConfigureAwait(false);
+            try
             {
-                if (supervised is not null &&
-                    (!supervised.IsRunning ||
-                     !M3DesktopEnrollmentStore.IsEnabledForCurrentUser() ||
-                     !M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()))
-                    throw new IOException("Supervised Server exited or owner revoked consent.");
-                await M3Wire.WriteAsync(pipe, M3MessageType.Heartbeat,
-                    ReadOnlyMemory<byte>.Empty, stop).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
+                if (options.SuperviseDesktop)
+                    await ReportHostStatusAsync(supervised is null ?
+                        M3DesktopHostStatus.NotEnrolled : M3DesktopHostStatus.Started);
+                while (!stop.IsCancellationRequested)
+                {
+                    if (options.SuperviseDesktop && !M3ServiceHostPolicyStore.IsEnabled())
+                        throw new AuthenticationException("Service desktop hosting policy revoked.");
+                    if (supervised is not null)
+                    {
+                        if (!supervised.IsRunning || !M3DesktopEnrollmentStore.IsEnabledForCurrentUser())
+                            throw new IOException("Supervised Server exited or owner revoked consent.");
+                        if (!M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                        {
+                            // Never carry the old process, transport, or input across
+                            // protected desktop transitions. Keep only status IPC alive.
+                            supervised.StopForProtectedDesktop();
+                            supervised = null;
+                            resumePending = true;
+                            await ReportHostStatusAsync(M3DesktopHostStatus.Suspended);
+                        }
+                    }
+                    else if (resumePending)
+                    {
+                        if (!M3DesktopEnrollmentStore.IsEnabledForCurrentUser())
+                            throw new IOException("Desktop recovery consent revoked.");
+                        stop.ThrowIfCancellationRequested();
+                        if (M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                        {
+                            // StartIfEnrolled repeats the SID, certificate and
+                            // desktop checks. Failed checks never grant access.
+                            supervised = M3SupervisedDesktopHost.StartIfEnrolled();
+                            if (supervised is not null)
+                            {
+                                resumePending = false;
+                                await ReportHostStatusAsync(M3DesktopHostStatus.Started);
+                            }
+                        }
+                    }
+                    await M3Wire.WriteAsync(pipe, M3MessageType.Heartbeat,
+                        ReadOnlyMemory<byte>.Empty, stop).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
+                }
             }
+            finally { supervised?.Dispose(); }
         }
         finally
         {

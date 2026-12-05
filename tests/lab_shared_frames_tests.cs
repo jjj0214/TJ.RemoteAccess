@@ -116,4 +116,74 @@ public sealed class LabSharedFrameStoreTests
         await Task.WhenAll(reading.Append(writing));
         Assert.Equal(501L, store.Latest!.Sequence);
     }
+
+    [Fact]
+    public void ProtectedDesktopInvalidatesCachedFrameAndEveryPreviousAuthorization()
+    {
+        var store = new LabSharedFrameStore();
+        long before = store.DesktopGeneration;
+        Assert.True(store.IsDesktopGenerationAllowed(before));
+        Assert.True(store.TryPublishDesktopFrame(before, Jpeg(1)));
+        Assert.True(store.BlockDesktop());
+        Assert.True(store.DesktopBlocked);
+        Assert.Null(store.Latest);
+        Assert.False(store.IsDesktopGenerationAllowed(before));
+        Assert.False(store.TryPublishDesktopFrame(before, Jpeg(2)));
+        Assert.False(store.BlockDesktop());
+        long after = store.DesktopGeneration;
+        Assert.Equal(before + 1, after);
+        Assert.False(store.IsDesktopGenerationAllowed(after));
+        Assert.False(store.TryPublishDesktopFrame(after, Jpeg(3)));
+
+        Assert.True(store.ResumeDesktop());
+        Assert.False(store.DesktopBlocked);
+        Assert.False(store.ResumeDesktop());
+        Assert.False(store.IsDesktopGenerationAllowed(before));
+        Assert.False(store.TryPublishDesktopFrame(before, Jpeg(4)));
+        Assert.False(store.IsDesktopGenerationAllowed(after));
+        Assert.False(store.TryPublishDesktopFrame(after, Jpeg(5)));
+        long recovered = store.DesktopGeneration;
+        Assert.Equal(after + 1, recovered);
+        Assert.True(store.IsDesktopGenerationAllowed(recovered));
+        Assert.True(store.TryPublishDesktopFrame(recovered, Jpeg(1)));
+        Assert.Equal(2, store.Latest!.Sequence); // even identical pixels are fresh
+    }
+
+    [Fact]
+    public async Task RetiredCaptureCannotRepublishAfterProtectedDesktopReturns()
+    {
+        var store = new LabSharedFrameStore();
+        long oldGeneration = store.DesktopGeneration;
+        var resumeCapture = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayed = Task.Run(async () =>
+        {
+            await resumeCapture.Task;
+            return store.TryPublishDesktopFrame(oldGeneration, Jpeg(7));
+        });
+        store.BlockDesktop();
+        store.ResumeDesktop();
+        Assert.True(store.TryPublishDesktopFrame(store.DesktopGeneration, Jpeg(8)));
+        resumeCapture.SetResult(true);
+        Assert.False(await delayed);
+        Assert.Equal((byte)8, store.Latest!.Jpeg[2]);
+    }
+
+    [Fact]
+    public async Task IndependentDesktopInvalidationWakesAllRetiredConnections()
+    {
+        var store = new LabSharedFrameStore();
+        long generation = store.DesktopGeneration;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var waits = Enumerable.Range(0, 3)
+            .Select(_ => store.WaitForDesktopInvalidationAsync(generation, stop.Token)).ToArray();
+        Assert.All(waits, wait => Assert.False(wait.IsCompleted));
+        store.BlockDesktop();
+        store.ResumeDesktop();
+        await Task.WhenAll(waits).WaitAsync(stop.Token);
+        await store.WaitForDesktopInvalidationAsync(generation, stop.Token);
+        var current = store.WaitForDesktopInvalidationAsync(store.DesktopGeneration, stop.Token);
+        Assert.False(current.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => current);
+    }
 }

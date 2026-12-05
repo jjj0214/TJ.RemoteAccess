@@ -1569,7 +1569,11 @@ private LabViewerProfile? SelectedProfile =>
                 TargetHost = "localhost", // exact DER pin, not DNS-based PKI trust
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+#if TJRA_STANDALONE_PREVIEW
+                ApplicationProtocols = LabWire.HealthProtocols(desktopStatus: true),
+#else
                 ApplicationProtocols = LabWire.HealthProtocols(),
+#endif
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                 RemoteCertificateValidationCallback = (_, cert, _, _) =>
                 {
@@ -1623,6 +1627,7 @@ private LabViewerProfile? SelectedProfile =>
             phase = "Authenticated session start";
             var welcome = await LabWire.ReadAsync(_tls, token)
                                        .WaitAsync(TimeSpan.FromSeconds(8), token);
+            LabWire.ThrowIfProtectedDesktopStatus(welcome, _tls.NegotiatedApplicationProtocol);
             if (welcome.Type != LabMessage.Welcome)
                 throw new AuthenticationException("Server did not authorize this viewer.");
             var metadata = LabWire.ParseWelcome(welcome.Payload);
@@ -1642,7 +1647,7 @@ private LabViewerProfile? SelectedProfile =>
                     LabWire.CaptureSettings((byte)_options.JpegQuality, (byte)_options.FramesPerSecond), token);
             _activeProfile = profile;
             _connectedAt = DateTimeOffset.UtcNow;
-            _health = new LabSessionHealth(_tls.NegotiatedApplicationProtocol == LabWire.HealthProtocol);
+            _health = new LabSessionHealth(LabWire.HasHeartbeat(_tls.NegotiatedApplicationProtocol));
             _connected = true;
             _retryProfile = null;
             _linkHealth.Text = "Connected / checking";
@@ -1653,7 +1658,7 @@ private LabViewerProfile? SelectedProfile =>
             _reconnectTimer.Stop();
             if (_options.FullScreen) SetFullScreen(true);
             _status.Text = $"Connected to {profile.Name} ({_role}), desktop {_desktopWidth}x{_desktopHeight}. " +
-                _connectionRoute + " (no relay). Secure desktop/UAC not supported.";
+                _connectionRoute + " (no relay). UAC requires local approval; reconnect after protected desktop.";
 #if TJRA_STANDALONE_PREVIEW
             RememberSuccessfulServer(profile,passwordToRemember);
             passwordToRemember=null;
@@ -1671,9 +1676,15 @@ private LabViewerProfile? SelectedProfile =>
             if (!IsDisposed && !Disposing)
             {
                 if (_manualDisconnect) _status.Text = "Connection canceled.";
+                else if (ex is LabProtectedDesktopException)
+                {
+                    _linkHealth.Text = "Protected desktop";
+                    _linkHealth.ForeColor = DesktopUi.Warning;
+                    _status.Text = LabProtectedDesktopException.UserMessage;
+                }
                 else if (_idSession) ShowConnectionFailure("ID connection", phase, ex);
                 else _status.Text = "Connection failed: " + ex.Message;
-                if(savedLoginAttempted && !_manualDisconnect)
+                if(savedLoginAttempted && !_manualDisconnect && ex is not LabProtectedDesktopException)
                     _status.AppendText(Environment.NewLine + "Saved password was tried. If it changed, use Recent servers > ... > Change saved password or Connect without saved password.");
             }
             if (autoRetry && !_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
@@ -1877,6 +1888,7 @@ private LabViewerProfile? SelectedProfile =>
             {
                 var packet = await LabWire.ReadSessionAsync(stream, token);
                 health.Received();
+                LabWire.ThrowIfProtectedDesktopStatus(packet, stream.NegotiatedApplicationProtocol);
                 if (packet.Type == LabMessage.KeepAlive)
                 {
                     if (!health.AcceptEcho(packet.Payload))
@@ -2021,7 +2033,9 @@ private LabViewerProfile? SelectedProfile =>
     private void EndSession(SslStream stream,LabSessionHealth health,string stage,Exception failure,CancellationToken token)
     {
         if (token.IsCancellationRequested) return;
-        failure = LabWire.DeadlineFailure(stream) ?? failure;
+        // Prefer the explicit desktop notice to a secondary transport timeout.
+        if (failure is not LabProtectedDesktopException)
+            failure = LabWire.DeadlineFailure(stream) ?? failure;
         string reason = stage + ": " + failure.GetType().Name + " / " + failure.Message;
         if (!health.EndOnce(reason)) return;
         _viewerAudit.TryRecord("TransportEnded", reason + "; " + health.Describe());
@@ -2042,6 +2056,13 @@ private LabViewerProfile? SelectedProfile =>
                     _lastIdRequest is { ExpectedPin.Length:64 } request ? request : null;
 #endif
                 Disconnect();
+                if (failure is LabProtectedDesktopException)
+                {
+                    _linkHealth.Text = "Protected desktop";
+                    _linkHealth.ForeColor = DesktopUi.Warning;
+                    _status.Text = LabProtectedDesktopException.UserMessage;
+                    return;
+                }
 #if TJRA_STANDALONE_PREVIEW
                 if (id is not null)
                 {

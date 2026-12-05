@@ -247,4 +247,20 @@ public sealed class LabTransportLimitsTests
             base.Dispose(disposing);
         }
     }
+
+    [Fact]
+    public void ProtectedDesktopNoticeIsAProtocolBoundAuthorizationFailureNotATransportRetry()
+    {
+        var valid = new LabPacket(LabMessage.Status, new byte[] { LabWire.ProtectedDesktopStatus });
+        var failure = Assert.Throws<LabProtectedDesktopException>(() =>
+            LabWire.ThrowIfProtectedDesktopStatus(valid, LabWire.DesktopStatusProtocol));
+        Assert.False(LabSessionHealth.IsTransportFailure(failure));
+        Assert.Throws<InvalidDataException>(() =>
+            LabWire.ThrowIfProtectedDesktopStatus(valid, LabWire.HealthProtocol));
+        Assert.Throws<InvalidDataException>(() =>
+            LabWire.ThrowIfProtectedDesktopStatus(new LabPacket(LabMessage.Status, new byte[] { 255 }),
+                LabWire.DesktopStatusProtocol));
+        LabWire.ThrowIfProtectedDesktopStatus(new LabPacket(LabMessage.Welcome, Array.Empty<byte>()),
+            LabWire.DesktopStatusProtocol);
+    }
 }

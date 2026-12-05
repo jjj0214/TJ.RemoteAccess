@@ -59,6 +59,9 @@
     <Compile Include="m3_agent_external_process_tests.cs" />
     <Compile Include="m3_service_session_policy_tests.cs" />
     <Compile Include="m3_supervised_host_tests.cs" />
+    <Compile Include="m4_elevated_access_policy_tests.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\M4ElevatedAccessPolicy.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\M4ElevatedAccessPolicyStore.cs" />
     <Compile Include="preview_powershell_parse_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\M3ServiceHostPolicy.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\M3DesktopEnrollment.cs" />

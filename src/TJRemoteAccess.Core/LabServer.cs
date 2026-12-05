@@ -664,6 +664,9 @@ internal sealed class LabServerForm : Form
             var token = run.Token;
             var frames = new LabSharedFrameStore();
             _ = Task.Run(() => CaptureFramesShared(frames, run), token);
+#if TJRA_STANDALONE_PREVIEW
+            _ = Task.Run(() => MonitorDesktopAsync(frames, run), token);
+#endif
             var certListener = _listener;
             _ = Task.Run(() => AcceptLoop(certListener, frames, false, token), token);
             if (_passwordListener is { } passListener)
@@ -1039,6 +1042,8 @@ internal sealed class LabServerForm : Form
         LabRole role = LabRole.ViewOnly;
         bool handshakePermit = false;
         LabSessionHealth? health = null;
+        // An authentication attempt must not cross a protected-desktop epoch.
+        long desktopGeneration = frames.DesktopGeneration;
         SslStream? sessionTls = null;
         string route = peer.StartsWith("External P2P", StringComparison.Ordinal) ? "External P2P" :
             peer.StartsWith("Routed LAN",StringComparison.Ordinal) ? "Routed LAN" :
@@ -1046,10 +1051,22 @@ internal sealed class LabServerForm : Form
         string stage = "handshake / admission";
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         var token = lifetime.Token;
+#if TJRA_STANDALONE_PREVIEW
+        Task desktopWatch = Task.CompletedTask;
+        Func<Task>? desktopNotice = null;
+#endif
         using (transport)
         {
             try
             {
+#if TJRA_STANDALONE_PREVIEW
+                if (!IsDesktopAvailable(frames, desktopGeneration))
+                    throw new AuthenticationException("Cannot start authentication on a protected desktop.");
+                // Observe pending authentication as well as the active session.
+                // No pre-authentication peer receives a desktop status notice.
+                desktopWatch = WatchProtectedDesktopAsync(frames, desktopGeneration, lifetime,
+                    () => Volatile.Read(ref desktopNotice)?.Invoke() ?? Task.CompletedTask, transport);
+#endif
                 // Limit pre-auth resources and abort a stalled handshake.
                 handshakePermit = await _handshakeLimit.WaitAsync(
                     TimeSpan.FromSeconds(2), token);
@@ -1078,7 +1095,11 @@ internal sealed class LabServerForm : Form
                     ServerCertificate = _serverCert,
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+#if TJRA_STANDALONE_PREVIEW
+                    ApplicationProtocols = LabWire.HealthProtocols(desktopStatus: true),
+#else
                     ApplicationProtocols = LabWire.HealthProtocols(),
+#endif
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     RemoteCertificateValidationCallback = (_, cert, _, _) =>
                         interactiveMode ? ValidateInteractive(cert) :
@@ -1190,13 +1211,21 @@ internal sealed class LabServerForm : Form
                 }
                 if (requestedViewOnly) mayControl = false;
 #if TJRA_STANDALONE_PREVIEW
-                if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
-                    throw new AuthenticationException("Cannot admit on a locked or protected desktop.");
+                if (!IsDesktopAvailable(frames, desktopGeneration))
+                {
+                    using var deniedWriter = new SemaphoreSlim(1, 1);
+                    await LabWire.TrySendProtectedDesktopStatusAsync(tls, deniedWriter, token);
+                    throw new LabProtectedDesktopException();
+                }
 #endif
                 lock (_guard)
                 {
                     if (!_running || token.IsCancellationRequested)
                         throw new OperationCanceledException("Server is stopping.", token);
+#if TJRA_STANDALONE_PREVIEW
+                    if (!IsDesktopAvailable(frames, desktopGeneration))
+                        throw new AuthenticationException("Desktop changed during admission.");
+#endif
                     if (_sessions.Count >= 3)
                         throw new InvalidOperationException("Maximum three viewers reached.");
                     _sessions.Add(session);
@@ -1210,7 +1239,7 @@ internal sealed class LabServerForm : Form
                 // semaphore to limit pending/unauthenticated sessions.
                 _handshakeLimit.Release();
                 handshakePermit = false;
-                health = new LabSessionHealth(tls.NegotiatedApplicationProtocol == LabWire.HealthProtocol);
+                health = new LabSessionHealth(LabWire.HasHeartbeat(tls.NegotiatedApplicationProtocol));
                 Log($"{(approvedSession ? "Approved TLS" : passwordMode ? "Password TLS" : "Mutual TLS")} client connected ({role}). " +
                     "Session=" + session.ToString("N")[..8] + "; route=" + route + "; " + (health.Negotiated ? "heartbeat/RTT enabled" : "legacy heartbeat"));
                 stage = "welcome";
@@ -1231,7 +1260,7 @@ internal sealed class LabServerForm : Form
                         lock (_guard)
                             allowed = _running && _controller == session && _sessions.Contains(session);
 #if TJRA_STANDALONE_PREVIEW
-                        return allowed && TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop();
+                        return allowed && IsDesktopAvailable(frames, desktopGeneration);
 #else
                         return allowed;
 #endif
@@ -1251,7 +1280,7 @@ internal sealed class LabServerForm : Form
                             permitted = _running && _controller == session && _sessions.Contains(session) &&
                                         !token.IsCancellationRequested;
 #if TJRA_STANDALONE_PREVIEW
-                        return permitted && TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop();
+                        return permitted && IsDesktopAvailable(frames, desktopGeneration);
 #else
                         return permitted;
 #endif
@@ -1263,14 +1292,28 @@ internal sealed class LabServerForm : Form
                         lock (_guard) permitted = _running && _controller == session &&
                             _sessions.Contains(session) && !token.IsCancellationRequested;
 #if TJRA_STANDALONE_PREVIEW
-                        return permitted && TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop();
+                        return permitted && IsDesktopAvailable(frames, desktopGeneration);
 #else
                         return permitted;
 #endif
                     }, shareStore, sharePolicy);
                 transfers.SetRemoteFiles(fileBrowser);
+                // One best-effort notification shared by the send and receive paths.
+                // A transition never keeps an unauthorized session alive for diagnostics.
+                object noticeGate = new();
+                Task? protectedNotice = null;
+                Task NotifyProtectedDesktopAsync()
+                {
+                    health.EndOnce("Protected desktop transition; fresh authorization required.");
+                    lock (noticeGate)
+                        return protectedNotice ??= LabWire.TrySendProtectedDesktopStatusAsync(tls, writeMutex, token);
+                }
+#if TJRA_STANDALONE_PREVIEW
+                Volatile.Write(ref desktopNotice, (Func<Task>)NotifyProtectedDesktopAsync);
+#endif
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
-                                         passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords);
+                                         passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords,
+                                         desktopGeneration, NotifyProtectedDesktopAsync);
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
@@ -1278,7 +1321,7 @@ internal sealed class LabServerForm : Form
                     string reason = "Screen transmission / authorization: " + failure?.GetType().Name + " / " + failure?.Message;
                     health.EndOnce(reason);
                     if (!shutdown.IsCancellationRequested)
-                        Log("Desktop capture or client authorization ended: " + reason);
+                        Log("Desktop capture or client authorization ended: Session=" + session.ToString("N")[..8] + "; " + reason);
                     try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
                     transport.Dispose(); // Unblock the read loop.
                 }, CancellationToken.None,
@@ -1292,6 +1335,11 @@ internal sealed class LabServerForm : Form
                         var packet = await LabWire.ReadSessionAsync(tls, token, LabFileTransfer.MaxPacketBytes);
                         health.Received();
                         stage = "handle " + packet.Type;
+#if TJRA_STANDALONE_PREVIEW
+                        // Do not dispatch any packet from a retired desktop epoch.
+                        if (!IsDesktopAvailable(frames, desktopGeneration))
+                            throw new AuthenticationException("Protected desktop transition; fresh authorization required.");
+#endif
                         if (approvedSession && sessionPasswords.Current().Enabled)
                             throw new AuthenticationException("ID password policy changed; reconnect.");
                         if (passwordMode)
@@ -1326,7 +1374,7 @@ internal sealed class LabServerForm : Form
                                           !token.IsCancellationRequested;
 #if TJRA_STANDALONE_PREVIEW
                             // A manual refresh must never reveal a locked/UAC desktop.
-                            if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                            if (!IsDesktopAvailable(frames, desktopGeneration))
                                 throw new AuthenticationException("Refresh denied on protected desktop.");
 #endif
                             long now = Environment.TickCount64;
@@ -1369,7 +1417,7 @@ internal sealed class LabServerForm : Form
                             // FINAL sink check: UAC/Winlogon/locked desktop never
                             // receives key or pointer input, even if a session
                             // switch notification was lost or delayed.
-                            if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                            if (!IsDesktopAvailable(frames, desktopGeneration))
                                 throw new AuthenticationException("Windows desktop is locked or protected.");
 #endif
                             if (packet.Type == LabMessage.Key) {
@@ -1392,6 +1440,13 @@ internal sealed class LabServerForm : Form
                         }
                     }
                 }
+#if TJRA_STANDALONE_PREVIEW
+                catch (AuthenticationException) when (!frames.IsDesktopGenerationAllowed(desktopGeneration))
+                {
+                    await NotifyProtectedDesktopAsync();
+                    throw;
+                }
+#endif
                 finally
                 {
                     lifetime.Cancel();
@@ -1408,10 +1463,15 @@ internal sealed class LabServerForm : Form
                 string reason = stage + ": " + cause.GetType().Name + " / " + cause.Message;
                 health?.EndOnce(reason);
                 if (!shutdown.IsCancellationRequested)
-                    Log("Connection closed: " + (health?.Ended ?? reason));
+                    Log("Connection closed: Session=" + session.ToString("N")[..8] + "; " + (health?.Ended ?? reason));
             }
             finally
             {
+#if TJRA_STANDALONE_PREVIEW
+                // Join the retirement observer even when admission failed.
+                lifetime.Cancel();
+                await desktopWatch;
+#endif
                 if (handshakePermit) _handshakeLimit.Release();
                 lock (_guard)
                 {
@@ -1439,6 +1499,73 @@ internal sealed class LabServerForm : Form
         }
     }
 
+#if TJRA_STANDALONE_PREVIEW
+    private bool IsDesktopAvailable(LabSharedFrameStore frames, long generation)
+    {
+        lock (_guard)
+        {
+            if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+            {
+                if (frames.BlockDesktop())
+                    Log("Protected desktop detected; cached frames and existing authorization invalidated.");
+                return false;
+            }
+            return frames.IsDesktopGenerationAllowed(generation);
+        }
+    }
+
+    private async Task MonitorDesktopAsync(LabSharedFrameStore frames, CancellationTokenSource run)
+    {
+        var token = run.Token;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                lock (_guard)
+                {
+                    if (!_running || !ReferenceEquals(_shutdown, run) || token.IsCancellationRequested)
+                        return;
+                    if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
+                    {
+                        if (frames.BlockDesktop())
+                            Log("Protected desktop detected; waiting for local approval or unlock.");
+                    }
+                    else if (_sessions.Count == 0 && frames.ResumeDesktop())
+                        Log("Normal desktop restored; fresh remote authentication available.");
+                }
+                await Task.Delay(100, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            frames.BlockDesktop(); // never reopen following a failed observer
+            if (!token.IsCancellationRequested)
+                Log("Desktop monitor failed; remote access blocked: " + ex.GetType().Name);
+        }
+    }
+
+    private static async Task WatchProtectedDesktopAsync(LabSharedFrameStore frames, long generation,
+        CancellationTokenSource lifetime, Func<Task> notify, Stream transport)
+    {
+        var token = lifetime.Token;
+        try
+        {
+            await frames.WaitForDesktopInvalidationAsync(generation, token);
+            if (token.IsCancellationRequested) return;
+            try { await notify().WaitAsync(TimeSpan.FromSeconds(1), token); }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or
+                IOException or InvalidOperationException or ObjectDisposedException) { }
+            finally
+            {
+                try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
+                try { transport.Dispose(); } catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+#endif
+
     // Exactly one producer captures/encodes each desktop frame, regardless of
     // the number of authorized viewers. A slow Viewer skips obsolete frames.
     private async Task CaptureFramesShared(LabSharedFrameStore frames, CancellationTokenSource run)
@@ -1450,15 +1577,43 @@ internal sealed class LabServerForm : Form
             {
                 bool hasViewer;
                 lock (_guard) { hasViewer = _running && _sessions.Count != 0; }
+#if TJRA_STANDALONE_PREVIEW
+                // Desktop monitoring and transport retirement are independent
+                // of capture latency; the producer cannot reopen a blocked epoch.
+                if (frames.DesktopBlocked)
+                {
+                    await Task.Delay(100, token);
+                    continue;
+                }
+#endif
                 if (hasViewer)
                 {
+                    long generation = frames.DesktopGeneration;
 #if TJRA_STANDALONE_PREVIEW
-                    if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
-                        throw new AuthenticationException("Desktop became locked or protected.");
+                    if (!IsDesktopAvailable(frames, generation))
+                    {
+                        await Task.Delay(100, token);
+                        continue;
+                    }
 #endif
-                    var jpeg = CaptureJpeg(_desktop, frames.Quality);
+                    byte[] jpeg;
+#if TJRA_STANDALONE_PREVIEW
+                    try
+                    {
+#endif
+                        jpeg = CaptureJpeg(_desktop, frames.Quality);
+#if TJRA_STANDALONE_PREVIEW
+                    }
+                    catch (System.Runtime.InteropServices.ExternalException) when (
+                        !IsDesktopAvailable(frames, generation))
+                    {
+                        continue;
+                    }
+                    if (!IsDesktopAvailable(frames, generation))
+                        continue;
+#endif
                     if (!token.IsCancellationRequested)
-                        frames.Publish(jpeg);
+                        frames.TryPublishDesktopFrame(generation, jpeg);
                 }
                 // Do not capture a private desktop when no one is connected.
                 await Task.Delay(hasViewer ? 1000 / frames.FramesPerSecond : 350, token);
@@ -1487,7 +1642,8 @@ internal sealed class LabServerForm : Form
                                    LabSharedFrameStore frames,
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
-                                    LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords)
+                                     LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords,
+                                     long desktopGeneration, Func<Task> notifyProtectedDesktop)
     {
         long lastSequence = 0;
         while (!token.IsCancellationRequested)
@@ -1507,12 +1663,19 @@ internal sealed class LabServerForm : Form
                     throw new AuthenticationException("Viewer authorization disabled or downgraded.");
             }
 #if TJRA_STANDALONE_PREVIEW
-            if (!TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
-                throw new AuthenticationException("Protected desktop; frame transmission denied.");
+            if (!IsDesktopAvailable(frames, desktopGeneration))
+            {
+                await notifyProtectedDesktop();
+                throw new AuthenticationException("Protected desktop; frame transmission denied. Reconnect after local approval.");
+            }
 #endif
             // A slow Viewer sends only the newest shared frame; no queue.
             var frame = frames.Latest;
-            if (frame is not null && frame.Sequence != lastSequence)
+            if (frame is not null && frame.Sequence != lastSequence
+#if TJRA_STANDALONE_PREVIEW
+                && IsDesktopAvailable(frames, desktopGeneration)
+#endif
+                )
             {
                 if (await LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token))
                     lastSequence = frame.Sequence;

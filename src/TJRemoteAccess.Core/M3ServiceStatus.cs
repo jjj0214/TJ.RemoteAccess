@@ -3,6 +3,7 @@
 // No private keys, user accounts, remote IPs, passwords or screen contents.
 using System.Text;
 using System.Text.Json;
+using TJ.RemoteAccess.M4;
 
 namespace TJ.RemoteAccess.M3;
 
@@ -10,13 +11,16 @@ internal sealed class M3ServiceStatus
 {
     private readonly string _directory;
     private readonly object _sync = new();
+    private readonly Func<ElevatedPolicyState> _elevatedPolicyState;
 
-    internal M3ServiceStatus(string? directory = null)
+    internal M3ServiceStatus(string? directory = null,
+        Func<ElevatedPolicyState>? elevatedPolicyState = null)
     {
         // The Service EXE is installed in an administrator-owned Program Files
         // directory. Never create privileged status files in user-creatable
         // ProgramData paths (junction/symlink redirection risk).
         _directory = directory ?? AppContext.BaseDirectory;
+        _elevatedPolicyState = elevatedPolicyState ?? (() => ElevatedPolicyState.Disabled);
     }
 
     internal string StatusPath => Path.Combine(_directory, "service-status.json");
@@ -26,7 +30,7 @@ internal sealed class M3ServiceStatus
     {
         if (state is not ("Starting" or "AgentAuthenticated" or "AgentFailed" or
                          "SessionRevoked" or "Stopped" or "DesktopHostStarted" or
-                         "DesktopHostNotEnrolled"))
+                          "DesktopHostNotEnrolled" or "DesktopHostSuspended"))
             throw new ArgumentException("Unsupported service status value.", nameof(state));
         if (diagnostic is not null &&
             (diagnostic.Length > 80 || diagnostic.Any(c => !char.IsAsciiLetterOrDigit(c))))
@@ -52,6 +56,8 @@ internal sealed class M3ServiceStatus
                     // Process launch != listener readiness. Never claim a
                     // verified accessible remote desktop from status alone.
                     RemoteAccessEnabled = false,
+                    SecureDesktopControlAvailable = false,
+                    ElevatedPolicyState = _elevatedPolicyState().ToString(),
                     DesktopHostProcessStarted = state == "DesktopHostStarted",
                     TransportVerified = false,
                     TimestampUtc = DateTimeOffset.UtcNow.ToString("O"),

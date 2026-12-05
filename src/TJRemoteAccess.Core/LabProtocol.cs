@@ -23,6 +23,13 @@ internal readonly record struct LabPacket(LabMessage Type, byte[] Payload);
 internal readonly record struct LabWelcome(LabRole Role, int Width, int Height,
                                              int OriginX, int OriginY);
 
+internal sealed class LabProtectedDesktopException : System.Security.Authentication.AuthenticationException
+{
+    internal const string UserMessage =
+        "Remote Windows protected desktop (UAC or lock). Complete the prompt or unlock locally, then reconnect.";
+    internal LabProtectedDesktopException() : base(UserMessage) { }
+}
+
 // Per authenticated connection, never reused across reconnections.
 // Monotonic time avoids false timeouts caused by wall-clock changes.
 internal sealed class LabSessionHealth
@@ -112,7 +119,49 @@ internal static class LabWire
     // TLS ALPN is optional: peers without this capability keep the original
     // empty KeepAlive and JPEG protocol. Never send an extension to them.
     internal static readonly System.Net.Security.SslApplicationProtocol HealthProtocol = new("tjra-health/1");
-    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols() => [HealthProtocol];
+    internal static readonly System.Net.Security.SslApplicationProtocol DesktopStatusProtocol = new("tjra-health/2");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false) =>
+        desktopStatus ? [DesktopStatusProtocol, HealthProtocol] : [HealthProtocol];
+    internal static bool HasHeartbeat(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == HealthProtocol || protocol == DesktopStatusProtocol;
+
+    // A fixed, non-privileged status code, never a request for elevated input.
+    internal const byte ProtectedDesktopStatus = 1;
+    internal static void ValidateProtectedDesktopStatus(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length != 1 || payload[0] != ProtectedDesktopStatus)
+            throw new InvalidDataException("Invalid protected desktop status.");
+    }
+
+    // The status is never a grant, including during initial admission.
+    internal static void ThrowIfProtectedDesktopStatus(LabPacket packet,
+        System.Net.Security.SslApplicationProtocol protocol)
+    {
+        if (packet.Type != LabMessage.Status) return;
+        if (protocol != DesktopStatusProtocol)
+            throw new InvalidDataException("Unexpected desktop status packet.");
+        ValidateProtectedDesktopStatus(packet.Payload);
+        throw new LabProtectedDesktopException();
+    }
+
+
+    internal static async Task TrySendProtectedDesktopStatusAsync(System.Net.Security.SslStream tls,
+        SemaphoreSlim writer, CancellationToken stop)
+    {
+        try
+        {
+            if (tls.NegotiatedApplicationProtocol != DesktopStatusProtocol || stop.IsCancellationRequested)
+                return;
+            // Best effort, with no queue behind busy file/video writers.
+            await WritePacketAsync(tls, writer, LabMessage.Status, new byte[] { ProtectedDesktopStatus },
+                stop, true, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException or
+            InvalidOperationException or OperationCanceledException or System.Net.Sockets.SocketException)
+        {
+            // Never keep an invalidated session alive to deliver a diagnostic.
+        }
+    }
     internal static string RunningVersion =>
         System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "unknown";
 

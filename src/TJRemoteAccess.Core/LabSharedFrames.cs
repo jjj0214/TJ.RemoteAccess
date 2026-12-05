@@ -11,6 +11,68 @@ internal sealed class LabSharedFrameStore
 {
     private LabSharedFrame? _latest;
     private long _sequence;
+    // Invalidate cached pixels and sessions admitted before a desktop transition.
+    // Only the desktop monitor may reopen a verified normal-desktop epoch.
+    private readonly object _desktopGate = new();
+    private long _desktopGeneration;
+    private bool _desktopBlocked;
+    private TaskCompletionSource<bool> _desktopInvalidated = NewInvalidationSignal();
+    private static TaskCompletionSource<bool> NewInvalidationSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal long DesktopGeneration { get { lock (_desktopGate) return _desktopGeneration; } }
+    internal bool DesktopBlocked { get { lock (_desktopGate) return _desktopBlocked; } }
+
+    // The network writer can be stalled. Retirement must not depend on its
+    // next frame, heartbeat or packet read. Never run continuations under the gate.
+    internal Task WaitForDesktopInvalidationAsync(long generation, CancellationToken stop)
+    {
+        lock (_desktopGate)
+            return (_desktopBlocked || generation != _desktopGeneration
+                ? Task.CompletedTask : _desktopInvalidated.Task).WaitAsync(stop);
+    }
+
+    internal bool BlockDesktop()
+    {
+        lock (_desktopGate)
+        {
+            if (_desktopBlocked) return false;
+            _desktopBlocked = true;
+            ++_desktopGeneration;
+            Volatile.Write(ref _latest, null);
+            _desktopInvalidated.TrySetResult(true);
+            return true;
+        }
+    }
+
+    internal bool ResumeDesktop()
+    {
+        lock (_desktopGate)
+        {
+            if (!_desktopBlocked) return false;
+            // Admission started during the blocked epoch must not become
+            // authorized merely because Default has returned.
+            ++_desktopGeneration;
+            _desktopInvalidated = NewInvalidationSignal();
+            _desktopBlocked = false;
+            return true;
+        }
+    }
+
+    internal bool IsDesktopGenerationAllowed(long generation)
+    {
+        lock (_desktopGate)
+            return !_desktopBlocked && _desktopGeneration == generation;
+    }
+
+    internal bool TryPublishDesktopFrame(long generation, byte[] jpeg)
+    {
+        lock (_desktopGate)
+        {
+            if (_desktopBlocked || generation != _desktopGeneration) return false;
+            Publish(jpeg);
+            return true;
+        }
+    }
     private int _quality = 65;
     private int _framesPerSecond = 6;
     internal int Quality => Volatile.Read(ref _quality);

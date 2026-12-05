@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.ServiceProcess;
+using TJ.RemoteAccess.M4;
 
 namespace TJ.RemoteAccess.M3;
 
@@ -14,7 +15,10 @@ internal sealed class M3ControlService : ServiceBase
     internal const string ServiceIdentity = "TJRA.ControlService";
     private readonly object _sync = new();
     private M3SessionLifecycle? _lifecycle;
-    private readonly M3ServiceStatus _status = new();
+    private readonly ElevatedAccessGate _elevatedGate = new();
+    private readonly M3ServiceStatus _status = new(elevatedPolicyState:
+        () => ElevatedAccessPolicyStore.ReadStagedPolicy().State);
+
 
     internal M3ControlService()
     {
@@ -45,18 +49,26 @@ internal sealed class M3ControlService : ServiceBase
         {
             if (_lifecycle is not null)
                 throw new InvalidOperationException("M3 service already started.");
+            // Staged policy is diagnostic only until a verified worker exists.
+            // No runtime caller can grant an elevated lease in this build.
+            _elevatedGate.ResetGeneration();
             // Default fail-closed: a protected operator policy must opt into
             // desktop hosting. A user enrollment in isolation is insufficient.
-            bool allowDesktopHost = M3ServiceHostPolicyStore.IsEnabled();
+            // Re-read on every new agent generation, not only service startup.
             _lifecycle = new M3SessionLifecycle(
                 token => M3WindowsSessionLauncher.RunSessionOnceAsync(
                     token,
                     (pid, session) => _status.TryWrite("AgentAuthenticated", pid, session),
-                    superviseDesktop: allowDesktopHost,
-                    onDesktopStatus: (pid, session, started) =>
-                        _status.TryWrite(started ? "DesktopHostStarted" :
-                            "DesktopHostNotEnrolled", started ? pid : null,
-                            started ? session : null)),
+                     superviseDesktop: M3ServiceHostPolicyStore.IsEnabled(),
+                     onDesktopStatus: (pid, session, hostStatus) =>
+                     {
+                         var started = hostStatus == M3DesktopHostStatus.Started;
+                         _status.TryWrite(hostStatus switch {
+                             M3DesktopHostStatus.Started => "DesktopHostStarted",
+                             M3DesktopHostStatus.Suspended => "DesktopHostSuspended",
+                             _ => "DesktopHostNotEnrolled"
+                         }, started ? pid : null, started ? session : null);
+                     }),
                 ex => {
                     _status.TryWrite("AgentFailed", diagnostic: ex.GetType().Name);
                     Trace.TraceWarning("M3 Agent stopped: " + ex.GetType().Name);
@@ -69,6 +81,7 @@ internal sealed class M3ControlService : ServiceBase
     {
         lock (_sync)
         {
+            _elevatedGate.ResetGeneration();
             _status.TryWrite("SessionRevoked");
             // Revocation always wins when a desktop becomes inaccessible.
             // A subsequent verified logon/unlock creates a NEW authentication
@@ -95,6 +108,7 @@ internal sealed class M3ControlService : ServiceBase
         M3SessionLifecycle? old;
         lock (_sync)
         {
+            _elevatedGate.ResetGeneration();
             old = _lifecycle;
             _lifecycle = null;
         }

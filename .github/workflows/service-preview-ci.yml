@@ -9,10 +9,16 @@ on:
       - feature/chatgpt-product-ux-m3
       - feature/chatgpt-m3-service-final
       - feature/chatgpt-id-relay-connection
+      - feature/chatgpt-protected-desktop-recovery
     paths:
       - 'src/**'
       - 'tests/**'
       - 'tools/Build-TJRemoteAccess-ServicePreviewPackage.ps1'
+      - 'tools/Build-TJRemoteAccess-P2pCarrier.ps1'
+      - 'tools/go.mod'
+      - 'tools/go.sum'
+      - 'tools/p2p_*.go'
+      - 'tools/Measure-TJRemoteAccess-DesktopTransition.ps1'
       - 'tools/Install-TJRemoteAccess-ServicePreview.ps1'
       - 'tools/Uninstall-TJRemoteAccess-ServicePreview.ps1'
       - 'tools/Test-TJRemoteAccess-ServicePreview.ps1'
@@ -40,6 +46,12 @@ jobs:
             9.0.x
             10.0.x
 
+      - name: Install Go toolchain for actual direct P2P build
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
       - name: Release build and Agent IPC regression
         shell: pwsh
         run: |
@@ -48,7 +60,13 @@ jobs:
           dotnet test .\tests\TJ.RemoteAccess.Lab.Tests.csproj -c Release --nologo --filter 'Category!=InteractiveWindowsDesktop' --logger 'trx;LogFileName=service-lab.trx' --results-directory .\out\service-test-results
           if ($LASTEXITCODE -ne 0) { throw 'M3 security tests failed' }
 
-      - name: Upload Service regression test evidence
+      - name: Build corresponding-source Service Preview ZIP
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-TJRemoteAccess-ServicePreviewPackage.ps1 -Version '0.5.15-preview'
+          if ($LASTEXITCODE -ne 0) { throw 'M3 ZIP build failed' }
+
+      - name: Upload Service regression test evidence including real P2P
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -57,16 +75,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Build corresponding-source Service Preview ZIP
-        shell: pwsh
-        run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-TJRemoteAccess-ServicePreviewPackage.ps1 -Version '0.5.14-preview'
-          if ($LASTEXITCODE -ne 0) { throw 'M3 ZIP build failed' }
-
       - name: Verify exact archive SHA-256, source and manifest before installer
         shell: pwsh
         run: |
-          $zip = '.\out\packages\TJ.RemoteAccess.ServicePreview-0.5.14-preview-win-x64.zip'
+          $zip = '.\out\packages\TJ.RemoteAccess.ServicePreview-0.5.15-preview-win-x64.zip'
           $line = (Get-Content "$zip.sha256" -Raw).Trim()
           if ($line -notmatch ('^([A-Fa-f0-9]{64})  ' + [regex]::Escape([IO.Path]::GetFileName($zip)) + '$')) {
             throw 'No external-looking package SHA-256 report'
@@ -78,7 +90,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression
           $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
           try {
-            foreach ($file in @('manifest.json','source.zip','LICENSE','TJ.RemoteAccess.M3.ControlService.exe','TJ.RemoteAccess.M3.Agent.exe','TJ.RemoteAccess.Server.exe')) {
+            foreach ($file in @('manifest.json','source.zip','LICENSE','TJ.RemoteAccess.M3.ControlService.exe','TJ.RemoteAccess.M3.Agent.exe','TJ.RemoteAccess.Server.exe','TJ.RemoteAccess.P2p.exe','p2p-dependencies.zip','THIRD_PARTY_NOTICES.md','Measure-TJRemoteAccess-DesktopTransition.ps1')) {
               if (-not ($z.Entries | Where-Object FullName -eq $file)) { throw "M3 ZIP missing $file" }
             }
           } finally { $z.Dispose() }
@@ -115,9 +127,13 @@ jobs:
           if (Test-Path (Join-Path $dir 'desktop-host-policy.json')) {
             throw 'Operator desktop opt-in unexpectedly enabled'
           }
+          if (Test-Path (Join-Path $dir 'elevated-access-policy.json')) {
+            throw 'Elevated policy unexpectedly installed'
+          }
           $status = .\tools\Test-TJRemoteAccess-ServicePreview.ps1 | ConvertFrom-Json
           if ($status.ServiceState -ne 'Running' -or $status.LocalSystemIdentity -ne $true -or
-              $status.OperatorDesktopPolicy -ne 'Disabled' -or $status.RemoteAccessEnabled -ne $false) {
+              $status.OperatorDesktopPolicy -ne 'Disabled' -or $status.RemoteAccessEnabled -ne $false -or
+              $status.SecureDesktopControlAvailable -ne $false) {
             throw 'Service status-only safety probe failed'
           }
           if (@($status.Tcp15544Listeners).Count -gt 0) {
@@ -199,18 +215,20 @@ jobs:
             $m = Get-Content -LiteralPath $owned -Raw | ConvertFrom-Json
             if ($m.Artifact -eq 'TJ.RemoteAccess.Service.Preview') {
               pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\Uninstall-TJRemoteAccess-ServicePreview.ps1 -ApproveServicePreviewRemoval
+              if ($LASTEXITCODE -ne 0) { throw 'Service Preview cleanup failed' }
             }
           }
 
-      - name: Publish unsigned isolated Windows Service Preview package
-        if: always()
+      # Interactive UAC acceptance is not part of this smoke check.
+      - name: Upload unsigned Service Preview only after all smoke checks pass
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: TJRA-0.5.14-ServicePreview-isolated
+          name: TJRA-0.5.15-ServicePreview-isolated
           path: |
-            out/packages/TJ.RemoteAccess.ServicePreview-0.5.14-preview-win-x64.zip
-            out/packages/TJ.RemoteAccess.ServicePreview-0.5.14-preview-win-x64.zip.sha256
-          if-no-files-found: warn
+            out/packages/TJ.RemoteAccess.ServicePreview-0.5.15-preview-win-x64.zip
+            out/packages/TJ.RemoteAccess.ServicePreview-0.5.15-preview-win-x64.zip.sha256
+          if-no-files-found: error
           retention-days: 7
 
   service-failure-diagnostic:

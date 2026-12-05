@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[A-Za-z0-9.+-]{1,40}$')]
-    [string]$Version = '0.5.14-preview'
+    [string]$Version = '0.5.15-preview'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -48,9 +48,11 @@ $built = @(
 try {
     # Native PowerShell AST parsing is syntax-only: no installer execution.
     foreach ($script in @('Build-TJRemoteAccess-ServicePreviewPackage.ps1',
+                          'Build-TJRemoteAccess-P2pCarrier.ps1',
                           'Install-TJRemoteAccess-ServicePreview.ps1',
                           'Uninstall-TJRemoteAccess-ServicePreview.ps1',
                           'Test-TJRemoteAccess-ServicePreview.ps1',
+                          'Measure-TJRemoteAccess-DesktopTransition.ps1',
                           'Measure-TJRemoteAccess-Preview.ps1')) {
         $tokens = $null
         $syntaxErrors = $null
@@ -77,10 +79,21 @@ try {
         Copy-Item -LiteralPath $published -Destination (Join-Path $payload $component.Exe)
         Write-Host "M3 BUILD PASS $($component.Exe)"
     }
+    # Build and test the same direct-only engine used by Compact. The P2P
+    # executable must sit next to the Server/Viewer, not in the runtime.
+    & (Join-Path $PSScriptRoot 'Build-TJRemoteAccess-P2pCarrier.ps1') -Kind Service `
+        -DestinationDirectories @($payload) `
+        -SourceArchive (Join-Path $payload 'p2p-dependencies.zip') `
+        -TestResultsDirectory (Join-Path $root 'out\service-test-results')
+    if (-not (Test-Path -LiteralPath (Join-Path $payload 'TJ.RemoteAccess.P2p.exe') -PathType Leaf)) {
+        throw 'Service Preview direct P2P carrier missing.'
+    }
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $payload 'LICENSE')
+    Copy-Item -LiteralPath (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $payload
     foreach ($script in @('Install-TJRemoteAccess-ServicePreview.ps1',
                           'Uninstall-TJRemoteAccess-ServicePreview.ps1',
                           'Test-TJRemoteAccess-ServicePreview.ps1',
+                          'Measure-TJRemoteAccess-DesktopTransition.ps1',
                           'Measure-TJRemoteAccess-Preview.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $payload $script)
     }
@@ -105,7 +118,9 @@ try {
         Unsigned = $true
         ServiceStartup = 'Automatic'
         RemoteAccessEnabled = $false
+        SecureDesktopControlAvailable = $false
         DesktopHostingAvailable = $true
+        DirectP2pCarrierIncluded = $true
         Files = $fileRows
     }
     $manifestPath = Join-Path $payload 'manifest.json'

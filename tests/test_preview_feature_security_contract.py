@@ -42,7 +42,12 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
                     'LabMessage.CaptureOptions', 'LabMessage.Wheel', '_options.ViewOnly',
                     'SetFullScreen(', 'LabViewerTransfers'):
             self.assertIn(key, viewer)
-        self.assertIn('return allowed && TJ.RemoteAccess.M3.M3InteractiveDesktopGuard', server)
+        self.assertIn('return allowed && IsDesktopAvailable(frames, desktopGeneration)', server)
+        self.assertIn('return permitted && IsDesktopAvailable(frames, desktopGeneration)', server)
+        guard = server.split('private bool IsDesktopAvailable(', 1)[1].split('#endif', 1)[0]
+        self.assertIn('M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()', guard)
+        self.assertIn('frames.BlockDesktop()', guard)
+        self.assertIn('frames.IsDesktopGenerationAllowed(generation)', guard)
         self.assertIn('requestedViewOnly', server)
         self.assertIn('LabWire.ParseWheel', server)
         self.assertIn('LabWire.ParseCaptureSettings', server)
@@ -68,6 +73,17 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
             encoding='utf-8-sig')
         self.assertIn("Join-Path $env:ProgramFiles 'TJ.RemoteAccess'", setup)
         self.assertIn('-ApproveServicePreview', setup)
+
+
+    def test_service_package_upload_requires_successful_smoke_and_cleanup(self):
+        workflow = WORKFLOW.read_text(encoding='utf-8-sig')
+        publication = workflow.split('Upload unsigned Service Preview only after all smoke checks pass', 1)[1].split('service-failure-diagnostic:', 1)[0]
+        self.assertIn('if: success()', publication)
+        self.assertNotIn('if: always()', publication)
+        self.assertIn('if-no-files-found: error', publication)
+        self.assertLess(workflow.index('ServicePreview Windows SCM install/upgrade/remove PASS'),
+                        workflow.index('Upload unsigned Service Preview only after all smoke checks pass'))
+        self.assertIn("throw 'Service Preview cleanup failed'", workflow)
 
 
 if __name__ == '__main__':

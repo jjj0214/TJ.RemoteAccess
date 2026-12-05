@@ -162,7 +162,7 @@ class CompactNativeInstallerContract(unittest.TestCase):
         for token in (
             "on:", "windows-latest", "10.0.x", "Inno Setup",
             "Build-TJRemoteAccess-CompactInstaller.ps1",
-            "0.5.14-preview", "10.0.15",
+            "0.5.15-preview", "10.0.15",
             "silent install, upgrade, runtime resolution, uninstall smoke",
             "/VERYSILENT", "/COMPONENTS=viewer,setup,runtime",
             "/COMPONENTS=server,viewer,setup,runtime",
@@ -184,8 +184,10 @@ class CompactNativeInstallerContract(unittest.TestCase):
         self.assertIn("[System.Diagnostics.ProcessStartInfo]::new($executable)", self.script)
         self.assertIn("$startInfo.ArgumentList.Add([string]$argument)", self.script)
         self.assertIn("$startInfo.WorkingDirectory = (Get-Location).ProviderPath", self.script)
-        self.assertIn("go env GOMOD", self.script)
-        self.assertIn("Go module isolation failed", self.script)
+        carrier = (ROOT / "tools/Build-TJRemoteAccess-P2pCarrier.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Build-TJRemoteAccess-P2pCarrier.ps1", self.script)
+        self.assertIn("go env GOMOD", carrier)
+        self.assertIn("Go module isolation failed", carrier)
         self.assertIn('"-p:BaseIntermediateOutputPath=$obj"', self.script)
         self.assertIn('"-p:MSBuildProjectExtensionsPath=$obj"', self.script)
         self.assertIn("Start-Process -FilePath 'pwsh.exe'", self.ci)

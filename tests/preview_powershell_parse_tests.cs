@@ -28,6 +28,8 @@ public sealed class TJRemoteAccessPowerShellParseTests
     [InlineData("Install-TJRemoteAccess-ServicePreview.ps1")]
     [InlineData("Uninstall-TJRemoteAccess-ServicePreview.ps1")]
     [InlineData("Test-TJRemoteAccess-ServicePreview.ps1")]
+    [InlineData("Build-TJRemoteAccess-P2pCarrier.ps1")]
+    [InlineData("Measure-TJRemoteAccess-DesktopTransition.ps1")]
     [InlineData("Manage-TJRemoteAccess-Directory.ps1")]
     [InlineData("Test-TJRemoteAccess-ManagerAppHandoff.ps1")]
     public async Task ScriptsHaveNoPowerShellParserErrors(string fileName)

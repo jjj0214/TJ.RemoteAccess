@@ -183,7 +183,7 @@ internal static class M3WindowsSessionLauncher
     internal static async Task RunSessionOnceAsync(CancellationToken stop,
                                                     Action<uint, uint>? onAuthenticated = null,
         bool superviseDesktop = false,
-        Action<uint, uint, bool>? onDesktopStatus = null)
+        Action<uint, uint, M3DesktopHostStatus>? onDesktopStatus = null)
     {
         M3ControlService.ValidateServiceIdentity();
         string executable = ResolveAgentPath();
@@ -198,6 +198,8 @@ internal static class M3WindowsSessionLauncher
             byte[] key = RandomNumberGenerator.GetBytes(M3Wire.KeyBytes);
             try
             {
+                if (superviseDesktop && !M3ServiceHostPolicyStore.IsEnabled())
+                    throw new AuthenticationException("Service desktop hosting policy revoked before launch.");
                 using var launched = Launch(executable, userToken, session, instance, key, superviseDesktop);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -209,7 +211,7 @@ internal static class M3WindowsSessionLauncher
                     launched.SessionId, timeout.Token).ConfigureAwait(false);
                 stop.ThrowIfCancellationRequested();
                 onAuthenticated?.Invoke(launched.ProcessId, launched.SessionId);
-                // Subsequent messages remain heartbeat-only. A session change
+                // Subsequent messages remain status/heartbeat-only. A session change
                 // or service stop cancels this loop and kills the agent.
                 using var heartbeatDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 while (!stop.IsCancellationRequested)
@@ -219,12 +221,12 @@ internal static class M3WindowsSessionLauncher
                         .ConfigureAwait(false);
                     if (ActiveSession() != session)
                         throw new AuthenticationException("Agent session lost.");
+                    if (superviseDesktop && !M3ServiceHostPolicyStore.IsEnabled())
+                        throw new AuthenticationException("Service desktop hosting policy revoked.");
                     if (beat.Type == M3MessageType.AgentStatus && superviseDesktop)
                     {
-                        if (beat.Payload.Length != 1 || beat.Payload.Span[0] > 1)
-                            throw new AuthenticationException("Invalid supervised host status.");
-                        onDesktopStatus?.Invoke(launched.ProcessId, launched.SessionId,
-                                                beat.Payload.Span[0] == 1);
+                        var hostStatus = M3Wire.ParseDesktopHostStatus(beat.Payload.Span);
+                        onDesktopStatus?.Invoke(launched.ProcessId, launched.SessionId, hostStatus);
                         continue;
                     }
                     if (beat.Type != M3MessageType.Heartbeat)

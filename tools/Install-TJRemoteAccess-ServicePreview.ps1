@@ -45,9 +45,46 @@ $allowed = @($serviceExe, $agentExe, 'LICENSE', 'source.zip',
     'Uninstall-TJRemoteAccess-ServicePreview.ps1',
     'Test-TJRemoteAccess-ServicePreview.ps1',
     'Measure-TJRemoteAccess-Preview.ps1',
-    'TJ.RemoteAccess.Server.exe', 'TJ.RemoteAccess.Setup.exe', 'TJ.RemoteAccess.Viewer.exe')
+    'TJ.RemoteAccess.Server.exe', 'TJ.RemoteAccess.Setup.exe', 'TJ.RemoteAccess.Viewer.exe',
+    'TJ.RemoteAccess.P2p.exe', 'p2p-dependencies.zip', 'THIRD_PARTY_NOTICES.md',
+    'Measure-TJRemoteAccess-DesktopTransition.ps1')
 $allowedAll = @($allowed + @('manifest.json'))
 $rootDir = Join-Path $env:ProgramFiles 'TJ.RemoteAccess'
+$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+if (-not [Environment]::Is64BitProcess -or [string]::IsNullOrWhiteSpace($programFiles) -or
+    [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') -ine [IO.Path]::GetFullPath($programFiles).TrimEnd('\')) {
+    throw 'Use native x64 Windows PowerShell and the actual Program Files directory.'
+}
+# Fail closed on a redirected or user-writable LocalSystem installation.
+# No ACL is modified on an existing directory or on Windows itself.
+function Assert-ProtectedServicePath([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Reparse point is not an eligible Service Preview path: $Path"
+    }
+    $trusted = @('S-1-5-18', 'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $sd.Owner -or $sd.Owner.Value -notin $trusted -or $null -eq $sd.DiscretionaryAcl) {
+        throw "Untrusted Service Preview owner or missing DACL: $Path"
+    }
+    # File write/append/attributes/EA, child deletion, DELETE, WRITE_DAC,
+    # WRITE_OWNER, GENERIC_ALL and GENERIC_WRITE.
+    $writeMask = 0x500D0156
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+            $ace.AceQualifier -notin @([Security.AccessControl.AceQualifier]::AccessAllowed,
+                [Security.AccessControl.AceQualifier]::AccessDenied)) {
+            throw "Unsupported Service Preview DACL ACE: $Path"
+        }
+        if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0 -or
+            $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessDenied) { continue }
+        if (($ace.AccessMask -band $writeMask) -ne 0 -and $ace.SecurityIdentifier.Value -notin $trusted) {
+            throw "Untrusted write/delete/owner rights on Service Preview path: $Path"
+        }
+    }
+}
 $installDir = Join-Path $rootDir 'ServicePreview'
 $installedServiceExe = Join-Path $installDir $serviceExe
 $batch = [guid]::NewGuid().ToString('N')
@@ -107,6 +144,10 @@ try {
         $manifest.ServiceStartup -ne 'Automatic' -or
         -not $manifest.DesktopHostingAvailable -or
         $manifest.RemoteAccessEnabled -ne $false -or
+        $null -eq $manifest.PSObject.Properties['SecureDesktopControlAvailable'] -or
+        $manifest.SecureDesktopControlAvailable -ne $false -or
+        $null -eq $manifest.PSObject.Properties['DirectP2pCarrierIncluded'] -or
+        $manifest.DirectP2pCarrierIncluded -ne $true -or
         $manifest.SourceRevision -notmatch '^[0-9a-fA-F]{40}$' -or
         @($manifest.Files).Count -ne $allowed.Count) {
         throw 'Unsupported M3 manifest or remote-control claims.'
@@ -141,6 +182,9 @@ try {
 finally { $zip.Dispose() }
 
 # All manifest hashes passed BEFORE touching the installation/service.
+Assert-ProtectedServicePath $programFiles
+if (Test-Path -LiteralPath $rootDir) { Assert-ProtectedServicePath $rootDir }
+if (Test-Path -LiteralPath $installDir) { Assert-ProtectedServicePath $installDir }
 $previous = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -ErrorAction SilentlyContinue
 if ($null -ne $previous) {
     if (-not $Upgrade) {
@@ -160,9 +204,17 @@ $createdService = $false
 $previousSaved = $false
 $newPlaced = $false
 try {
-    New-Item -ItemType Directory -Path $rootDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $rootDir)) {
+        New-Item -ItemType Directory -Path $rootDir -ErrorAction Stop | Out-Null
+    }
+    Assert-ProtectedServicePath $rootDir
+    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+    Assert-ProtectedServicePath $stage
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
+    # Verify all extracted files, including manifest, before SCM changes.
+    foreach ($name in $allowedAll) {
+        Assert-ProtectedServicePath (Join-Path $stage $name)
+    }
     # Verify disk writes and component identities before any system change.
     foreach ($name in $allowed) {
         $file = Join-Path $stage $name
@@ -198,6 +250,13 @@ try {
         [IO.File]::WriteAllText((Join-Path $installDir 'desktop-host-policy.json'),
             ($policy | ConvertTo-Json -Depth 3),
             [Text.UTF8Encoding]::new($false))
+    }
+    Assert-ProtectedServicePath $installDir
+    foreach ($name in $allowedAll) {
+        Assert-ProtectedServicePath (Join-Path $installDir $name)
+    }
+    if ($EnableSupervisedDesktop) {
+        Assert-ProtectedServicePath (Join-Path $installDir 'desktop-host-policy.json')
     }
     if ($null -eq $previous) {
         & sc.exe create $serviceName binPath= ('"' + $installedServiceExe + '"') start= auto obj= LocalSystem DisplayName= 'TJ.RemoteAccess Service Preview'

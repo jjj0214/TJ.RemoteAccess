@@ -27,9 +27,9 @@ class StandalonePreviewContracts(unittest.TestCase):
         products = ("Server", "Viewer", "Setup", "M3.Agent", "M3.ControlService")
         for component in products:
             root = ET.parse(SRC / f"TJ.RemoteAccess.{component}.csproj").getroot()
-            self.assertEqual("0.5.14-preview", root.findtext("./PropertyGroup/Version"))
-            self.assertEqual("0.5.14.0", root.findtext("./PropertyGroup/AssemblyVersion"))
-            self.assertEqual("0.5.14.0", root.findtext("./PropertyGroup/FileVersion"))
+            self.assertEqual("0.5.15-preview", root.findtext("./PropertyGroup/Version"))
+            self.assertEqual("0.5.15.0", root.findtext("./PropertyGroup/AssemblyVersion"))
+            self.assertEqual("0.5.15.0", root.findtext("./PropertyGroup/FileVersion"))
 
     def test_standalone_settings_isolate_lab_and_tightvnc(self):
         settings = (SRC / "LabCertificates.cs").read_text(encoding="utf-8-sig")
@@ -65,12 +65,12 @@ class StandalonePreviewContracts(unittest.TestCase):
             self.assertNotIn("SetThreadDesktop(", script)
             self.assertNotIn("SendInput(", script)
 
-    def test_service_preview_zip_has_source_hashes_and_five_binaries(self):
+    def test_service_preview_zip_has_source_hashes_and_six_binaries(self):
         builder = (TOOLS / "Build-TJRemoteAccess-ServicePreviewPackage.ps1").read_text(encoding="utf-8-sig")
         installer = (TOOLS / "Install-TJRemoteAccess-ServicePreview.ps1").read_text(encoding="utf-8-sig")
         for binary in ("TJ.RemoteAccess.Server.exe", "TJ.RemoteAccess.Viewer.exe",
                        "TJ.RemoteAccess.Setup.exe", "TJ.RemoteAccess.M3.Agent.exe",
-                       "TJ.RemoteAccess.M3.ControlService.exe"):
+                       "TJ.RemoteAccess.M3.ControlService.exe", "TJ.RemoteAccess.P2p.exe"):
             self.assertIn(binary, builder)
             self.assertIn(binary, installer)
         for value in ("git -C $root archive", "Get-FileHash", "source.zip",
@@ -84,6 +84,25 @@ class StandalonePreviewContracts(unittest.TestCase):
             self.assertIn(value, installer)
         self.assertNotIn("New-NetFirewallRule", installer)
         self.assertNotIn("Uninstall-TightVNC", installer)
+
+    def test_service_and_compact_share_real_carrier_build_and_acceptance_gate(self):
+        builder = (TOOLS / "Build-TJRemoteAccess-ServicePreviewPackage.ps1").read_text(encoding="utf-8-sig")
+        compact = (TOOLS / "Build-TJRemoteAccess-CompactInstaller.ps1").read_text(encoding="utf-8-sig")
+        installer = (TOOLS / "Install-TJRemoteAccess-ServicePreview.ps1").read_text(encoding="utf-8-sig")
+        helper = (TOOLS / "Build-TJRemoteAccess-P2pCarrier.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Build-TJRemoteAccess-P2pCarrier.ps1", builder)
+        self.assertIn("Build-TJRemoteAccess-P2pCarrier.ps1", compact)
+        for token in ("P2pCarrierPath=$p2pExe", "'mod','verify'", "'mod','vendor'",
+                      "'test','-mod=vendor'", "'build','-mod=vendor'",
+                      "$p2pCounters.total -lt 5", "$p2pCounters.passed",
+                      "P2P carrier copy hash mismatch", "CreateFromDirectory"):
+            self.assertIn(token, helper)
+        for token in ("p2p-dependencies.zip", "THIRD_PARTY_NOTICES.md",
+                      "Measure-TJRemoteAccess-DesktopTransition.ps1", "DirectP2pCarrierIncluded",
+                      "SecureDesktopControlAvailable"):
+            self.assertIn(token, builder)
+            self.assertIn(token, installer)
+        self.assertIn("SecureDesktopControlAvailable = $false", builder)
 
     def test_two_product_installers_never_change_tightvnc(self):
         user_installer = (TOOLS / "Install-TJRemoteAccess-Preview.ps1").read_text(encoding="utf-8-sig")
@@ -114,7 +133,7 @@ class StandalonePreviewContracts(unittest.TestCase):
         self.assertIn('<Compile Include="LabServerTray.cs" />', preview_project)
         self.assertNotIn('<Compile Include="LabServerTray.cs" />', lab_project)
         self.assertIn('<Compile Include="M3DesktopEnrollment.cs" />', preview_project)
-        self.assertIn('<Version>0.5.14-preview</Version>', preview_project)
+        self.assertIn('<Version>0.5.15-preview</Version>', preview_project)
 
     def test_offline_installers_accept_all_bundled_readonly_tools(self):
         builder = (TOOLS / "Build-TJRemoteAccess-Preview-OfflinePackage.ps1").read_text(encoding="utf-8-sig")
@@ -127,8 +146,8 @@ class StandalonePreviewContracts(unittest.TestCase):
             self.assertIn(file_name, offline)
         self.assertIn("Measure-TJRemoteAccess-Preview.ps1", service_builder)
         self.assertIn("Measure-TJRemoteAccess-Preview.ps1", service_installer)
-        self.assertIn("0.5.14-preview", builder)
-        self.assertIn("0.5.14-preview", service_builder)
+        self.assertIn("0.5.15-preview", builder)
+        self.assertIn("0.5.15-preview", service_builder)
 
 if __name__ == "__main__":
     unittest.main()

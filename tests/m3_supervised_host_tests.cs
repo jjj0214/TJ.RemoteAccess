@@ -74,4 +74,29 @@ public sealed class M3SupervisedHostTests
             "--pipe", "test", "--key-handle", "ABCD", "--service-pid", "123"]);
         Assert.False(basic.SuperviseDesktop);
     }
+
+    [Fact]
+    public void OperatorPolicyIsReevaluatedAndRevocationFailsClosed()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "TJRA-M3-Revoke-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string path = Path.Combine(folder, M3ServiceHostPolicyStore.FileName);
+            var enabled = new M3ServiceHostPolicy(1, true, "InteractiveOwnerConsentOnly");
+            File.WriteAllText(path, JsonSerializer.Serialize(enabled));
+            Assert.True(M3ServiceHostPolicyStore.IsEnabled(folder));
+            File.WriteAllText(path, "{");
+            Assert.False(M3ServiceHostPolicyStore.IsEnabled(folder));
+            File.WriteAllText(path, new string(' ', 4097));
+            Assert.False(M3ServiceHostPolicyStore.IsEnabled(folder));
+            File.WriteAllText(path, JsonSerializer.Serialize(enabled), new System.Text.UTF8Encoding(true));
+            Assert.True(M3ServiceHostPolicyStore.IsEnabled(folder));
+            File.WriteAllText(path, JsonSerializer.Serialize(enabled with { EnableSupervisedDesktop = false }));
+            Assert.False(M3ServiceHostPolicyStore.IsEnabled(folder));
+            File.Delete(path);
+            Assert.False(M3ServiceHostPolicyStore.IsEnabled(folder));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
 }

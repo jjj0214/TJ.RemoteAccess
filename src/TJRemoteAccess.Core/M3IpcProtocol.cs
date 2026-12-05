@@ -18,6 +18,8 @@ internal enum M3MessageType : byte
     AgentStatus = 6
 }
 
+internal enum M3DesktopHostStatus : byte { NotEnrolled = 0, Started = 1, Suspended = 2 }
+
 internal readonly record struct M3Packet(M3MessageType Type, ReadOnlyMemory<byte> Payload);
 
 internal static class M3Wire
@@ -28,6 +30,13 @@ internal static class M3Wire
     internal const int NonceBytes = 32;
     private const int HeaderLength = 10;
     private static readonly byte[] Magic = { (byte)'T', (byte)'J', (byte)'R', (byte)'A' };
+
+    internal static M3DesktopHostStatus ParseDesktopHostStatus(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length != 1 || payload[0] > (byte)M3DesktopHostStatus.Suspended)
+            throw new AuthenticationException("Invalid supervised host status.");
+        return (M3DesktopHostStatus)payload[0];
+    }
 
     internal static async Task WriteAsync(Stream stream, M3MessageType type,
                                           ReadOnlyMemory<byte> payload,

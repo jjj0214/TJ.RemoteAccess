@@ -1,7 +1,7 @@
 name: TJ.RemoteAccess direct P2P carrier tests
 on:
   push:
-    branches: [main, feature/chatgpt-id-relay-connection]
+    branches: [main, feature/chatgpt-id-relay-connection, feature/chatgpt-protected-desktop-recovery]
     paths:
       - 'tools/go.mod'
       - 'tools/go.sum'
