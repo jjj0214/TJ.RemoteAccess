@@ -3,6 +3,7 @@
 // Remote side is restricted to the current user's Received folder, not the system drive.
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -27,11 +28,11 @@ internal sealed class LabTransferFilesForm : Form
     };
     private readonly Label _metrics = new() {
         Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Color.FromArgb(64, 77, 94), Text = "Select files to transfer."
+        ForeColor = DesktopUi.Muted, Text = "Select files to transfer."
     };
     private readonly ListView _history = new() {
         Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
-        HideSelection = false, GridLines = false, BackColor = Color.White
+        HideSelection = false, GridLines = false, BackColor = DesktopUi.Panel
     };
     private DateTime _progressStartedUtc = DateTime.UtcNow;
     private long _progressTotal = -1;
@@ -70,33 +71,33 @@ internal sealed class LabTransferFilesForm : Form
         _remote = remote; _upload = upload; _download = download;
         _isController = isController; _disconnect = disconnect;
         _setPaused = setPaused;
-        Text = "TJ.RemoteAccess | Transfer Files";
-        AutoScaleMode = AutoScaleMode.Dpi; // Respect high-DPI Windows displays.
+        Text = "TJ.RemoteAccess v"+LabWire.RunningVersion+" | Transfer Files";
+        DesktopUi.FormStyle(this);DesktopUi.FitWorkArea(this);
         StartPosition = FormStartPosition.CenterParent;
         MinimumSize = new Size(920, 690);
         Size = new Size(1190, 730);
-        Font = new Font("Segoe UI", 9.5f);
-        BackColor = Color.FromArgb(245, 247, 250);
-        ForeColor = Color.FromArgb(33, 48, 68);
+        BackColor = DesktopUi.Surface;
+        ForeColor = DesktopUi.Ink;
         Padding = new Padding(12);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1,
-            RowCount = 3, BackColor = BackColor };
+            RowCount = 3, BackColor = BackColor,AutoScroll=true };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 205));
 
-        var top = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(14) };
+        var top = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = DesktopUi.Panel, Padding = new Padding(12),AutoSize=true,FlowDirection=FlowDirection.TopDown,WrapContents=false };
         top.Controls.Add(new Label {
             Text = "Transfer Files  |  파일 송수신", Font = new Font(Font.FontFamily, 15f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(27, 55, 90), AutoSize = true, Location = new Point(15, 8)
+            ForeColor = DesktopUi.Ink, AutoSize = true
         });
         top.Controls.Add(new Label {
             Text = "Remote: Server-selected shared folder  ·  Controller required  ·  Individual Server approval",
-            ForeColor = Color.FromArgb(94, 107, 124), AutoSize = true, Location = new Point(16, 40)
+            ForeColor = DesktopUi.Muted, AutoSize = true
         });
         layout.Controls.Add(top, 0, 0);
+        foreach(Label l in top.Controls.OfType<Label>())DesktopUi.Wrap(l,top,28);
 
         var middle = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3,
             RowCount = 1, Padding = new Padding(0, 8, 0, 8) };
@@ -127,7 +128,7 @@ internal sealed class LabTransferFilesForm : Form
         layout.Controls.Add(middle, 0, 1);
 
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4,
-            RowCount = 4, BackColor = Color.White, Padding = new Padding(12, 9, 12, 8) };
+            RowCount = 4, BackColor = DesktopUi.Panel, Padding = new Padding(12, 9, 12, 8) };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 154));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 144));
@@ -373,23 +374,23 @@ internal sealed class LabTransferFilesForm : Form
     }
 
     private static Button MakeButton(string text, bool primary = false) => new() {
-        Text = text, AutoSize = false, Width = 117, Height = 33, FlatStyle = FlatStyle.Flat,
-        ForeColor = primary ? Color.White : Color.FromArgb(35, 52, 76),
-        BackColor = primary ? Color.FromArgb(40, 103, 171) : Color.FromArgb(237, 242, 249),
+        Text = text, AutoSize = false, Width = 117, Height = 33, FlatStyle = SystemInformation.HighContrast?FlatStyle.System:FlatStyle.Flat,
+        ForeColor = SystemInformation.HighContrast?SystemColors.ControlText:primary?Color.White:DesktopUi.Ink,
+        BackColor = SystemInformation.HighContrast?SystemColors.Control:primary?DesktopUi.Accent:DesktopUi.Surface,
         Font = new Font("Segoe UI", 9f, primary ? FontStyle.Bold : FontStyle.Regular),
         UseVisualStyleBackColor = false
     };
 
     private static Label MakeCaption() => new() {
         Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
-        AutoEllipsis = true, ForeColor = Color.FromArgb(64, 77, 94)
+        AutoEllipsis = true, ForeColor = DesktopUi.Muted
     };
 
     private static ListView MakeList()
     {
         var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
             GridLines = false, MultiSelect = true, HideSelection = false,
-            BackColor = Color.White, ForeColor = Color.FromArgb(38, 49, 67) };
+            BackColor = DesktopUi.Panel, ForeColor = Color.FromArgb(38, 49, 67) };
         list.Columns.Add("Name", 270);
         list.Columns.Add("Type", 85);
         list.Columns.Add("Size", 95, HorizontalAlignment.Right);
@@ -405,8 +406,11 @@ internal sealed class LabTransferFilesForm : Form
         };
         list.Resize += (_, _) =>
         {
-            int fixedWidth = list.Columns.Cast<ColumnHeader>().Skip(1).Sum(c => c.Width);
-            list.Columns[0].Width = Math.Max(125, list.ClientSize.Width - fixedWidth - 23);
+            int available=Math.Max(1,list.ClientSize.Width-SystemInformation.VerticalScrollBarWidth-8);
+            list.Columns[1].Width=Math.Max(DesktopUi.Px(list,46),available*12/100);
+            list.Columns[2].Width=Math.Max(DesktopUi.Px(list,66),available*18/100);
+            list.Columns[3].Width=Math.Max(DesktopUi.Px(list,98),available*28/100);
+            list.Columns[0].Width=Math.Max(DesktopUi.Px(list,110),available-list.Columns[1].Width-list.Columns[2].Width-list.Columns[3].Width);
         };
         return list;
     }
@@ -415,22 +419,23 @@ internal sealed class LabTransferFilesForm : Form
         params (string Text, Action Click)[] actions)
     {
         var frame = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3,
-            ColumnCount = 1, BackColor = Color.White, Padding = new Padding(9) };
+            ColumnCount = 1, BackColor = DesktopUi.Panel, Padding = new Padding(9) };
         frame.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
-        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, 41));
+        frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         frame.Controls.Add(new Label {
             Text = title, Font = new Font("Segoe UI", 11f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(27, 55, 90), Dock = DockStyle.Fill,
+            ForeColor = DesktopUi.Ink, Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft
         }, 0, 0);
-        var bar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var bar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2,AutoSize=true };
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        bar.RowStyles.Add(new RowStyle(SizeType.Absolute,DesktopUi.Px(this,27)));
+        bar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         bar.Controls.Add(path, 0, 0);
         var commands = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false, Dock = DockStyle.Fill };
+            WrapContents = true, Dock = DockStyle.Fill };
         foreach (var action in actions)
         {
             var button = MakeButton(action.Text);
@@ -441,7 +446,7 @@ internal sealed class LabTransferFilesForm : Form
             commands.Controls.Add(button);
             _navigation.Add(button);
         }
-        bar.Controls.Add(commands, 1, 0);
+        bar.Controls.Add(commands, 0, 1);
         frame.Controls.Add(bar, 0, 1);
         frame.Controls.Add(list, 0, 2);
         return frame;

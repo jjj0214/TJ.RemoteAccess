@@ -2,6 +2,7 @@
 // Forms for managing pinned lab server profiles. Does not reveal private keys.
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -108,14 +109,15 @@ internal static class LabViewerProfileDialogs
     {
         var form = new Form
         {
-            Text = title, Width = 520, Height = 285,
+            Text = title, Width = 650, Height = 340,
             MinimumSize = new Size(480, 275), StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false,
             MinimizeBox = false, ShowInTaskbar = false
         };
+        DesktopUi.FormStyle(form);DesktopUi.FitWorkArea(form);
         grid = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(14),
-            ColumnCount = 2, RowCount = 5
+            ColumnCount = 2, RowCount = 5,AutoScroll=true
         };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 184));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -132,6 +134,7 @@ internal static class LabViewerProfileDialogs
         var cancel = new Button {
             Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true
         };
+        DesktopUi.Action(accept,true);DesktopUi.Action(cancel);
         buttons.Controls.Add(accept);
         buttons.Controls.Add(cancel);
         grid.Controls.Add(buttons, 0, 4);

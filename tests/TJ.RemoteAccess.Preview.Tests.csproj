@@ -20,6 +20,8 @@
   <ItemGroup>
     <Compile Include="preview_isolation_tests.cs" />
     <Compile Include="preview_connection_options_tests.cs" />
+    <Compile Include="desktop_ui_layout_tests.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\DesktopUi.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabConnectionOptions.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabSharedFrames.cs" />
     <Compile Include="preview_tray_tests.cs" />

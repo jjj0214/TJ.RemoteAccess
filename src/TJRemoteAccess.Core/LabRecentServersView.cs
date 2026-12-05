@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -17,10 +18,12 @@ internal sealed class LabRecentServersView : UserControl
     private CancellationTokenSource? checking;
     private DateTimeOffset nextPoll = DateTimeOffset.MinValue;
     private bool consentGiven;
-    private readonly TextBox search = new() { Width = 210, PlaceholderText = "Search alias or Server ID" };
+    private readonly TextBox search = new() { Width = 240, PlaceholderText = "Search alias or Server ID" };
+    private readonly CheckBox favoritesOnly=new(){Text="Favorites only",AutoSize=true,Margin=new Padding(8)};
+    private readonly Label emptyNote=new(){AutoSize=true,Text="Registration status is not a connectivity test."};
     private readonly ComboBox mode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 100 };
     private readonly FlowLayoutPanel cards = new() { Dock = DockStyle.Fill, AutoScroll = true,
-        WrapContents = true, Padding = new Padding(12), BackColor = Color.FromArgb(238, 241, 245) };
+        WrapContents = true, Padding = new Padding(12), BackColor = DesktopUi.Surface };
     private readonly Label heading = new() { AutoSize = true, Text = "Recent servers",
         Font = new Font("Segoe UI", 13, FontStyle.Bold), Padding = new Padding(12, 8, 8, 8) };
     internal LabRecentServersView(LabRecentServerStore store, Func<LabRecentServer, bool, Task> connect,
@@ -28,14 +31,16 @@ internal sealed class LabRecentServersView : UserControl
     {
         this.store = store; this.connect = connect; this.canSavePassword = canSavePassword;
         Dock = DockStyle.Fill;
-        BackColor = Color.White;
-        var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
+        BackColor = DesktopUi.Panel;
+        var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true,Padding=new Padding(6) };
         var refresh = new Button { Text = "Refresh", AutoSize = true, Margin = new Padding(8) };
         refresh.Click += (_, _) => Reload();
         mode.Items.AddRange(new object[] { "Cards", "List" });
         mode.SelectedIndex = 0;
-        top.Controls.Add(heading); top.Controls.Add(search); top.Controls.Add(mode); top.Controls.Add(refresh);
+        top.Controls.Add(heading); top.Controls.Add(search); top.Controls.Add(mode); top.Controls.Add(favoritesOnly);top.Controls.Add(refresh);
         top.Controls.Add(checkStatus); top.Controls.Add(autoStatus);
+        DesktopUi.Action(refresh);DesktopUi.Action(checkStatus);
+        emptyNote.ForeColor=DesktopUi.Muted;emptyNote.Dock=DockStyle.Top;emptyNote.Padding=new Padding(12,2,12,6);
         checkStatus.Click += async (_, _) => { if (ConfirmPresence()) await RefreshPresenceAsync(); };
         autoStatus.CheckedChanged += (_, _) => {
             if (autoStatus.Checked && !ConfirmPresence()) { autoStatus.Checked = false; return; }
@@ -52,9 +57,11 @@ internal sealed class LabRecentServersView : UserControl
         statusTimer.Start();
         search.Margin = new Padding(8); mode.Margin = new Padding(8);
         search.TextChanged += (_, _) => Reload();
+        favoritesOnly.CheckedChanged+=(_,_)=>Reload();
         mode.SelectedIndexChanged += (_, _) => Reload();
         cards.Resize += (_, _) => ResizeRows();
-        Controls.Add(cards); Controls.Add(top);
+        Controls.Add(cards);Controls.Add(emptyNote); Controls.Add(top);
+        DpiChangedAfterParent+=(_,_)=>Reload();
     }
     internal void Reload()
     {
@@ -68,15 +75,15 @@ internal sealed class LabRecentServersView : UserControl
             var entries = store.Load();
             var keys = entries.Select(e => (e.Pin,e.Directory)).ToHashSet();
             foreach (var key in presence.Keys.Where(k => !keys.Contains(k)).ToArray()) presence.Remove(key);
-            var visible = LabRecentServerStore.Filter(entries, search.Text).ToArray();
+            var visible = LabRecentServerStore.Filter(entries, search.Text).Where(e=>!favoritesOnly.Checked||e.Favorite).ToArray();
             heading.Text = "Recent servers (" + visible.Length + "/" + entries.Count + ")";
             if (entries.Count == 0)
             {
-                cards.Controls.Add(new Label { Text = "Connect by ID or saved server. Successful connections appear here.\r\nRename a server for easier access. Each connection still requires authentication.",
+                cards.Controls.Add(new Label { Text = "No recent servers yet.\r\nChoose Connect (ID or IP) above. After a successful connection, the server appears here.\r\nRename, favorite or save a password from its menu.",
                     AutoSize = true, MaximumSize = new Size(580, 0), Padding = new Padding(8) });
                 return;
             }
-            if (visible.Length == 0) { cards.Controls.Add(new Label { AutoSize = true, Text = "No matching server." }); return; }
+            if (visible.Length == 0) { cards.Controls.Add(new Label { AutoSize = true, Text = "No matching server. Clear the search or Favorites only filter." }); return; }
             foreach (var entry in visible) cards.Controls.Add(mode.SelectedIndex == 1 ? CreateRow(entry) : CreateCard(entry));
             ResizeRows();
         }
@@ -90,25 +97,28 @@ internal sealed class LabRecentServersView : UserControl
     private Control CreateCard(LabRecentServer entry)
     {
         int Scale(int n) => (int)Math.Ceiling(n * DeviceDpi / 96.0);
-        var card = new TableLayoutPanel { Width = Scale(330), Height = Scale(250), ColumnCount = 1,
-            RowCount = 5, Padding = new Padding(Scale(10)), Margin = new Padding(Scale(6)),
-            BackColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
+        var card = new TableLayoutPanel { Width = Scale(350), Height = Scale(234), ColumnCount = 1,
+            RowCount = 6, Padding = new Padding(Scale(10)), Margin = new Padding(Scale(6)),
+            BackColor = DesktopUi.Panel, BorderStyle = BorderStyle.FixedSingle };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        card.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
-        card.RowStyles.Add(new RowStyle(SizeType.Percent, 22));
-        card.RowStyles.Add(new RowStyle(SizeType.Percent, 32));
-        card.RowStyles.Add(new RowStyle(SizeType.Percent, 16));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute,Scale(29)));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute,Scale(25)));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute,Scale(43)));
+        card.RowStyles.Add(new RowStyle(SizeType.Absolute,Scale(25)));
+        card.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var name = new Label { Text = (entry.Favorite ? "★  " : "") + entry.DisplayName, AutoEllipsis = true, Dock = DockStyle.Fill,
-            Font = new Font("Segoe UI", 11, FontStyle.Bold), ForeColor = Color.FromArgb(35, 50, 68) };
+            Font = new Font("Segoe UI", 11, FontStyle.Bold), ForeColor = DesktopUi.Ink };
         var id = new Label { Text = LabIdDirectory.DisplayId(entry.ServerId), AutoEllipsis = true,
-            Dock = DockStyle.Fill, ForeColor = Color.FromArgb(70, 86, 102) };
-        var meta = new Label { Text = entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") +
-            "\r\nLast route: " + entry.Route + "\r\n" + PasswordSummary(entry), Dock = DockStyle.Fill, AutoEllipsis = true,
-            ForeColor = Color.FromArgb(85, 94, 105) };
+            Dock = DockStyle.Fill, ForeColor = DesktopUi.Muted };
+        var meta = new Label { Text = "Last connected: "+entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") +
+            "\r\n" + entry.Route, Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = DesktopUi.Muted };
+        var password = new Label{Text=PasswordSummary(entry),Dock=DockStyle.Fill,AutoEllipsis=true,
+            ForeColor=entry.HasSavedPassword?DesktopUi.Good:DesktopUi.Muted};
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
         var open = new Button { Text = "Connect", AutoSize = true };
         var rename = new Button { Text = "Rename", AutoSize = true };
+        DesktopUi.Action(open,true);DesktopUi.Action(rename);
         var more = new Button { Text = "...", AutoSize = true, AccessibleName = "More server actions" };
         var menu = new ContextMenuStrip();
         menu.Items.Add(entry.Favorite ? "Remove favorite" : "Add to favorites", null, (_, _) =>
@@ -130,36 +140,42 @@ internal sealed class LabRecentServersView : UserControl
         id.DoubleClick += async (_, _) => await connect(entry,true);
         meta.DoubleClick += async (_, _) => await connect(entry,true);
         rename.Click += (_, _) => Rename(entry);
+        DesktopUi.Action(more);more.AccessibleName="More server actions";
         buttons.Controls.Add(open); buttons.Controls.Add(rename); buttons.Controls.Add(more);
         card.Controls.Add(name, 0, 0); card.Controls.Add(id, 0, 1);
-        card.Controls.Add(meta, 0, 2); card.Controls.Add(StatusLabel(entry), 0, 3); card.Controls.Add(buttons, 0, 4);
+        card.Controls.Add(meta, 0, 2);card.Controls.Add(password,0,3); card.Controls.Add(StatusLabel(entry), 0, 4); card.Controls.Add(buttons, 0, 5);
         return card;
     }
     private void ResizeRows()
     {
-        if (mode.SelectedIndex != 1) return;
-        int width = Math.Max(240, cards.ClientSize.Width - cards.Padding.Horizontal -
-            SystemInformation.VerticalScrollBarWidth - 20);
+        int available=Math.Max(1,cards.ClientSize.Width-cards.Padding.Horizontal-SystemInformation.VerticalScrollBarWidth-DesktopUi.Px(this,16));
+        int min=DesktopUi.Px(this,330);
+        int columns=mode.SelectedIndex==1?1:Math.Max(1,available/(min+DesktopUi.Px(this,12)));
+        int width=mode.SelectedIndex==1?available:Math.Min(DesktopUi.Px(this,470),available/columns-DesktopUi.Px(this,12));
         foreach (Control row in cards.Controls)
-            if (row is TableLayoutPanel && row.Width != width) row.Width = width;
+            if (row is TableLayoutPanel && row.Width != Math.Max(1,width)) row.Width=Math.Max(1,width);
     }
     private Control CreateRow(LabRecentServer entry)
     {
         int Scale(int n) => (int)Math.Ceiling(n * DeviceDpi / 96.0);
-        var row = new TableLayoutPanel { ColumnCount = 3, RowCount = 2, Width = Scale(640),
-            Height = Scale(104), Padding = new Padding(Scale(6)), Margin = new Padding(Scale(4)),
-            BackColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
+        var row = new TableLayoutPanel { ColumnCount = 3, RowCount = 3, Width = Scale(640),
+            Height = Scale(126), Padding = new Padding(Scale(6)), Margin = new Padding(Scale(4)),
+            BackColor = DesktopUi.Panel, BorderStyle = BorderStyle.FixedSingle };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 47));
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 53));
         row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        row.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        row.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
+        row.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
         var name = new Label { Dock = DockStyle.Fill, AutoEllipsis = true,
             Text = (entry.Favorite ? "★  " : "") + entry.DisplayName, Font = new Font("Segoe UI", 10, FontStyle.Bold) };
         var id = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = LabIdDirectory.DisplayId(entry.ServerId) };
-        var meta = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") + " / " + entry.Route + "\r\n" + PasswordSummary(entry) };
+        var meta = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.Route };
+        var last = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Last: " + entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), ForeColor=DesktopUi.Muted };
+        var password = new Label { Dock=DockStyle.Fill, AutoEllipsis=true, Text=PasswordSummary(entry), ForeColor=entry.HasSavedPassword?DesktopUi.Good:DesktopUi.Muted };
         var open = new Button { Text = "Connect", AutoSize = true, Dock = DockStyle.Fill };
         var more = new Button { Text = "...", AutoSize = true, Dock = DockStyle.Fill, AccessibleName = "More server actions" };
+        DesktopUi.Action(open,true);DesktopUi.Action(more);more.AccessibleName="More server actions";
         var menu = new ContextMenuStrip();
         menu.Items.Add("Rename", null, (_, _) => Rename(entry));
         menu.Items.Add(entry.Favorite ? "Remove favorite" : "Add to favorites", null, (_, _) => Change(() => store.SetFavorite(entry.Pin, !entry.Favorite)));
@@ -180,8 +196,10 @@ internal sealed class LabRecentServersView : UserControl
         meta.DoubleClick += async (_, _) => await connect(entry,true);
         row.DoubleClick += async (_, _) => await connect(entry,true);
         row.Controls.Add(name, 0, 0); row.Controls.Add(id, 0, 1);
-        row.Controls.Add(meta, 1, 0); row.Controls.Add(StatusLabel(entry), 1, 1);
-        row.Controls.Add(open, 2, 0); row.Controls.Add(more, 2, 1);
+        row.Controls.Add(password,0,2);
+        row.Controls.Add(meta,1,0); row.Controls.Add(last,1,1);
+        row.Controls.Add(StatusLabel(entry),1,2);
+        row.Controls.Add(open,2,0); row.SetRowSpan(open,2); row.Controls.Add(more,2,2);
         return row;
     }
     private string PasswordSummary(LabRecentServer entry) => entry.HasSavedPassword ? "Password saved (Windows protected)" :
@@ -274,9 +292,9 @@ internal sealed class LabRecentServersView : UserControl
         string text = value.Text(now) + stamp;
         if (label.Text != text) label.Text = text;
         Color color = value.At(now) switch {
-            LabPresenceKind.Registered => Color.DarkGreen,
-            LabPresenceKind.IdentityInvalid => Color.DarkRed,
-            _ => Color.FromArgb(80,90,105)
+            LabPresenceKind.Registered => DesktopUi.Good,
+            LabPresenceKind.IdentityInvalid => DesktopUi.Error,
+            _ => DesktopUi.Muted
         };
         if (label.ForeColor != color) label.ForeColor = color;
     }

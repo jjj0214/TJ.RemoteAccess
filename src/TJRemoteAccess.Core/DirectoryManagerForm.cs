@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.DirectoryManager;
 
@@ -39,9 +40,13 @@ internal sealed class ManagerForm : Form
     private readonly Label status = new() { AutoSize = true, Text = "Choose existing SSH key. No automatic server changes." };
     private readonly CheckBox rememberKey = new() { Text = "Remember key path", AutoSize = true };
     private readonly Label summary = new() { AutoSize = true, Text = "Current: not checked | Package: not selected" };
+    private readonly Label remoteHealth = DesktopUi.Heading("Directory health: not checked");
+    private readonly Label packageState=DesktopUi.Heading("Package: not selected");
+    private readonly FlowLayoutPanel packageActions=DesktopUi.Actions();
+    private readonly Dictionary<string,Button> actionButtons=new(StringComparer.Ordinal);
     private readonly ManagerLocalState localState = ManagerLocalState.ForCurrentUser();
     private string lastZipFolder = "", currentRevision = "", currentVersion = "", packageVersion = "";
-    private readonly TableLayoutPanel layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 8, Padding = new Padding(12) };
+    private readonly TableLayoutPanel layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 11, Padding = new Padding(12),AutoScroll=true };
     private readonly FlowLayoutPanel appUpdates = new() { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
     private readonly ManagerAppStore appStore = ManagerAppStore.ForCurrentUser();
     private ManagerAppHandoff? pendingHandoff;
@@ -58,17 +63,17 @@ internal sealed class ManagerForm : Form
     {
         this.handoffPending=handoffPending;
         Text = "TJ.RemoteAccess Directory Manager v" + TJ.RemoteAccess.Updates.DesktopUpdateCatalog.InstalledVersion().ToString(3) + "-preview";
-        AutoScaleMode = AutoScaleMode.Dpi;
-        MinimumSize = new Size(860, 560);
-        Size = new Size(1120, 720);
+        DesktopUi.FormStyle(this);
+        DesktopUi.FitWorkArea(this);
+        MinimumSize = new Size(780, 590);
+        Size = new Size(1160, 800);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 10);
-        for (int i = 0; i < 6; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 9; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.Controls.Add(new Label { AutoSize = true, Text = "Oracle Directory: " + ManagerCore.Origin +
-            "\nExisting OpenSSH host trust and local key only. Changes require explicit confirmation." }, 0, 0);
+        layout.Controls.Add(DesktopUi.Heading("Directory Manager | Local app & remote Directory",true),0,0);
+        layout.Controls.Add(DesktopUi.Heading("Oracle Directory (remote)  |  "+ManagerCore.Origin),0,2);
         var keyRow = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 3 };
         keyRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         keyRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -81,13 +86,31 @@ internal sealed class ManagerForm : Form
         };
         keyRow.Controls.Add(browseKey, 1, 0);
         keyRow.Controls.Add(rememberKey, 2, 0);
-        layout.Controls.Add(keyRow, 0, 1);
-        layout.Controls.Add(appUpdates, 0, 2);
-        layout.Controls.Add(operations, 0, 3);
-        layout.Controls.Add(packages, 0, 4);
-        layout.Controls.Add(summary, 0, 5);
-        layout.Controls.Add(output, 0, 6);
-        layout.Controls.Add(status, 0, 7);
+        layout.Controls.Add(appUpdates,0,1);
+        layout.Controls.Add(keyRow,0,3);
+        var healthRow=DesktopUi.Actions();
+        healthRow.BackColor=DesktopUi.Panel;
+        healthRow.Controls.Add(remoteHealth);
+        healthRow.Controls.Add(packageState);
+        layout.Controls.Add(healthRow,0,4);
+        layout.Controls.Add(operations,0,5);
+        layout.Controls.Add(packages,0,6);
+        layout.Controls.Add(packageActions,0,7);
+        layout.Controls.Add(summary,0,8);
+        layout.Controls.Add(output,0,9);
+        layout.Controls.Add(status,0,10);
+        DesktopUi.Log(output);
+        output.WordWrap=true;
+        output.MinimumSize=new Size(0,115);
+        DesktopUi.Emphasize(status,DesktopUi.Ink);
+        DesktopUi.Wrap(status,layout,36);DesktopUi.Wrap(summary,layout,36);
+        DesktopUi.Action(browseKey);
+        key.AccessibleName="Existing SSH private key path";
+        layout.SizeChanged+=(_,_)=>{
+            int width=Math.Max(1,layout.ClientSize.Width-layout.Padding.Horizontal-SystemInformation.VerticalScrollBarWidth-8);
+            foreach(var row in new[]{appUpdates,operations,packages,packageActions,healthRow})
+                if(row.MaximumSize.Width!=width)row.MaximumSize=new Size(width,0);
+        };
         Controls.Add(layout);
         channel.Items.Add("feature/chatgpt-id-relay-connection");
         channel.Items.Add("main");
@@ -101,7 +124,7 @@ internal sealed class ManagerForm : Form
         rememberKey.CheckedChanged += (_, _) => SavePreferences();
         channel.SelectedIndexChanged += (_, _) => { InvalidateArtifact(); SavePreferences(); };
         run.TextChanged += (_, _) => InvalidateArtifact();
-        appUpdates.Controls.Add(new Label {Text="Manager app (this PC)",AutoSize=true,Padding=new Padding(0,6,8,0)});
+        appUpdates.Controls.Add(DesktopUi.Heading("Manager app (this PC)"));
         appUpdates.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Manager,PrepareManagerUpdateAsync));
         var retained=new Button{Text="Installed Manager versions...",AutoSize=true};
         retained.Click+=(_,_)=>ShowRetainedManagers();
@@ -109,7 +132,7 @@ internal sealed class ManagerForm : Form
         var currentFolder=new Button{Text="Open current app folder",AutoSize=true};
         currentFolder.Click+=(_,_)=>OpenAppFolder(AppContext.BaseDirectory);
         appUpdates.Controls.Add(currentFolder);
-        operations.Controls.Add(new Label{Text="Oracle Directory (remote)",AutoSize=true,Padding=new Padding(0,6,8,0)});
+        operations.Controls.Add(DesktopUi.Heading("Directory operations"));
         Add(operations, "Check status", async () => {
             output.Text = "Checking server over SSH...";
             string check = await ManagerCore.PreflightAsync(Key(), SetProgress);
@@ -119,6 +142,7 @@ internal sealed class ManagerForm : Form
             await ManagerCore.HealthAsync();
             output.AppendText("\r\nEXTERNAL_HTTPS=READY (not a P2P acceptance test)");
             if (Field(check, "HEALTH") != "READY") throw new IOException("Server internal health is not READY.");
+            SetHealth("Directory READY / HTTPS verified",DesktopUi.Good);
         });
         Add(operations, "Registered Servers", async () => {
             var pins = await PinsAsync();
@@ -143,7 +167,7 @@ internal sealed class ManagerForm : Form
         Add(operations, "Recent logs", async () => {
             output.Text = await ManagerCore.ReadOnlySshAsync(Key(), "sudo -n journalctl --unit=tjra-directory.service --lines=80 --no-pager", SetProgress);
         });
-        Add(operations, "Restart", async () => {
+        Add(operations, "Restart Directory...", async () => {
             if (!Confirm("Restart Directory during a maintenance window? Leases need to register again.")) return;
             await ManagerCore.SshAsync(Key(), "sudo -n systemctl restart tjra-directory.service");
             await AfterSwitchAsync("Restart requested.");
@@ -159,6 +183,7 @@ internal sealed class ManagerForm : Form
             return Task.CompletedTask;
         });
         // Local application updates are separate from remote Directory changes.
+        packages.Controls.Add(DesktopUi.Heading("Directory package"));
         packages.Controls.Add(new Label { Text = "Channel", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
         packages.Controls.Add(channel);
         packages.Controls.Add(new Label { Text = "Run ID (optional)", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
@@ -172,12 +197,12 @@ internal sealed class ManagerForm : Form
             SavePreferences();
             RefreshSummary();
         });
-        Add(packages, "Open download page", () => {
+        Add(packageActions, "Open download page", () => {
             var a = Artifact();
             Process.Start(new ProcessStartInfo("https://github.com/" + ManagerCore.Repository + "/actions/runs/" + a.Run) { UseShellExecute = true });
             return Task.CompletedTask;
         });
-        Add(packages, "Download (GitHub CLI)", async () => {
+        Add(packageActions, "Download (GitHub CLI)", async () => {
             var a = Artifact();
             // Use the existing GitHub CLI account, never prompt for/store a token.
             string gh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GitHub CLI", "gh.exe");
@@ -194,7 +219,7 @@ internal sealed class ManagerForm : Form
             RefreshSummary();
             output.Text = Describe(a) + "\r\nZIP_VERIFIED=PASS";
         });
-        Add(packages, "Choose ZIP", async () => {
+        Add(packageActions, "Choose ZIP", async () => {
             var a = Artifact();
             using var d = new OpenFileDialog { Filter = "Original Actions ZIP|*.zip", CheckFileExists = true };
             if (Directory.Exists(lastZipFolder)) d.InitialDirectory = lastZipFolder;
@@ -207,7 +232,7 @@ internal sealed class ManagerForm : Form
             RefreshSummary();
             output.Text = Describe(a) + "\r\nZIP_VERIFIED=PASS";
         });
-        Add(packages, "Update Directory...", async () => {
+        Add(packageActions, "Update Directory...", async () => {
             var a = Artifact();
             if (selectedZip is null) throw new InvalidOperationException("Download or select the exact verified ZIP first.");
             string sshKey = Key();
@@ -225,7 +250,7 @@ internal sealed class ManagerForm : Form
             string result = await ManagerCore.ApplyAsync(sshKey, selectedZip, a, current, SetProgress);
             await VerifySwitchAsync(sshKey, result, a.Revision, "Update");
         });
-        Add(packages, "Rollback Directory...", async () => {
+        Add(packageActions, "Rollback Directory...", async () => {
             string sshKey = Key();
             string check = await ManagerCore.PreflightAsync(sshKey, SetProgress);
             SetCurrent(check);
@@ -248,6 +273,9 @@ internal sealed class ManagerForm : Form
             string result = await ManagerCore.RollbackAsync(sshKey, current, target);
             await VerifySwitchAsync(sshKey, result, target, "Rollback");
         });
+        foreach(Button button in appUpdates.Controls.OfType<Button>())DesktopUi.Action(button,button.Text.StartsWith("Update Manager",StringComparison.Ordinal));
+        key.TextChanged+=(_,_)=>RefreshActionAvailability();
+        RefreshSummary();
         FormClosing += (_, e) => {
             if (busy) { e.Cancel = true; status.Text = "Operation active. Closing cannot cancel remote work safely."; }
             else if (pendingHandoff is not null && !pendingHandoff.IsReady)
@@ -410,6 +438,8 @@ internal sealed class ManagerForm : Form
     {
         currentRevision = Field(result, "CURRENT");
         currentVersion = Field(result, "VERSION");
+        string health=Field(result,"HEALTH");
+        SetHealth("Internal: "+health+" / HTTPS not yet checked",DesktopUi.Muted);
         RefreshSummary();
     }
     private void RefreshSummary()
@@ -418,7 +448,30 @@ internal sealed class ManagerForm : Form
         summary.Text = "Current: " + (currentRevision.Length == 0 ? "not checked" : currentVersion + " / " + Short(currentRevision)) +
             " | Package: " + (artifact is null ? "not selected" : (packageVersion.Length == 0 ? "ZIP not verified" : packageVersion) + " / " + Short(artifact.Revision)) +
             (artifact is not null && currentRevision.Length > 0 ? (currentRevision == artifact.Revision ? " | Same revision" : " | Different revision") : "");
+        packageState.Text=selectedZip is not null?"Package ZIP verified":artifact is not null?"Package found / ZIP required":"Package not selected";
+        packageState.ForeColor=selectedZip is not null?DesktopUi.Good:DesktopUi.Muted;
+        RefreshActionAvailability();
     }
+    private void SetHealth(string text,Color color)
+    {
+        remoteHealth.Text=text;remoteHealth.ForeColor=color;
+    }
+    private void RefreshActionAvailability()
+    {
+        bool hasKey=File.Exists(key.Text), hasArtifact=artifact is not null, verified=selectedZip is not null&&File.Exists(selectedZip);
+        foreach(var (name,button) in actionButtons)
+        {
+            bool allowed=name switch {
+                "Open download page" or "Choose ZIP" => hasArtifact,
+                "Download (GitHub CLI)" => hasArtifact&&File.Exists(TJ.RemoteAccess.Updates.DesktopUpdateCatalog.GitHubCli),
+                "Update Directory..." => hasKey&&hasArtifact&&verified,
+                "Check status" or "Registered Servers" or "Issue code" or "Revoke registration" or "Recent logs" or "Restart Directory..." or "Rollback Directory..." =>hasKey,
+                _=>true
+            };
+            button.Enabled=allowed;
+        }
+    }
+
     private void SavePreferences()
     {
         try { localState.Save(new(channel.Text, run.Text, rememberKey.Checked, key.Text, lastZipFolder)); }
@@ -459,7 +512,7 @@ internal sealed class ManagerForm : Form
         output.Text = result + "\r\n";
         for (int i = 0; i < 4; i++)
         {
-            try { await ManagerCore.HealthAsync(); output.AppendText("EXTERNAL_HTTPS=READY\r\n"); return; }
+            try { await ManagerCore.HealthAsync(); output.AppendText("EXTERNAL_HTTPS=READY\r\n"); SetHealth("External HTTPS verified / check internal status",DesktopUi.Good); return; }
             catch (Exception ex) when (i < 3 && ex is HttpRequestException or TaskCanceledException or InvalidDataException)
             { await Task.Delay(2000); }
             catch (Exception) { break; }
@@ -479,6 +532,8 @@ internal sealed class ManagerForm : Form
     private void Add(FlowLayoutPanel panel, string label, Func<Task> action)
     {
         var b = new Button { Text = label, AutoSize = true };
+        DesktopUi.Action(b,label is "Check status" or "Find package" or "Update Directory...");
+        actionButtons[label]=b;
         panel.Controls.Add(b);
         b.Click += async (_, _) => {
             if (busy) return;
@@ -486,21 +541,26 @@ internal sealed class ManagerForm : Form
             appUpdates.Enabled = false;
             operations.Enabled = false;
             packages.Enabled = false;
+            packageActions.Enabled=false;
             key.Parent!.Enabled = false;
             // Keep status readable while action controls are disabled.
             status.Text = label + "...";
+            status.ForeColor=DesktopUi.Warning;
+            UseWaitCursor=true;
             Record(label, "Started");
-            try { await action(); status.Text = label + " complete. Review result."; Record(label, "Completed"); }
+            try { await action(); status.Text = label + " finished. Review result.";status.ForeColor=DesktopUi.Ink; Record(label, "Completed"); }
             catch (Exception ex)
             {
                 status.Text = label + " failed or unconfirmed. Review status before retry.";
+                status.ForeColor=DesktopUi.Error;
+                if(label is "Check status" or "Restart Directory..." or "Update Directory..." or "Rollback Directory...")SetHealth("Directory health unconfirmed / check again",DesktopUi.Warning);
                 // Never include issued one-time codes or tokens in the diagnostic output.
                 string detail = ManagerProcessException.SafeDiagnostic(ex.Message);
                 output.AppendText("\r\n" + detail + "\r\n");
                 Record(label, ex is ManagerProcessException pe ? "Failed exit " + (pe.ExitCode?.ToString() ?? "UNKNOWN") : "Failed or unconfirmed");
                 MessageBox.Show(this, detail, "Operation failed / unconfirmed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            finally { appUpdates.Enabled = true; operations.Enabled = true; packages.Enabled = true; key.Parent!.Enabled = true; busy = false; }
+            finally { appUpdates.Enabled = true; operations.Enabled = true; packages.Enabled = true;packageActions.Enabled=true; key.Parent!.Enabled = true; busy = false;UseWaitCursor=false;RefreshSummary(); }
         };
     }
     private void ShowCode(string code)

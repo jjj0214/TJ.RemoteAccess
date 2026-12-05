@@ -4,6 +4,7 @@
 // matching SHA-256 sidecar must be beside this EXE (or selected via Browse).
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Installer;
 
@@ -48,26 +49,26 @@ internal sealed class PreviewInstallerForm : Form
     internal PreviewInstallerForm()
     {
         Text = "TJ.RemoteAccess Setup v" + (System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "unknown") + "-preview";
-        Width = 740;
-        Height = 640;
+        Width = 820;
+        Height = 700;
         MinimumSize = new Size(650, 545);
         StartPosition = FormStartPosition.CenterScreen;
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 9.5F);
+        DesktopUi.FormStyle(this);DesktopUi.FitWorkArea(this);
+        DesktopUi.Log(_log);DesktopUi.Emphasize(_status,DesktopUi.Ink);
         _logPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "TJ.RemoteAccess", "InstallerLogs",
             "Installer-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
 
         var main = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16),
-            ColumnCount = 1, RowCount = 9 };
+            ColumnCount = 1, RowCount = 9,AutoScroll=true };
         main.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
-        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+        main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+        main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
         main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -78,12 +79,13 @@ internal sealed class PreviewInstallerForm : Form
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft
         };
         main.Controls.Add(heading, 0, 0);
-        main.Controls.Add(new Label {
+        var description=new Label {
             Text = "Current-user Preview only. Server / Viewer / Setup. " +
                    "No admin rights or PowerShell required. " +
                    "Unsigned installer: verify package SHA-256 from a trusted source.",
-            Dock = DockStyle.Fill, AutoSize = false
-        }, 0, 1);
+            Dock = DockStyle.Fill, AutoSize = true, ForeColor=DesktopUi.Muted,Padding=new Padding(0,4,0,12)
+        };
+        DesktopUi.Wrap(description,main,44);main.Controls.Add(description,0,1);
 
         var fileRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
         fileRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -113,8 +115,8 @@ internal sealed class PreviewInstallerForm : Form
         modeRow.Controls.Add(_mode, 1, 0);
         main.Controls.Add(modeRow, 0, 4);
 
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill,
-                                            FlowDirection = FlowDirection.LeftToRight };
+        var actions=DesktopUi.Actions();
+        DesktopUi.Action(_install,true);DesktopUi.Action(_uninstall);DesktopUi.Action(_cancel);DesktopUi.Action(_browse);
         actions.Controls.Add(_install);
         actions.Controls.Add(_uninstall);
         actions.Controls.Add(_cancel);
@@ -214,6 +216,7 @@ internal sealed class PreviewInstallerForm : Form
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
         _working = true;
+        _status.ForeColor=DesktopUi.Warning;
         _lastPhase = null;
         _bar.Value = 0;
         _install.Enabled = false;
@@ -243,6 +246,7 @@ internal sealed class PreviewInstallerForm : Form
                 await Task.Run(() => _engine.Install(package, sha, mode, report, token), token);
             _bar.Value = 100;
             _status.Text = remove ? "Removal complete" : "Installation complete";
+            _status.ForeColor=DesktopUi.Good;
             Append(_status.Text + ". Configuration and certificates preserved.");
             MessageBox.Show(this,
                 (remove ? "Removal" : "Installation") +
@@ -252,11 +256,13 @@ internal sealed class PreviewInstallerForm : Form
         catch (OperationCanceledException)
         {
             _status.Text = "Cancelled";
+            _status.ForeColor=DesktopUi.Warning;
             Append("Cancelled. Files already installed were rolled back if a swap had started.");
         }
         catch (Exception error)
         {
             _status.Text = "FAILED";
+            _status.ForeColor=DesktopUi.Error;
             Append("FAILED: " + error);
             MessageBox.Show(this, error.Message + "\n\nSee setup log: " + _logPath,
                 "TJ.RemoteAccess Setup FAILED", MessageBoxButtons.OK, MessageBoxIcon.Error);

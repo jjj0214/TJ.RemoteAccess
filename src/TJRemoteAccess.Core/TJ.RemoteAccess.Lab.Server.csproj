@@ -12,6 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="LabProtocol.cs" />
+    <Compile Include="DesktopUi.cs" />
     <Compile Include="LabClipboardWire.cs" />
     <Compile Include="LabClipboardConsent.cs" />
     <Compile Include="LabServerClipboardSession.cs" />

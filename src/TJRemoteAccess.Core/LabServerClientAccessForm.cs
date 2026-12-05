@@ -3,6 +3,7 @@
 // Server restart; connected viewers revalidate at least once per screen frame.
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -31,10 +32,9 @@ internal sealed class LabServerClientAccessForm : Form
         _settings = settings;
         _serverCertificate = serverCertificate;
         Text = "TJ.RemoteAccess — Client access and file permissions";
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 9.5f);
+        DesktopUi.FormStyle(this);DesktopUi.FitWorkArea(this);
         MinimumSize = new Size(780, 470);
-        Size = new Size(1000, 610);
+        Size = new Size(1080, 640);
         StartPosition = FormStartPosition.CenterParent;
         foreach (var (name, width) in new[] {
             ("Viewer", 220), ("Status", 95), ("Control", 100),
@@ -42,10 +42,9 @@ internal sealed class LabServerClientAccessForm : Form
         })
             _entries.Columns.Add(name, width);
 
-        var bar = new FlowLayoutPanel {
-            Dock = DockStyle.Bottom, Height = 90, Padding = new Padding(5),
-            WrapContents = true, AutoScroll = true
-        };
+        var bar=DesktopUi.Actions();bar.Dock=DockStyle.Bottom;
+        _help.AutoSize=true;_help.ForeColor=DesktopUi.Muted;DesktopUi.Wrap(_help,this,30);
+        _entries.BackColor=DesktopUi.Panel;_entries.ForeColor=DesktopUi.Ink;
         AddButton(bar, "Refresh", Reload);
         AddButton(bar, "Generate Viewer(s)", GenerateViewers);
         AddButton(bar, "Remote file share...", ConfigureRemoteFiles);
@@ -54,6 +53,7 @@ internal sealed class LabServerClientAccessForm : Form
         AddButton(bar, "Enable", () => Change(enabled: true));
         AddButton(bar, "Allow control", () => ChangeControl(true));
         AddButton(bar, "View only", () => ChangeControl(false));
+        foreach(Button b in bar.Controls.OfType<Button>())DesktopUi.Action(b,b.Text=="Generate Viewer(s)");
         Controls.Add(_entries);
         Controls.Add(_help);
         Controls.Add(bar);
@@ -71,8 +71,9 @@ internal sealed class LabServerClientAccessForm : Form
             Font = new Font("Segoe UI", 10f),
             BackColor = Color.White
         };
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(16)
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(16),AutoScroll=true
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 90));
@@ -146,6 +147,7 @@ internal sealed class LabServerClientAccessForm : Form
             DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", AutoSize = true,
             DialogResult = DialogResult.Cancel };
+        DesktopUi.Action(save,true);DesktopUi.Action(cancel);
         buttons.Controls.Add(save);
         buttons.Controls.Add(cancel);
         layout.Controls.Add(buttons, 0, 4);

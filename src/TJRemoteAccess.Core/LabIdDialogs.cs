@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -44,7 +45,8 @@ internal static class LabIdDialogs
         string pin = LabCertificates.Hash(certificate);
         var existing = LoadServer();
         using var dialog = NewDialog("Server ID access (direct TLS)");
-        dialog.Height = 660;
+        dialog.Height = 690;
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         var enabled = new CheckBox { Text = "HTTPS directory",
             Checked = existing.Enabled, AutoSize = true };
         var lan = new CheckBox { Text = "LAN discovery (IPv4)",
@@ -62,7 +64,7 @@ internal static class LabIdDialogs
             Text = LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(pin)) };
         var copyId = new Button { Text = "Copy ID", Dock = DockStyle.Fill };
         var copyPin = new Button { Text = "Copy SHA-256", Dock = DockStyle.Fill };
-        var idBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
+        var idBar = new TableLayoutPanel { AutoSize=true,Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
         idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
         idBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
@@ -77,7 +79,7 @@ internal static class LabIdDialogs
             PlaceholderText = "Optional reachable LAN/public IP" };
         var routedNetworks = new TextBox { Text = existing.RoutedNetworks, Dock = DockStyle.Fill,
             PlaceholderText = "Optional: 192.168.110.0/24 or exact viewer IP/32" };
-        var passwordPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        var passwordPanel = DesktopUi.Actions();
         var passwordStatus = new Label { AutoSize = true, Padding = new Padding(0,7,12,0) };
         var setPassword = new Button { Text = "Set / change ID password...", AutoSize = true };
         void RefreshPasswordStatus()
@@ -94,13 +96,13 @@ internal static class LabIdDialogs
         };
         var table = NewTable(8);
         Row(table, "Server identity", idBar, 0);
-        Row(table, "HTTPS directory", directory, 1);
-        Row(table, "Advertised IP", address, 2);
-        Row(table, "Discovery", modes, 3);
-        Row(table, "Approved STUN", stun, 4);
-        Row(table, "Local ID access", lanInteractive, 5);
-        Row(table, "Allowed routed CIDRs", routedNetworks, 6);
-        Row(table, "ID password", passwordPanel, 7);
+        Row(table, "ID password", passwordPanel, 1);
+        Row(table, "Connection routes", modes, 2);
+        Row(table, "HTTPS directory", directory, 3);
+        Row(table, "Advertised IP", address, 4);
+        Row(table, "Approved STUN", stun, 5);
+        Row(table, "Local ID access", lanInteractive, 6);
+        Row(table, "Allowed routed CIDRs", routedNetworks, 7);
         AddNote(table, "LAN approval access is opt-in: requires LAN discovery, Directory, same-subnet discovery ticket and TLS. " +
             "TCP uses the Server port + 2; UDP discovery uses 15546. Routed access is optional: enter only approved private source CIDRs. " +
             "Advertised IP may be set to the exact private Server IPv4 for automatic ID routing; this publishes that address to the Directory. " +
@@ -489,8 +491,8 @@ internal static class LabIdDialogs
             ColumnCount = 2, RowCount = fieldRows + 2, AutoScroll = true };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 165));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < fieldRows; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        for (int i = 0; i < fieldRows; i++) table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         return table;
     }
@@ -498,13 +500,17 @@ internal static class LabIdDialogs
     private static void Row(TableLayoutPanel table, string label, Control value, int index)
     {
         table.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, index);
+        value.MinimumSize=new Size(0,Math.Max(value.MinimumSize.Height,DesktopUi.Px(table,34)));
+        if(value is FlowLayoutPanel flow){flow.AutoSize=true;flow.WrapContents=true;}
+        value.Margin=new Padding(4,4,4,4);
         table.Controls.Add(value, 1, index);
     }
 
     private static void AddNote(TableLayoutPanel table, string note)
     {
-        var label = new Label { Text = note, Dock = DockStyle.Fill,
-            ForeColor = Color.FromArgb(65, 75, 95) };
+        var label = new Label { Text = note, AutoSize=true,Dock = DockStyle.Fill,
+            ForeColor = DesktopUi.Muted, Padding=new Padding(2,10,2,8) };
+        DesktopUi.Wrap(label,table,48);
         table.Controls.Add(label, 0, table.RowCount - 2);
         table.SetColumnSpan(label, 2);
     }
@@ -515,12 +521,14 @@ internal static class LabIdDialogs
             FlowDirection = FlowDirection.RightToLeft, WrapContents = true };
         var ok = new Button { Text = title, AutoSize = true, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        DesktopUi.Action(ok,true);DesktopUi.Action(cancel);
         bar.Controls.Add(ok);
         bar.Controls.Add(cancel);
-        foreach (var extra in extras) bar.Controls.Add(extra);
+        foreach (var extra in extras) {DesktopUi.Action(extra);bar.Controls.Add(extra);}
         table.Controls.Add(bar, 0, table.RowCount - 1);
         table.SetColumnSpan(bar, 2);
         dialog.Controls.Add(table);
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
     }

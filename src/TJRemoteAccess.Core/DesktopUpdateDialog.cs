@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Text.Json;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Updates;
 
@@ -79,6 +80,8 @@ internal static class DesktopUpdateDialog
             StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(760,460),MinimumSize=new Size(580,360),
             MinimizeBox=false,MaximizeBox=false
         };
+        DesktopUi.FormStyle(form);DesktopUi.FitWorkArea(form);
+        form.ClientSize=new Size(840,510);
         using var lifetime=new CancellationTokenSource();
         var current=DesktopUpdateCatalog.InstalledVersion();
         var prefs=DesktopUpdatePreferences.Load(kind);
@@ -94,19 +97,29 @@ internal static class DesktopUpdateDialog
         var open=new Button{Text="Open verified folder",AutoSize=true,Enabled=false};
         var close=new Button{Text="Close",AutoSize=true};
         var restart=new Button{Text="Update & Restart...",AutoSize=true,Enabled=false,Visible=restartManager is not null};
-        var top=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
+        var top=DesktopUi.Actions();
         top.Controls.Add(new Label{Text="Channel",AutoSize=true,Margin=new Padding(3,8,3,3)});
         top.Controls.Add(channel);top.Controls.Add(check);top.Controls.Add(auto);
-        var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        actions.Controls.AddRange(new Control[]{browser,download,verify,open,restart,close});
-        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=4};
+        var actions=DesktopUi.Actions();
+        actions.Controls.AddRange(new Control[]{restart,download,verify,browser,open,close});
+        foreach(Button button in actions.Controls.OfType<Button>())DesktopUi.Action(button,button==restart || (restartManager is null&&button==verify));
+        DesktopUi.Action(check,true);DesktopUi.Log(status);
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=5,AutoScroll=true};
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var note=new Label{AutoSize=true,MaximumSize=new Size(720,0),Text="Installed: "+current.ToString(3)+
             "-preview. Checks successful builds on the selected channel. Packages are unsigned previews. "+
             "Nothing is installed, executed or restarted without your approval. Review and scan verified files before using them."+
             (restartManager is null?"":" Update & Restart retains the old Manager and does not change the Oracle server.")};
-        layout.Controls.Add(note,0,0);layout.Controls.Add(top,0,1);layout.Controls.Add(status,0,2);layout.Controls.Add(actions,0,3);
+        var updateState=DesktopUi.Heading("Installed "+current.ToString(3)+" | Not checked",true);
+        note.ForeColor=DesktopUi.Muted;DesktopUi.Wrap(note,layout,42);
+        status.MinimumSize=new Size(0,100);
+        layout.Controls.Add(updateState,0,0);layout.Controls.Add(note,0,1);layout.Controls.Add(top,0,2);layout.Controls.Add(status,0,3);layout.Controls.Add(actions,0,4);
+        layout.SizeChanged+=(_,_)=>{
+            int width=Math.Max(1,layout.ClientSize.Width-layout.Padding.Horizontal-20);
+            if(top.MaximumSize.Width!=width)top.MaximumSize=new Size(width,0);
+            if(actions.MaximumSize.Width!=width)actions.MaximumSize=new Size(width,0);
+        };
         form.Controls.Add(layout);
         DesktopUpdate? candidate=null;
         StagedDesktopUpdate? staged=null;
@@ -121,6 +134,8 @@ internal static class DesktopUpdateDialog
             open.Enabled=!busy && staged is not null;
             restart.Enabled=newer && restartManager is not null && candidate!.Version>=new Version(0,5,11);
             close.Text=busy?"Cancel / close":"Close";
+            updateState.Text="Installed "+current.ToString(3)+" | "+(busy?"Working...":candidate is null?"Not checked / unavailable":candidate.Version>current?"Available "+candidate.PreviewVersion:"No newer version");
+            updateState.ForeColor=busy?DesktopUi.Warning:candidate is not null&&candidate.Version>current?DesktopUi.Good:DesktopUi.Ink;
         }
         void Save()
         {

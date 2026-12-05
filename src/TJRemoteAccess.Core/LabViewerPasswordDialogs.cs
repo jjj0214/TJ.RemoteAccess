@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -18,14 +19,15 @@ internal static class LabViewerPasswordDialogs
 #else
             Text = "Add password server — pinned TLS (LAB ONLY)",
 #endif
-            Width = 710, Height = 350, MinimumSize = new Size(650, 330),
+            Width = 760, Height = 420, MinimumSize = new Size(650, 330),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false
         };
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         var table = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(12),
-            ColumnCount = 2, RowCount = 6
+            ColumnCount = 2, RowCount = 6,AutoScroll=true
         };
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -77,7 +79,7 @@ internal static class LabViewerPasswordDialogs
 #if TJRA_STANDALONE_PREVIEW
             Text = "Advanced manual pairing: obtain this 64-character Server SHA-256 pin via\n" +
                    "a trusted channel. Or use Quick connect for first-use fingerprint verification.\n" +
-                   "Password is entered at connect time and never stored. TLS is always required."
+                   "Password is entered at connect time or optionally saved in Recent servers. TLS is always required."
 #else
             Text = "TLS encryption is ALWAYS required. Verify the 64-character server SHA-256\n" +
                    "on the Server PC through a trusted channel. No TOFU or unpinned TLS is allowed.\n" +
@@ -91,6 +93,7 @@ internal static class LabViewerPasswordDialogs
         };
         var accept = new Button { Text = "Add password server", AutoSize = true, DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        DesktopUi.Action(accept,true);DesktopUi.Action(cancel);
         buttons.Controls.Add(accept);
         buttons.Controls.Add(cancel);
         table.Controls.Add(buttons, 0, 5);
@@ -130,26 +133,18 @@ internal static class LabViewerPasswordDialogs
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MinimizeBox = false, MaximizeBox = false
         };
-        var field = new TextBox {
-            UseSystemPasswordChar = true, Width = 426,
-            Location = new Point(16, 57)
-        };
-        var prompt = new Label {
-            Text = "Enter the Server password (sent only after pinned TLS verification).",
-            Location = new Point(16, 17), AutoSize = true
-        };
-        var connect = new Button {
-            Text = "Connect", DialogResult = DialogResult.OK,
-            Location = new Point(260, 109), Width = 90
-        };
-        var cancel = new Button {
-            Text = "Cancel", DialogResult = DialogResult.Cancel,
-            Location = new Point(355, 109), Width = 90
-        };
-        form.Controls.Add(prompt);
-        form.Controls.Add(field);
-        form.Controls.Add(connect);
-        form.Controls.Add(cancel);
+        DesktopUi.FormStyle(form);DesktopUi.FitWorkArea(form);
+        form.ClientSize=new Size(570,205);
+        var field=new TextBox {UseSystemPasswordChar = true,MaxLength=128,Dock=DockStyle.Top};
+        var prompt=new Label{Text="Enter the Server password. It is sent only after pinned TLS verification.",AutoSize=true,ForeColor=DesktopUi.Muted};
+        var connect=new Button{Text="Connect",DialogResult=DialogResult.OK};
+        var cancel=new Button{Text="Cancel",DialogResult=DialogResult.Cancel};
+        DesktopUi.Action(connect,true);DesktopUi.Action(cancel);
+        var table=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Padding=new Padding(16),AutoScroll=true};
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));table.RowStyles.Add(new RowStyle(SizeType.AutoSize));table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        DesktopUi.Wrap(prompt,table,44);
+        var buttons=DesktopUi.Actions();buttons.FlowDirection=FlowDirection.RightToLeft;buttons.Controls.Add(connect);buttons.Controls.Add(cancel);
+        table.Controls.Add(prompt,0,0);table.Controls.Add(field,0,1);table.Controls.Add(buttons,0,2);form.Controls.Add(table);
         form.AcceptButton = connect;
         form.CancelButton = cancel;
         var answer = form.ShowDialog(owner) == DialogResult.OK ? field.Text : null;

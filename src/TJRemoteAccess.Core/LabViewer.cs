@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -89,6 +90,19 @@ internal sealed class LabViewerForm : Form
     private LabSessionHealth? _health;
     private string _lastSessionDiagnostics = "";
     private readonly Label _linkHealth = new() { Text = "Disconnected", AutoSize = true, Padding = new Padding(8,6,0,0) };
+    private readonly FlowLayoutPanel _connectActions = DesktopUi.Actions();
+    private readonly FlowLayoutPanel _sessionActions = DesktopUi.Actions();
+    private readonly FlowLayoutPanel _profileActions = DesktopUi.Actions();
+    private readonly FlowLayoutPanel _sessionSummary = DesktopUi.Actions();
+    private readonly Label _sessionIdentity = new() { AutoSize=true, Padding=new Padding(4,6,4,0) };
+    private readonly Label _sessionRole = new() { AutoSize=true, Padding=new Padding(4,6,4,0) };
+    private readonly Label _sessionRoute = new() { AutoSize=true, Padding=new Padding(4,6,4,0) };
+    private readonly Button _profilesButton = new() {Text="Saved TLS profiles...",AutoSize=true};
+    private readonly Button _detailsButton = new() {Text="Connection details",AutoSize=true};
+    private bool _showProfiles;
+    private bool _showDetails;
+    private FormWindowState _previousWindowState;
+    private Rectangle _previousBounds;
     private readonly LabAuditWriter _viewerAudit = new(Path.Combine(LabCertificates.ConfigDirectory,"Audit","Viewer"));
     private LabViewerProfile? _activeProfile;
     private DateTimeOffset _connectedAt;
@@ -149,53 +163,80 @@ internal sealed class LabViewerForm : Form
 #else
         Text = "TJ.RemoteAccess Lab Viewer - TEST ONLY";
 #endif
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96F, 96F);
+        DesktopUi.FormStyle(this);
+        DesktopUi.FitWorkArea(this);
         MinimumSize = new Size(720, 440);
         Width = 1210;
         Height = 790;
         KeyPreview = true;
         _port.Value = LabCertificates.DefaultPort;
+        // One compact toolbar adapts to the current session; profile
+        // administration is separate from everyday ID connections.
         var toolbar = new FlowLayoutPanel {
-            Dock = DockStyle.Fill, Padding = new Padding(5),
-            Margin = Padding.Empty, AutoScroll = true, WrapContents = true
+            Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,
+            WrapContents=false,AutoScroll=true,Margin=Padding.Empty
         };
-        toolbar.Controls.Add(new Label { Text = "Saved server", AutoSize = true,
-            Padding = new Padding(0, 6, 0, 0) });
-        toolbar.Controls.Add(_profilePicker);
-        toolbar.Controls.Add(_addProfile);
-        toolbar.Controls.Add(_addPassword);
+        _connectActions.Controls.Add(DesktopUi.Heading("Connections"));
 #if TJRA_STANDALONE_PREVIEW
-        toolbar.Controls.Add(_quickConnect);
-        toolbar.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
-        _connect.Text = "Connect saved";
+        _connectActions.Controls.Add(_quickConnect);
         _quickConnect.Click += async (_, _) => await ConnectUnifiedAsync();
+        _connect.Text = "Connect saved";
+        var updateButton=TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product);
+        _connectActions.Controls.Add(updateButton);
+#else
+        _showProfiles=true;
 #endif
-        toolbar.Controls.Add(_editProfile);
-        toolbar.Controls.Add(_removeProfile);
-        toolbar.Controls.Add(_detailsProfile);
-        toolbar.Controls.Add(_refreshProfile);
-        toolbar.Controls.Add(new Label {
-            Text = "Host", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true,
-            Padding = new Padding(0, 6, 0, 0)
-        });
-        toolbar.Controls.Add(_host);
-        toolbar.Controls.Add(_port);
-        toolbar.Controls.Add(_connect);
-        toolbar.Controls.Add(_disconnect);
-        toolbar.Controls.Add(_reconnect);
-        toolbar.Controls.Add(_connectionOptionsButton);
-        toolbar.Controls.Add(_connectionInfo);
-        toolbar.Controls.Add(_fullScreenButton);
+        _connectActions.Controls.Add(_profilesButton);
+        _connectActions.Controls.Add(_connectionOptionsButton);
+        _profileActions.Controls.Add(new Label { Text="Saved TLS profile",AutoSize=true,Padding=new Padding(0,8,0,0) });
+        _profileActions.Controls.Add(_profilePicker);
+        _profileActions.Controls.Add(_connect);
+        _profileActions.Controls.Add(_addProfile);
+        _profileActions.Controls.Add(_addPassword);
+        _profileActions.Controls.Add(_editProfile);
+        _profileActions.Controls.Add(_removeProfile);
+        _profileActions.Controls.Add(_detailsProfile);
+        _profileActions.Controls.Add(_refreshProfile);
+        _profileActions.Controls.Add(new Label {Text="Host / port",AutoSize=true,Padding=new Padding(0,8,0,0)});
+        _profileActions.Controls.Add(_host);
+        _profileActions.Controls.Add(_port);
+        _profilesButton.Click+=(_,_)=>{_showProfiles=!_showProfiles;UpdateProfileControls();};
+        _sessionActions.Controls.Add(_disconnect);
+        _sessionActions.Controls.Add(_reconnect);
+        _sessionActions.Controls.Add(_transferFiles);
+        _sessionActions.Controls.Add(_connectionInfo);
+        _sessionActions.Controls.Add(_fullScreenButton);
         _displayMode.Items.AddRange(new object[] { "Fit", "10%", "15%", "25%", "50%", "75%", "90%", "100%", "125%", "150%", "200%", "400%" });
-        _displayMode.SelectedIndex = 0;
-        toolbar.Controls.Add(_displayMode);
-        toolbar.Controls.Add(_pauseDisplay);
-        toolbar.Controls.Add(_refreshScreen);
-        toolbar.Controls.Add(_snapshot);
-        toolbar.Controls.Add(_sendTaskManager);
-        toolbar.Controls.Add(_transferFiles);
-        toolbar.Controls.Add(_linkHealth);
+        _displayMode.SelectedIndex=0;
+        _sessionActions.Controls.Add(_displayMode);
+        _sessionActions.Controls.Add(_pauseDisplay);
+        _sessionActions.Controls.Add(_refreshScreen);
+        _sessionActions.Controls.Add(_detailsButton);
+        // Less frequent operations remain accessible from the menu.
+        _detailsButton.Click+=(_,_)=>{_showDetails=!_showDetails;_detailsButton.Text=_showDetails?"Hide details":"Connection details";MeasureChromeRequest();};
+        _sessionSummary.Controls.Add(_linkHealth);
+        _sessionSummary.Controls.Add(_sessionIdentity);
+        _sessionSummary.Controls.Add(_sessionRole);
+        _sessionSummary.Controls.Add(_sessionRoute);
+        _sessionSummary.BackColor=DesktopUi.Panel;
+        DesktopUi.Emphasize(_linkHealth,DesktopUi.Ink);
+        foreach(var button in _connectActions.Controls.OfType<Button>().Concat(_profileActions.Controls.OfType<Button>())
+            .Concat(_sessionActions.Controls.OfType<Button>()))
+            DesktopUi.Action(button,button==_connect || button==_transferFiles
+#if TJRA_STANDALONE_PREVIEW
+                || button==_quickConnect
+#endif
+            );
+        toolbar.Controls.AddRange(new Control[]{_connectActions,_profileActions,_sessionActions,_sessionSummary});
+        toolbar.SizeChanged+=(_,_)=>{
+            int width=Math.Max(1,toolbar.ClientSize.Width-SystemInformation.VerticalScrollBarWidth-4);
+            foreach(Control group in toolbar.Controls)
+            {
+                if(group.MaximumSize.Width!=width)group.MaximumSize=new Size(width,0);
+                if(group.Width!=width)group.Width=width;
+            }
+        };
+
         _canvasHost.Controls.Add(_picture);
 #if TJRA_STANDALONE_PREVIEW
         _recentView = new LabRecentServersView(_recentStore, ConnectRecentAsync, CanSaveRecentPassword);
@@ -226,16 +267,21 @@ internal sealed class LabViewerForm : Form
             measuring = true;
             try
             {
-                int statusHeight = Math.Max(_status.Font.Height * 3 + 16,
-                    (int)Math.Ceiling(60 * DeviceDpi / 96.0));
+                // Full diagnostics remain in the selectable textbox, but
+                // normal active sessions use a compact one-line footer.
+                int statusHeight = _showDetails || !_connected
+                    ? Math.Max(_status.Font.Height*3+16,DesktopUi.Px(this,68))
+                    : Math.Max(_status.Font.Height+14,DesktopUi.Px(this,30));
                 int toolbarHeight = 0;
                 if (toolbar.Visible)
                 {
                     int available = Math.Max(1, layout.ClientSize.Width - 8);
-                    int desired = toolbar.GetPreferredSize(new Size(available, 0)).Height + 4;
-                    // Preserve canvas space; very small windows may scroll only the toolbar.
-                    int cap = Math.Max(toolbar.Font.Height * 3,
-                        layout.ClientSize.Height - statusHeight - 120 - (MainMenuStrip?.Height ?? 28));
+                    int desired=toolbar.Controls.Cast<Control>().Where(c=>c.Visible)
+                        .Sum(c=>c.GetPreferredSize(new Size(available,0)).Height+c.Margin.Vertical)+4;
+                    // Preserve remote image area. Overflow scrolls only the
+                    // toolbar and all actions remain available in menus.
+                    int cap=Math.Max(toolbar.Font.Height*3,
+                        layout.ClientSize.Height-statusHeight-DesktopUi.Px(this,180)-(MainMenuStrip?.Height??28));
                     toolbarHeight = Math.Min(desired, cap);
                 }
                 if (layout.RowStyles[1].Height != toolbarHeight)
@@ -245,10 +291,12 @@ internal sealed class LabViewerForm : Form
             }
             finally { measuring = false; }
         }
+        _measureChrome=MeasureChrome;
         layout.SizeChanged += (_, _) => MeasureChrome();
         toolbar.Layout += (_, _) => MeasureChrome();
         toolbar.VisibleChanged += (_, _) => MeasureChrome();
         _status.FontChanged += (_, _) => MeasureChrome();
+        _status.TextChanged += (_,_)=>{ if(!_connected) MeasureChrome(); };
         DpiChanged += (_, _) => MeasureChrome();
         Shown += (_, _) => MeasureChrome();
         _connect.Click += async (_, _) => await ConnectAsync();
@@ -263,17 +311,7 @@ internal sealed class LabViewerForm : Form
         };
         _refreshProfile.Click += (_, _) => ReloadProfiles();
         _disconnect.Click += (_, _) => { _manualDisconnect = true; Disconnect(); };
-        _reconnect.Click += async (_, _) => {
-            _manualDisconnect = true;
-            Disconnect();
-            _manualDisconnect = false;
-#if TJRA_STANDALONE_PREVIEW
-            if (_idSession && _lastIdRequest is not null)
-                await ConnectByIdAsync(reuseLast: true);
-            else
-#endif
-                await ConnectAsync();
-        };
+        _reconnect.Click += async (_, _) => await ReconnectFromUiAsync();
         _connectionOptionsButton.Click += async (_, _) => await ConfigureConnectionOptionsAsync();
         _connectionInfo.Click += (_, _) => ShowConnectionInfo();
         _refreshScreen.Click += async (_, _) => await RequestScreenRefreshAsync();
@@ -336,7 +374,27 @@ internal sealed class LabViewerForm : Form
 #endif
     }
 
-    // TightVNC-style commands remain reachable even with the crowded toolbar hidden.
+    private async Task ReconnectFromUiAsync()
+    {
+        if(_connecting)return;
+        var profile=_activeProfile?.Copy();
+#if TJRA_STANDALONE_PREVIEW
+        bool byId=_idSession && _lastIdRequest is not null;
+#endif
+        _manualDisconnect=true;
+        Disconnect();
+        _manualDisconnect=false;
+#if TJRA_STANDALONE_PREVIEW
+        if(byId) await ConnectByIdAsync(reuseLast:true);
+        else
+#endif
+        await ConnectAsync(resolvedProfile:profile);
+    }
+
+    private Action? _measureChrome;
+    private void MeasureChromeRequest()=>_measureChrome?.Invoke();
+
+    // Every everyday action remains reachable when the toolbar is hidden.
     private MenuStrip InstallViewerMenu(FlowLayoutPanel toolbar)
     {
         var menu = new MenuStrip { Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -345,6 +403,7 @@ internal sealed class LabViewerForm : Form
 #if TJRA_STANDALONE_PREVIEW
         session.DropDownItems.Add("Connect (&ID or IP)...", null, async (_, _) => await ConnectUnifiedAsync());
         session.DropDownItems.Add("ID connection check / advanced...", null, async (_, _) => await ConnectByIdAsync());
+        session.DropDownItems.Add("Check updates...",null,(_,_)=>{if(!_connected&&!_connecting)TJ.RemoteAccess.Updates.DesktopUpdateDialog.Show(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product);});
         session.DropDownItems.Add("Copy connection diagnostics", null, (_, _) =>
             LabIdDialogs.CopyText(this, "TJ.RemoteAccess Viewer v" + LabWire.RunningVersion +
                 " diagnostics (review before sharing)" + Environment.NewLine + _status.Text +
@@ -353,18 +412,43 @@ internal sealed class LabViewerForm : Form
 #endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
         session.DropDownItems.Add("&New connection...", null, (_, _) => {
-            _manualDisconnect = true; Disconnect(); _profilePicker.Focus();
+            _manualDisconnect = true; Disconnect();
+#if TJRA_STANDALONE_PREVIEW
+            _quickConnect.Focus();
+#else
+            _showProfiles=true;UpdateProfileControls();_profilePicker.Focus();
+#endif
         });
+        session.DropDownItems.Add("Connect saved TLS profile",null,async (_,_)=>{if(_connect.Enabled)await ConnectAsync();});
+        session.DropDownItems.Add("Disconnect / cancel",null,(_,_)=>{if(_disconnect.Enabled){_manualDisconnect=true;Disconnect();}});
+        session.DropDownItems.Add("Reconnect",null,async (_,_)=>{if(_reconnect.Enabled)await ReconnectFromUiAsync();});
+        session.DropDownItems.Add("Connection options...",null,async (_,_)=>await ConfigureConnectionOptionsAsync());
+        var profiles=new ToolStripMenuItem("Saved TLS profiles");
+        profiles.DropDownItems.Add("Show profile controls",null,(_,_)=>{_showProfiles=true;toolbar.Visible=true;UpdateProfileControls();});
+        profiles.DropDownItems.Add("Add certificate server...",null,(_,_)=>{if(_addProfile.Enabled)AddServerProfile();});
+        profiles.DropDownItems.Add("Add password server...",null,(_,_)=>{if(_addPassword.Enabled)AddPasswordServerProfile();});
+        profiles.DropDownItems.Add("Edit...",null,(_,_)=>{if(_editProfile.Enabled)EditServerProfile();});
+        profiles.DropDownItems.Add("Remove...",null,(_,_)=>{if(_removeProfile.Enabled)RemoveServerProfile();});
+        profiles.DropDownItems.Add("Identity...",null,(_,_)=>{if(_detailsProfile.Enabled&&SelectedProfile is { } p)LabViewerProfileDialogs.ShowIdentity(this,p);});
+        profiles.DropDownItems.Add("Refresh",null,(_,_)=>{if(_refreshProfile.Enabled)ReloadProfiles();});
+        session.DropDownItems.Add(profiles);
+        session.DropDownOpening+=(_,_)=>{
+            bool busy=_connecting||_connected||_tcp is not null;
+            profiles.Enabled=!busy;
+        };
         var view = new ToolStripMenuItem("&View");
         var toolbarItem = new ToolStripMenuItem("Show &toolbar") {
             Checked = true, CheckOnClick = true, ShortcutKeys = Keys.F8
         };
         toolbarItem.CheckedChanged += (_, _) => toolbar.Visible = toolbarItem.Checked;
+        toolbar.VisibleChanged+=(_,_)=>{if(Visible && toolbarItem.Checked!=toolbar.Visible)toolbarItem.Checked=toolbar.Visible;};
         view.DropDownItems.Add(toolbarItem);
         view.DropDownItems.Add("&Fit to window", null, (_, _) => _displayMode.SelectedIndex = 0);
         view.DropDownItems.Add("&Actual size (100%)", null, (_, _) => _displayMode.SelectedIndex = 7);
         view.DropDownItems.Add("&Full screen", null, (_, _) => SetFullScreen(!_fullScreen));
-        view.DropDownItems.Add("&Pause / Resume", null, async (_, _) => await ToggleDisplayPauseAsync());
+        view.DropDownItems.Add("&Pause / Resume", null, async (_, _) => { if(_connected)await ToggleDisplayPauseAsync(); });
+        view.DropDownItems.Add("Save snapshot...",null,(_,_)=>{if(_connected)SaveSnapshot();});
+        view.DropDownItems.Add("Connection details",null,(_,_)=>{_showDetails=!_showDetails;_detailsButton.Text=_showDetails?"Hide details":"Connection details";MeasureChromeRequest();});
         var keyMenu = new ToolStripMenuItem("Send &keys");
         keyMenu.DropDownItems.Add("Ctrl+Esc (Start)", null, async (_, _) =>
             await SendShortcutAsync((ushort)Keys.ControlKey, (ushort)Keys.Escape));
@@ -651,6 +735,8 @@ internal sealed class LabViewerForm : Form
         _fullScreen = enabled;
         if (enabled)
         {
+            _previousWindowState=WindowState;
+            _previousBounds=WindowState==FormWindowState.Normal?Bounds:RestoreBounds;
             WindowState = FormWindowState.Normal;
             FormBorderStyle = FormBorderStyle.None;
             WindowState = FormWindowState.Maximized;
@@ -659,6 +745,8 @@ internal sealed class LabViewerForm : Form
         {
             FormBorderStyle = FormBorderStyle.Sizable;
             WindowState = FormWindowState.Normal;
+            if(_previousBounds.Width>0 && _previousBounds.Height>0)Bounds=_previousBounds;
+            if(_previousWindowState==FormWindowState.Maximized)WindowState=FormWindowState.Maximized;
         }
         _fullScreenButton.Text = enabled ? "Exit full screen (Esc)" : "Full screen";
     }
@@ -875,6 +963,29 @@ private LabViewerProfile? SelectedProfile =>
     private void UpdateProfileControls()
     {
         bool busy = _connecting || _connected || _tcp is not null;
+        _connectActions.Visible=!_connected && !_connecting;
+        _profileActions.Visible=!busy && _showProfiles;
+        _profilesButton.Text=_showProfiles?"Hide TLS profiles":"Saved TLS profiles...";
+        // Cancellation remains visible throughout every connection phase.
+        _sessionActions.Visible=true;
+        _disconnect.Visible=busy || _reconnectTimer.Enabled;
+        _reconnect.Visible=_connected || (!busy && (_idSession || SelectedProfile is not null));
+        _transferFiles.Visible=_connected;
+        _connectionInfo.Visible=_connected || _lastSessionDiagnostics.Length>0;
+        _fullScreenButton.Visible=_connected;
+        _displayMode.Visible=_connected;
+        _pauseDisplay.Visible=_connected;
+        _refreshScreen.Visible=_connected;
+        _detailsButton.Visible=_connected;
+        _sessionIdentity.Text=_connected ? "Server: "+(_activeProfile?.Name??"") : "";
+        _sessionRole.Text=_connected ? (_displayPaused?"Display paused":CanControl?"Controller":"View only") : "";
+        _sessionRoute.Text=_connected?_connectionRoute+" | "+_desktopWidth+" x "+_desktopHeight:"";
+        if(!_connected)
+        {
+            _linkHealth.Text=_connecting?"Connecting...":_reconnectTimer.Enabled?"Reconnect scheduled":"Disconnected";
+            _linkHealth.ForeColor=_connecting||_reconnectTimer.Enabled?DesktopUi.Warning:DesktopUi.Muted;
+        }
+        _sessionSummary.Visible=busy||_reconnectTimer.Enabled||_lastSessionDiagnostics.Length>0;
         _profilePicker.Enabled = !busy;
         _addProfile.Enabled = !busy;
         _addPassword.Enabled = !busy;
@@ -907,6 +1018,7 @@ private LabViewerProfile? SelectedProfile =>
         _snapshot.Enabled = _connected && _picture.Image is not null;
         _sendTaskManager.Enabled = CanControl;
         UpdateModifierMenus();
+        MeasureChromeRequest();
     }
 
     private void AddServerProfile()
@@ -1664,6 +1776,7 @@ private LabViewerProfile? SelectedProfile =>
             Width = 680, Height = 340, MinimumSize=new Size(550,300),
             StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi,
             AutoScaleDimensions = new SizeF(96,96), MinimizeBox = false, MaximizeBox = false };
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         var content = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
             WrapContents = false, Padding = new Padding(15), AutoScroll = true };
         var status = new Label { AutoSize = true, MaximumSize = new Size(590, 0),
@@ -1679,6 +1792,8 @@ private LabViewerProfile? SelectedProfile =>
             Text="Saved passwords can be used by anyone signed into this Windows account."};
         var submit = new Button { Text = "Authenticate", AutoSize = true, Visible = passwordAvailable };
         var cancel = new Button { Text = "Cancel", AutoSize = true };
+        DesktopUi.Action(submit,true);DesktopUi.Action(cancel);
+        DesktopUi.Wrap(status,content,55);DesktopUi.Wrap(note,content,55);
         content.Controls.Add(status);content.Controls.Add(input);content.Controls.Add(remember);
         content.Controls.Add(note);content.Controls.Add(submit);content.Controls.Add(cancel);
         dialog.Controls.Add(content);
@@ -1893,8 +2008,8 @@ private LabViewerProfile? SelectedProfile =>
                     if (!IsDisposed && ReferenceEquals(_tls,stream) && ReferenceEquals(_health,health))
                     {
                         _linkHealth.Text = health.State + (health.RttMs >= 0 ? " / RTT " + health.RttMs + " ms" : "");
-                        _linkHealth.ForeColor = health.State == "Delayed" ? Color.DarkOrange :
-                            health.State == "Checking" ? SystemColors.ControlText : Color.DarkGreen;
+                        _linkHealth.ForeColor = health.State == "Delayed" ? DesktopUi.Warning :
+                            health.State == "Checking" ? DesktopUi.Muted : DesktopUi.Good;
                     }
                 }
                 finally { health.UiDone(); }

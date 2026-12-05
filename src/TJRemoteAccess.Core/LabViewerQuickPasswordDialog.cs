@@ -5,6 +5,7 @@
 // confirmed first-use Server SHA-256 identity.
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -21,6 +22,8 @@ internal static class LabViewerQuickPasswordDialog
             Font = new Font("Segoe UI", 10f), StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false, MaximizeBox = false
         };
+        DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
+        dialog.ClientSize=new Size(720,400);
         var table = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(16),
             ColumnCount = 2, RowCount = 7, AutoScroll = true
@@ -28,7 +31,7 @@ internal static class LabViewerQuickPasswordDialog
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (int i = 0; i < 4; i++) table.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var target = new TextBox { Text = defaultTarget ?? "", Dock = DockStyle.Fill,
@@ -41,8 +44,10 @@ internal static class LabViewerQuickPasswordDialog
         var portLabel = new Label { Text = "Password TLS port", AutoSize = true, Anchor = AnchorStyles.Left };
         var passwordLabel = new Label { Text = "Password", AutoSize = true, Anchor = AnchorStyles.Left };
         var hintLabel = new Label { Text = "Internal IPv4", AutoSize = true, Anchor = AnchorStyles.Left };
-        var info = new Label { Dock = DockStyle.Fill, AutoEllipsis = true };
-        var error = new Label { AutoSize = true, ForeColor = Color.DarkRed, MaximumSize = new Size(580,0) };
+        var info = new Label { Dock = DockStyle.Fill, AutoSize=true,ForeColor=DesktopUi.Muted };
+        DesktopUi.Wrap(info,table,44);
+        var error = new Label { AutoSize = true, ForeColor = DesktopUi.Error };
+        DesktopUi.Wrap(error,table,44);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true,
             FlowDirection = FlowDirection.RightToLeft };
         var connect = new Button { Text = "Connect", AutoSize = true };
@@ -105,6 +110,7 @@ internal static class LabViewerQuickPasswordDialog
         table.Controls.Add(passwordLabel, 0, 3); table.Controls.Add(password, 1, 3);
         table.Controls.Add(info, 0, 4); table.SetColumnSpan(info, 2);
         table.Controls.Add(error, 0, 5); table.SetColumnSpan(error, 2);
+        DesktopUi.Action(connect,true);DesktopUi.Action(cancel);DesktopUi.Action(advanced);
         buttons.Controls.Add(connect); buttons.Controls.Add(cancel); buttons.Controls.Add(advanced);
         table.Controls.Add(buttons, 0, 6); table.SetColumnSpan(buttons, 2);
         target.TextChanged += (_, _) => RefreshMode();

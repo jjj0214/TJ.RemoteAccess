@@ -2,6 +2,7 @@
 // On-device UI: configure optional TLS-protected password authentication.
 using System.Drawing;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 
 namespace TJ.RemoteAccess.Lab;
 
@@ -13,23 +14,21 @@ internal static class LabPasswordAccessDialog
     {
         using var form = new Form {
             Text = idOnly ? "ID password (encrypted TLS)" : "IP password access (TLS required, separate port)",
-            Width = 750, Height = 460, MinimumSize = new Size(640, 410),
+            Width = 800, Height = 510, MinimumSize = new Size(640, 410),
             AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F,96F),
             StartPosition = FormStartPosition.CenterParent,
-            FormBorderStyle = FormBorderStyle.FixedDialog,
+            FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false, MinimizeBox = false
         };
+        DesktopUi.FormStyle(form);DesktopUi.FitWorkArea(form);
         var settingsNow = access.Current();
         var layout = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(13),
-            ColumnCount = 2, RowCount = 7
+            ColumnCount = 2, RowCount = 7,AutoScroll=true
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 4; i++) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
+        for (int i = 0; i < 7; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var password = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 128 };
         var again = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 128 };
         var controller = new CheckBox {
@@ -47,7 +46,7 @@ internal static class LabPasswordAccessDialog
         Row("Password privileges", controller, 3);
         Row("Server TLS pin", pinBox, 4);
         var info = new Label {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Fill,AutoSize=true,ForeColor=DesktopUi.Muted,Padding=new Padding(3,8,3,10),
 #if TJRA_STANDALONE_PREVIEW
             Text = idOnly ? "Set 6..128 printable characters. ID connections require this password without local approval.\n" +
                    "Disable password to require local approval instead. This does not enable the separate IP password port.\n" +
@@ -61,14 +60,16 @@ internal static class LabPasswordAccessDialog
                    "No password is stored in the Viewer; no raw/unencrypted password listener exists."
 #endif
         };
+        DesktopUi.Wrap(info,layout,40);
         layout.Controls.Add(info, 0, 5);
         layout.SetColumnSpan(info, 2);
         var buttons = new FlowLayoutPanel {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft,AutoSize=true,WrapContents=true
         };
         void ActionButton(string label, Action action)
         {
             var button = new Button { Text = label, AutoSize = true };
+            DesktopUi.Action(button,label=="Set / change password");
             button.Click += (_, _) => action();
             buttons.Controls.Add(button);
         }
@@ -143,6 +144,8 @@ internal static class LabPasswordAccessDialog
         {
             layout.Controls.Add(new Label { Text = label, AutoSize = true,
                 Anchor = AnchorStyles.Left }, 0, row);
+            ctrl.Margin=new Padding(4,6,4,6);
+            ctrl.MinimumSize=new Size(0,DesktopUi.Px(layout,30));
             layout.Controls.Add(ctrl, 1, row);
         }
     }

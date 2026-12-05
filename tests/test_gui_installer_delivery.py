@@ -16,7 +16,7 @@ class GuiPreviewInstallerDelivery(unittest.TestCase):
         project = (SRC / "TJ.RemoteAccess.Installer.csproj").read_text(encoding="utf-8-sig")
         sln = (ROOT / "TJ.RemoteAccess.sln").read_text(encoding="utf-8-sig")
         for token in ("<UseWindowsForms>true</UseWindowsForms>", "WinExe",
-                      "0.5.13-preview", "SelfContained", "PublishSingleFile",
+                      "0.5.14-preview", "SelfContained", "PublishSingleFile",
                       "PreviewInstallerCore.cs", "PreviewInstallerForm.cs"):
             self.assertIn(token, project)
         self.assertIn("TJ.RemoteAccess.Installer.csproj", sln)
@@ -54,14 +54,14 @@ class GuiPreviewInstallerDelivery(unittest.TestCase):
             encoding="utf-8-sig")
         workflow = (ROOT / ".github/workflows/preview-installer.yml").read_text(
             encoding="utf-8-sig")
-        for token in ("0.5.13-preview", "self-contained true", "PublishSingleFile=true",
+        for token in ("0.5.14-preview", "self-contained true", "PublishSingleFile=true",
                       "IncludeNativeLibrariesForSelfExtract=true",
                       "Get-TJRemoteAccessFileSha256", ".sha256", "Build-TJRemoteAccess-Preview-OfflinePackage",
                       "LICENSE", "source"):
             if token == "source": continue
             self.assertIn(token, script)
         for token in ("windows-latest", "actions/upload-artifact@v4",
-                      "TJ.RemoteAccess-0.5.13-preview-GUI-Installer-win-x64",
+                      "TJ.RemoteAccess-0.5.14-preview-GUI-Installer-win-x64",
                       "Build-TJRemoteAccess-Preview-GuiPackage.ps1", "dotnet test"):
             self.assertIn(token, workflow)
         self.assertNotIn("release create", workflow)

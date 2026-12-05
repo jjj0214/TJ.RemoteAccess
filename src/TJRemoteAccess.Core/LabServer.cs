@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
+using TJ.RemoteAccess.UI;
 using Microsoft.Win32;
 
 namespace TJ.RemoteAccess.Lab;
@@ -117,17 +118,27 @@ internal sealed class LabServerForm : Form
     private readonly LabPasswordAttemptLimiter _passwordLimiter = new();
     private readonly LabAuditWriter _audit = new();
     private readonly RichTextBox _events = new() { ReadOnly = true, Dock = DockStyle.Fill };
+    private readonly Label _runningBadge=DesktopUi.Heading("Stopped",true);
+    private readonly Label _viewersBadge=DesktopUi.Heading("Viewers 0 / 3");
+    private readonly Label _controllerBadge=DesktopUi.Heading("Controller: none");
+    private readonly Label _listenBadge=DesktopUi.Heading("");
+    private readonly CheckBox _followLog=new(){Text="Follow latest",Checked=true,AutoSize=true};
+#if TJRA_STANDALONE_PREVIEW
+    private readonly TextBox _serverIdField=new(){ReadOnly=true,Width=330};
+    private readonly Label _authBadge=DesktopUi.Heading("ID password: not checked");
+    private readonly Button _idPasswordButton=new(){Text="ID password...",AutoSize=true};
+#endif
     private readonly Label _summary = new() {
         AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(12)
     };
-    private readonly Button _start = new() { Text = "Start (interactive session)" };
+    private readonly Button _start = new() { Text = "Start Server" };
     private readonly Button _stopButton = new() { Text = "Stop", Enabled = false };
     private readonly Button _clientsButton = new() { Text = "Access & transfers", AutoSize = true };
 #if TJRA_STANDALONE_PREVIEW
     private readonly Button _idAccessButton = new() { Text = "Server ID...", AutoSize = true };
     private readonly Button _copyServerId = new() { Text = "Copy ID", AutoSize = true };
     private readonly Button _copyDiagnostics = new() { Text = "Copy diagnostics", AutoSize = true };
-    private readonly Button _passwordButton = new() { Text = "Password access...", AutoSize = true };
+    private readonly Button _passwordButton = new() { Text = "IP password...", AutoSize = true };
     private string _directoryState = "Stopped";
     private string _p2pState = "Stopped";
     private string _lanDiscoveryState = "Stopped";
@@ -171,32 +182,53 @@ internal sealed class LabServerForm : Form
 #else
         Text = "TJ.RemoteAccess Lab Server - TEST ONLY";
 #endif
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96F, 96F);
-        MinimumSize = new Size(660, 330);
-        Width = 930;
-        Height = 520;
-        var controls = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true };
+        DesktopUi.FormStyle(this);
+        DesktopUi.FitWorkArea(this);
+        MinimumSize = new Size(700, 450);
+        Width = 980;
+        Height = 650;
+        StartPosition=FormStartPosition.CenterScreen;
+        var controls=DesktopUi.Actions();
+        var state=DesktopUi.Actions();
+        state.BackColor=DesktopUi.Panel;
+        state.Controls.AddRange(new Control[]{_runningBadge,_viewersBadge,_controllerBadge,_listenBadge});
+        var identity=DesktopUi.Actions();
+#if TJRA_STANDALONE_PREVIEW
+        _serverIdField.Text=LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert)));
+        _serverIdField.AccessibleName="Server ID";
+        identity.Controls.Add(DesktopUi.Heading("Server ID"));
+        identity.Controls.Add(_serverIdField);
+        identity.Controls.Add(_copyServerId);
+        identity.Controls.Add(_authBadge);
+#endif
+        var settingsRow=DesktopUi.Actions();
+        settingsRow.Controls.Add(DesktopUi.Heading("Access settings"));
         _start.AutoSize = true;
         _stopButton.AutoSize = true;
         controls.Controls.Add(_start);
         controls.Controls.Add(_stopButton);
-        controls.Controls.Add(_clientsButton);
+        settingsRow.Controls.Add(_clientsButton);
 #if TJRA_STANDALONE_PREVIEW
-        controls.Controls.Add(_idAccessButton);
-        controls.Controls.Add(_copyServerId);
-        controls.Controls.Add(_copyDiagnostics);
-        controls.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
+        settingsRow.Controls.Add(_idAccessButton);
+        settingsRow.Controls.Add(_idPasswordButton);
+        settingsRow.Controls.Add(_passwordButton);
+        settingsRow.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
+        _idPasswordButton.Click+=(_,_)=>{
+            try{ShowIdPasswordAccess(this);RefreshAuthenticationBadge();}
+            catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+            {MessageBox.Show(this,e.Message,"ID password",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+        };
         _copyDiagnostics.Click += (_, _) => LabIdDialogs.CopyText(this,
             "TJ.RemoteAccess Server v" + LabWire.RunningVersion + " diagnostics (review before sharing)" + Environment.NewLine +
             _summary.Text + Environment.NewLine + _events.Text);
-        controls.Controls.Add(_passwordButton);
+        // IP password remains independent from ID admission.
         _copyServerId.Click += (_, _) =>
             LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))));
         _passwordButton.Click += (_, _) => ShowPasswordAccess();
         _idAccessButton.Click += (_, _) => {
             try {
                 LabIdDialogs.ConfigureServer(this, _serverCert, IdPasswordStatus, ShowIdPasswordAccess);
+                RefreshAuthenticationBadge();
                 Log("ID access settings checked. Stop/start Server to apply changes.");
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or
@@ -204,22 +236,45 @@ internal sealed class LabServerForm : Form
             { MessageBox.Show(this, ex.Message, "ID access settings", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         };
 #endif
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        controls.AutoSize = true;
-        controls.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        _summary.Dock = DockStyle.Fill;
+        var logs=DesktopUi.Actions();
+        logs.Controls.Add(DesktopUi.Heading("Activity & diagnostics"));
+        logs.Controls.Add(_followLog);
+#if TJRA_STANDALONE_PREVIEW
+        logs.Controls.Add(_copyDiagnostics);
+#endif
+        var selectLog=new Button{Text="Select log",AutoSize=true};
+        selectLog.Click+=(_,_)=>{_followLog.Checked=false;_events.Focus();_events.SelectAll();};
+        logs.Controls.Add(selectLog);
+        var layout = new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1,RowCount=7,Padding=new Padding(10),AutoScroll=true };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        for(int i=0;i<6;i++)layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        _summary.Dock=DockStyle.Fill;
+        _summary.Padding=new Padding(8);
+        _summary.BackColor=DesktopUi.Panel;
+        _summary.ForeColor=DesktopUi.Muted;
+        DesktopUi.Log(_events);
+        _events.MinimumSize=new Size(0,105);
+        foreach(var bar in new[]{controls,identity,settingsRow,logs})
+            foreach(Button button in bar.Controls.OfType<Button>())DesktopUi.Action(button,button==_start);
         Controls.Add(layout);
-        layout.Controls.Add(controls, 0, 0);
-        layout.Controls.Add(_summary, 0, 1);
-        layout.Controls.Add(_events, 0, 2);
-        layout.SizeChanged += (_, _) => {
-            controls.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - 8), 0);
-            _summary.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - 8), 0);
+        layout.Controls.Add(state,0,0);
+        layout.Controls.Add(controls,0,1);
+        layout.Controls.Add(identity,0,2);
+        layout.Controls.Add(settingsRow,0,3);
+        layout.Controls.Add(_summary,0,4);
+        layout.Controls.Add(logs,0,5);
+        layout.Controls.Add(_events,0,6);
+        layout.SizeChanged+=(_,_)=>{
+            int width=Math.Max(1,layout.ClientSize.Width-layout.Padding.Horizontal-SystemInformation.VerticalScrollBarWidth-6);
+            foreach(var row in new[]{state,controls,identity,settingsRow,logs})
+                if(row.MaximumSize.Width!=width)row.MaximumSize=new Size(width,0);
+            if(_summary.MaximumSize.Width!=width)_summary.MaximumSize=new Size(width,0);
         };
+#if TJRA_STANDALONE_PREVIEW
+        RefreshAuthenticationBadge();
+#endif
+
         _start.Click += (_, _) => StartServer();
         _stopButton.Click += (_, _) => StopServer();
         _clientsButton.Click += (_, _) => ShowClientAccess();
@@ -355,6 +410,21 @@ internal sealed class LabServerForm : Form
     }
 
 #if TJRA_STANDALONE_PREVIEW
+    private void RefreshAuthenticationBadge()
+    {
+        try
+        {
+            var policy=_idPasswordAccess.Current();
+            _authBadge.Text=policy.Enabled?"ID password required / "+(policy.CanControl?"Control":"View only"):"ID approval required";
+            _authBadge.ForeColor=policy.Enabled?DesktopUi.Good:DesktopUi.Muted;
+        }
+        catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            _authBadge.Text="ID policy invalid / admission blocked";
+            _authBadge.ForeColor=DesktopUi.Error;
+        }
+    }
+
     private string IdPasswordStatus()
     {
         var policy=_idPasswordAccess.Current();
@@ -474,6 +544,12 @@ internal sealed class LabServerForm : Form
     {
         lock (_guard)
         {
+            bool listening=_running && _listener is not null;
+            _runningBadge.Text=listening?"Server running":"Server stopped";
+            _runningBadge.ForeColor=listening?DesktopUi.Good:DesktopUi.Muted;
+            _viewersBadge.Text="Viewers "+_sessions.Count+" / 3";
+            _controllerBadge.Text="Controller: "+(_controller is null?"none":"active");
+            _listenBadge.Text=_address+":"+_settings.Port;
             _summary.Text = $"Bind {_address}:{_settings.Port}  |  " +
                 $"Viewers {_sessions.Count}/3  |  " +
                 $"Controller {(_controller is null ? "none" : "1")}  |  " +
@@ -510,10 +586,16 @@ internal sealed class LabServerForm : Form
     private void LogUi(string value,DateTime timestamp)
     {
         if (IsDisposed) return;
+        int selection=_events.SelectionStart, length=_events.SelectionLength;
         _events.AppendText($"[{timestamp:HH:mm:ss}] {value}{Environment.NewLine}");
         if (_events.TextLength > 45000)
+        {
+            int removed=_events.TextLength-25000;
             _events.Text = _events.Text[^25000..];
-        _events.ScrollToCaret();
+            selection=Math.Max(0,selection-removed);
+        }
+        if(_followLog.Checked)_events.ScrollToCaret();
+        else _events.Select(Math.Min(selection,_events.TextLength),Math.Min(length,Math.Max(0,_events.TextLength-selection)));
         UpdateSummary();
     }
 
