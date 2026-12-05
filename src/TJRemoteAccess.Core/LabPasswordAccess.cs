@@ -26,14 +26,28 @@ internal sealed class LabPasswordAccess
     internal const int MaxPasswordCharacters = 128;
     internal const int MaxPasswordBytes = 256;
     private readonly string _directory;
+    private readonly bool _idOnly;
     private readonly object _cacheGuard = new();
     private LabPasswordSettings? _cached;
     private DateTime _lastReadUtc;
-    internal string SettingsFile => Path.Combine(_directory, "server-password.json");
-    private string LockFile => Path.Combine(_directory, "server-password.lock");
+    internal string SettingsFile => Path.Combine(_directory, _idOnly ? "server-id-password.json" : "server-password.json");
+    private string LockFile => Path.Combine(_directory, _idOnly ? "server-id-password.lock" : "server-password.lock");
 
-    internal LabPasswordAccess(string? directory = null) =>
+    internal LabPasswordAccess(string? directory = null, bool idOnly = false)
+    {
         _directory = directory ?? LabCertificates.ConfigDirectory;
+        _idOnly = idOnly;
+    }
+
+    // The old ID/password-TLS policy was shared. Snapshot it once, without
+    // plaintext or opening another listener. Later changes are independent.
+    internal static LabPasswordAccess CreateIdPolicy(LabPasswordAccess legacy)
+    {
+        var policy = new LabPasswordAccess(legacy._directory, idOnly: true);
+        if (!File.Exists(policy.SettingsFile))
+            policy.Write(legacy.Current(), onlyIfMissing: true);
+        return policy;
+    }
 
     internal LabPasswordSettings Current()
     {
@@ -54,6 +68,8 @@ internal sealed class LabPasswordAccess
                     _cached = null;
                 }
             }
+            if (_idOnly && _cached is null)
+                throw new InvalidDataException("ID password policy is missing or invalid; ID admission is denied.");
             return _cached is null ? new LabPasswordSettings() : Copy(_cached);
         }
     }
@@ -150,13 +166,14 @@ internal sealed class LabPasswordAccess
         return settings;
     }
 
-    private void Write(LabPasswordSettings settings)
+    private void Write(LabPasswordSettings settings, bool onlyIfMissing = false)
     {
         Validate(settings);
         Directory.CreateDirectory(_directory);
         string temp = SettingsFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
         using (var fileLock = Lock())
         {
+            if (onlyIfMissing && File.Exists(SettingsFile)) return;
             try
             {
                 using (var stream = new FileStream(temp, FileMode.CreateNew,

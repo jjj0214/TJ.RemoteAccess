@@ -135,7 +135,7 @@ internal static class LabViewerPasswordDialogs
             Location = new Point(16, 57)
         };
         var prompt = new Label {
-            Text = "Enter the Server password (not saved; verified inside pinned TLS).",
+            Text = "Enter the Server password (sent only after pinned TLS verification).",
             Location = new Point(16, 17), AutoSize = true
         };
         var connect = new Button {

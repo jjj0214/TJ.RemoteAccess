@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.12-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.13-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -29,7 +29,8 @@ for concrete implementation blockers. The static audit never approves deployment
   the probe, requires explicit verification against the real Server PC,
   then opens a SECOND exact-pinned TLS channel to authenticate. Only a
   successful Server Welcome remembers the endpoint's public SHA pin.
-  Changed identities fail closed; passwords are never persisted in Viewer.
+  Changed identities fail closed; 0.5.13 supports optional DPAPI-protected passwords
+  in Recent servers (never in plaintext or ordinary Viewer profiles).
   The original certificate/pinned TLS mode and 3-Viewer/1-Controller policy
   remain intact. Server tray > Password access is opt-in and ViewOnly by
   default. Guide: `docs/QUICK_PASSWORD_ACCESS_0_5_2_20261116_KO.md`.
@@ -48,7 +49,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.12-preview compact offline installer:**
+- **0.5.13-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -63,8 +64,8 @@ for concrete implementation blockers. The static audit never approves deployment
   Instructions: docs/COMPACT_INSTALLER_0_5_4_20261116_KO.md.
   For ID access, install the Compact package on both PCs. An existing verified
   0.5.6 HTTPS Directory remains compatible; no Directory upgrade is required for LAN access. Server ID requests use
-  an identity-bound TLS channel: local approval OR the configured password
-  (minimum six characters). Explicit denial is terminal; no desktop, input
+  an identity-bound TLS channel: from 0.5.13 the independently configured ID password
+  (minimum six characters) is required if set, otherwise local approval is required. Explicit denial is terminal; no desktop, input
   or file access before authorization. Direct UDP only, no TURN/relay.
   Public IPv4 candidate restrictions remain in force. 0.5.7 adds an opt-in
   same-subnet LAN approval listener: Directory pin, signed discovery reply,
@@ -83,13 +84,19 @@ for concrete implementation blockers. The static audit never approves deployment
   0.5.12 adds opt-in Directory registration status, editable recent-server routes,
   and provenance-verified assisted updates for Server/Viewer and Manager.
   See docs/PRESENCE_UPDATE_0_5_12_KO.md.
-- Directory Manager **0.5.10-preview**: Windows x64 .NET 10 LTS single EXE
+  0.5.13 adds independent ID password settings and opt-in saved passwords bound to
+  the full TLS identity and Windows user. See docs/ID_PASSWORD_SAVED_0_5_13_KO.md.
+- Directory Manager **0.5.11-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key
   path preferences, revision comparison, verified GitHub Actions artifacts,
   reviewed update/rollback and local operation history. See
   docs/DIRECTORY_MANAGER_0_5_9_KO.md and the Directory Manager workflow.
-  Existing Directory 0.5.7 and Manager 0.5.10 remain compatible with Server/Viewer 0.5.12; live LAN acceptance is separate.
+  0.5.11 adds explicitly approved local app update/restart, separate retained copies,
+  verification before each version switch, and a ready/commit/abort startup handoff.
+  No remote Directory mutation or overwrite of the original Manager.
+  See docs/DIRECTORY_MANAGER_APP_UPDATE_0_5_11_KO.md.
+  Existing Directory 0.5.7 remains compatible with Manager 0.5.11 and Server/Viewer 0.5.13; live LAN acceptance is separate.
   0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
   enrollment state, Server registration/Binding diagnostics and a compact
   ID-only Viewer dialog. Existing static pins and consent/password remain.

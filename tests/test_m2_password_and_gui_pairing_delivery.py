@@ -36,7 +36,9 @@ class LabPasswordAndGuiDeliveryTests(unittest.TestCase):
             "_passwordLimiter.MayAttempt(peerIp)",
             "_passwordLimiter.Failed(peerIp)",
             "_passwordAccess.TryAuthenticate",
-            "_passwordAccess.IsSessionAuthorized",
+            "sessionPasswords.IsSessionAuthorized",
+            "if (interactiveMode) sessionPasswords = _idPasswordAccess;",
+            "passwordRequired: requirePassword",
             "_sessions.Count >= 3",
             "SslProtocols.Tls12 | SslProtocols.Tls13",
             "LabMessage.PasswordLogin"

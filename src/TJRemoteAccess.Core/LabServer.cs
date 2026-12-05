@@ -111,6 +111,9 @@ internal sealed class LabServerForm : Form
     private readonly X509Certificate2 _serverCert;
     private readonly LabServerClientRoster _clientRoster;
     private readonly LabPasswordAccess _passwordAccess = new();
+#if TJRA_STANDALONE_PREVIEW
+    private readonly LabPasswordAccess _idPasswordAccess;
+#endif
     private readonly LabPasswordAttemptLimiter _passwordLimiter = new();
     private readonly LabAuditWriter _audit = new();
     private readonly RichTextBox _events = new() { ReadOnly = true, Dock = DockStyle.Fill };
@@ -155,6 +158,9 @@ internal sealed class LabServerForm : Form
                            bool autoStart = false)
     {
         _settings = settings;
+#if TJRA_STANDALONE_PREVIEW
+        _idPasswordAccess = LabPasswordAccess.CreateIdPolicy(_passwordAccess);
+#endif
         _address = address;
         _serverCert = serverCert;
         _clientRoster = new LabServerClientRoster(legacyPin: settings.AllowedClientSha256);
@@ -190,7 +196,7 @@ internal sealed class LabServerForm : Form
         _passwordButton.Click += (_, _) => ShowPasswordAccess();
         _idAccessButton.Click += (_, _) => {
             try {
-                LabIdDialogs.ConfigureServer(this, _serverCert);
+                LabIdDialogs.ConfigureServer(this, _serverCert, IdPasswordStatus, ShowIdPasswordAccess);
                 Log("ID access settings checked. Stop/start Server to apply changes.");
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or
@@ -349,6 +355,29 @@ internal sealed class LabServerForm : Form
     }
 
 #if TJRA_STANDALONE_PREVIEW
+    private string IdPasswordStatus()
+    {
+        var policy=_idPasswordAccess.Current();
+        return policy.Enabled ? "Required / " + (policy.CanControl ? "Control" : "View only") : "Not set / local approval";
+    }
+
+    private void ShowIdPasswordAccess(IWin32Window owner)
+    {
+        var previous = _idPasswordAccess.Current();
+        LabPasswordAccessDialog.Show(owner, _idPasswordAccess, _settings, _serverCert, idOnly: true);
+        var current = _idPasswordAccess.Current();
+        if (LabPasswordAccess.NeedsListenerRestart(previous, current))
+        {
+            Log(current.Enabled ? "ID password required (no local approval prompt)." : "ID password disabled; local approval required.");
+            if (_listener is not null)
+            {
+                Log("ID authentication policy changed; restarting listeners and revoking current sessions.");
+                StopServer();
+                StartServer();
+            }
+        }
+    }
+
     private void ToggleServiceSupervision()
     {
         RestoreFromTray();
@@ -563,6 +592,7 @@ internal sealed class LabServerForm : Form
             try
             {
                 var idSettings = LabIdDialogs.LoadServer();
+                Log("ID authentication: " + IdPasswordStatus());
                 bool externalP2p = idSettings.Enabled && idSettings.P2pEnabled &&
                     !IPAddress.IsLoopback(_address) && LabP2pPipe.IsAvailable;
                 _directoryState = !idSettings.Enabled ? "Disabled" : IPAddress.IsLoopback(_address) ?
@@ -919,6 +949,10 @@ internal sealed class LabServerForm : Form
         Func<string, bool>? consumeLanTicket = null)
     {
         Guid session = Guid.NewGuid();
+        LabPasswordAccess sessionPasswords = _passwordAccess;
+#if TJRA_STANDALONE_PREVIEW
+        if (interactiveMode) sessionPasswords = _idPasswordAccess;
+#endif
         bool registered = false;
         LabRole role = LabRole.ViewOnly;
         bool handshakePermit = false;
@@ -980,7 +1014,7 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
                 if (consumeLanTicket is not null && (lanPin != clientPin || !AllowInteractiveNegotiation(token)))
                     throw new AuthenticationException("LAN admission ticket or request limit rejected.");
-                if (interactiveMode) Log((consumeLanTicket is null ? "P2P" : "LAN") + " TLS authenticated; awaiting local approval or password.");
+                if (interactiveMode) Log((consumeLanTicket is null ? "P2P" : "LAN") + " TLS authenticated; applying ID authentication policy.");
 #endif
                 string passwordVerifier = "";
                 bool mayControl;
@@ -989,16 +1023,17 @@ internal sealed class LabServerForm : Form
                 if (interactiveMode)
                 {
 #if TJRA_STANDALONE_PREVIEW
+                    bool requirePassword = sessionPasswords.Current().Enabled;
                     var admission = await LabInteractiveAuth.AuthenticateServerAsync(tls,
-                        _passwordAccess.Current().Enabled && _passwordLimiter.MayAttempt(rateKey),
+                        requirePassword && _passwordLimiter.MayAttempt(rateKey),
                         (decision, ct) => PromptInteractive(clientPin, decision, ct), candidate => {
                             if (!_passwordLimiter.MayAttempt(rateKey)) return null;
-                            if (!_passwordAccess.TryAuthenticate(candidate, out var access))
-                            { _passwordLimiter.Failed(rateKey); Log("External password rejected."); return null; }
+                            if (!sessionPasswords.TryAuthenticate(candidate, out var access))
+                            { _passwordLimiter.Failed(rateKey); Log("ID password rejected."); return null; }
                             _passwordLimiter.Succeeded(rateKey);
                             return new LabInteractiveGrant(access.CanControl ? LabRole.Controller : LabRole.ViewOnly,
                                 access.VerifierBase64);
-                        }, token);
+                        }, token, passwordRequired: requirePassword);
                     authenticatedHello = admission.Hello;
                     approvedSession = admission.Grant.PasswordVerifier is null;
                     passwordMode = !approvedSession;
@@ -1029,6 +1064,7 @@ internal sealed class LabServerForm : Form
                         _passwordLimiter.Failed(peerIp);
                         throw new AuthenticationException("Password login rejected.");
                     }
+                    finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(login.Payload); }
                     if (!_passwordAccess.TryAuthenticate(entered, out var access))
                     {
                         _passwordLimiter.Failed(peerIp);
@@ -1056,11 +1092,13 @@ internal sealed class LabServerForm : Form
                     throw new InvalidDataException("Unsupported viewer protocol.");
                 bool requestedViewOnly = hello.Payload.Length == 2;
 
+                if (approvedSession && sessionPasswords.Current().Enabled)
+                    throw new AuthenticationException("ID password policy changed; reconnect.");
                 if (passwordMode)
                 {
-                    if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, false))
+                    if (!sessionPasswords.IsSessionAuthorized(passwordVerifier, false))
                         throw new AuthenticationException("Password access was revoked.");
-                    mayControl = _passwordAccess.Current().CanControl;
+                    mayControl = sessionPasswords.Current().CanControl;
                 }
                 else if (!approvedSession)
                 {
@@ -1150,7 +1188,7 @@ internal sealed class LabServerForm : Form
                     }, shareStore, sharePolicy);
                 transfers.SetRemoteFiles(fileBrowser);
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
-                                         passwordMode, passwordVerifier, role, token, approvedSession);
+                                         passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords);
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
@@ -1172,9 +1210,11 @@ internal sealed class LabServerForm : Form
                         var packet = await LabWire.ReadSessionAsync(tls, token, LabFileTransfer.MaxPacketBytes);
                         health.Received();
                         stage = "handle " + packet.Type;
+                        if (approvedSession && sessionPasswords.Current().Enabled)
+                            throw new AuthenticationException("ID password policy changed; reconnect.");
                         if (passwordMode)
                         {
-                            if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
+                            if (!sessionPasswords.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
                                 throw new AuthenticationException("Password access revoked or downgraded.");
                         }
                         else if (!approvedSession)
@@ -1365,14 +1405,16 @@ internal sealed class LabServerForm : Form
                                    LabSharedFrameStore frames,
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
-                                    LabRole role, CancellationToken token, bool approvedSession = false)
+                                    LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords)
     {
         long lastSequence = 0;
         while (!token.IsCancellationRequested)
         {
+            if (approvedSession && sessionPasswords.Current().Enabled)
+                throw new AuthenticationException("ID password policy changed; reconnect.");
             if (passwordMode)
             {
-                if (!_passwordAccess.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
+                if (!sessionPasswords.IsSessionAuthorized(passwordVerifier, role == LabRole.Controller))
                     throw new AuthenticationException("Password session disabled or reconfigured.");
             }
             else if (!approvedSession)

@@ -7,7 +7,8 @@ namespace TJ.RemoteAccess.Lab;
 internal sealed class LabRecentServersView : UserControl
 {
     private readonly LabRecentServerStore store;
-    private readonly Func<LabRecentServer, Task> connect;
+    private readonly Func<LabRecentServer, bool, Task> connect;
+    private readonly Func<LabRecentServer,bool> canSavePassword;
     private readonly CheckBox autoStatus = new() { Text = "Auto status (60s idle)", AutoSize = true, Margin = new Padding(8) };
     private readonly Button checkStatus = new() { Text = "Check status", AutoSize = true, Margin = new Padding(8) };
     private readonly System.Windows.Forms.Timer statusTimer = new() { Interval = 2000 };
@@ -22,9 +23,10 @@ internal sealed class LabRecentServersView : UserControl
         WrapContents = true, Padding = new Padding(12), BackColor = Color.FromArgb(238, 241, 245) };
     private readonly Label heading = new() { AutoSize = true, Text = "Recent servers",
         Font = new Font("Segoe UI", 13, FontStyle.Bold), Padding = new Padding(12, 8, 8, 8) };
-    internal LabRecentServersView(LabRecentServerStore store, Func<LabRecentServer, Task> connect)
+    internal LabRecentServersView(LabRecentServerStore store, Func<LabRecentServer, bool, Task> connect,
+        Func<LabRecentServer,bool> canSavePassword)
     {
-        this.store = store; this.connect = connect;
+        this.store = store; this.connect = connect; this.canSavePassword = canSavePassword;
         Dock = DockStyle.Fill;
         BackColor = Color.White;
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
@@ -88,7 +90,7 @@ internal sealed class LabRecentServersView : UserControl
     private Control CreateCard(LabRecentServer entry)
     {
         int Scale(int n) => (int)Math.Ceiling(n * DeviceDpi / 96.0);
-        var card = new TableLayoutPanel { Width = Scale(330), Height = Scale(222), ColumnCount = 1,
+        var card = new TableLayoutPanel { Width = Scale(330), Height = Scale(250), ColumnCount = 1,
             RowCount = 5, Padding = new Padding(Scale(10)), Margin = new Padding(Scale(6)),
             BackColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -102,7 +104,7 @@ internal sealed class LabRecentServersView : UserControl
         var id = new Label { Text = LabIdDirectory.DisplayId(entry.ServerId), AutoEllipsis = true,
             Dock = DockStyle.Fill, ForeColor = Color.FromArgb(70, 86, 102) };
         var meta = new Label { Text = entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") +
-            "\r\nLast route: " + entry.Route, Dock = DockStyle.Fill, AutoEllipsis = true,
+            "\r\nLast route: " + entry.Route + "\r\n" + PasswordSummary(entry), Dock = DockStyle.Fill, AutoEllipsis = true,
             ForeColor = Color.FromArgb(85, 94, 105) };
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
         var open = new Button { Text = "Connect", AutoSize = true };
@@ -113,19 +115,20 @@ internal sealed class LabRecentServersView : UserControl
             Change(() => store.SetFavorite(entry.Pin, !entry.Favorite)));
         if (entry.IsId && entry.Interactive)
             menu.Items.Add("Connection settings...", null, (_, _) => EditConnection(entry));
+        AddPasswordActions(menu,entry);
         menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
         menu.Items.Add("Remove from history", null, (_, _) => {
-            if (MessageBox.Show(this, "Remove this recent server? Saved TLS profiles and server permissions are unchanged.",
+            if (MessageBox.Show(this, "Remove this recent server and its saved password? Saved TLS profiles and server permissions are unchanged.",
                 "Remove recent server", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                 Change(() => store.Remove(entry.Pin));
         });
         card.Disposed += (_, _) => menu.Dispose();
         more.Click += (_, _) => menu.Show(more, new Point(0, more.Height));
-        open.Click += async (_, _) => await connect(entry);
-        name.DoubleClick += async (_, _) => await connect(entry);
-        card.DoubleClick += async (_, _) => await connect(entry);
-        id.DoubleClick += async (_, _) => await connect(entry);
-        meta.DoubleClick += async (_, _) => await connect(entry);
+        open.Click += async (_, _) => await connect(entry,true);
+        name.DoubleClick += async (_, _) => await connect(entry,true);
+        card.DoubleClick += async (_, _) => await connect(entry,true);
+        id.DoubleClick += async (_, _) => await connect(entry,true);
+        meta.DoubleClick += async (_, _) => await connect(entry,true);
         rename.Click += (_, _) => Rename(entry);
         buttons.Controls.Add(open); buttons.Controls.Add(rename); buttons.Controls.Add(more);
         card.Controls.Add(name, 0, 0); card.Controls.Add(id, 0, 1);
@@ -154,7 +157,7 @@ internal sealed class LabRecentServersView : UserControl
         var name = new Label { Dock = DockStyle.Fill, AutoEllipsis = true,
             Text = (entry.Favorite ? "★  " : "") + entry.DisplayName, Font = new Font("Segoe UI", 10, FontStyle.Bold) };
         var id = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = LabIdDirectory.DisplayId(entry.ServerId) };
-        var meta = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") + " / " + entry.Route };
+        var meta = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") + " / " + entry.Route + "\r\n" + PasswordSummary(entry) };
         var open = new Button { Text = "Connect", AutoSize = true, Dock = DockStyle.Fill };
         var more = new Button { Text = "...", AutoSize = true, Dock = DockStyle.Fill, AccessibleName = "More server actions" };
         var menu = new ContextMenuStrip();
@@ -162,23 +165,81 @@ internal sealed class LabRecentServersView : UserControl
         menu.Items.Add(entry.Favorite ? "Remove favorite" : "Add to favorites", null, (_, _) => Change(() => store.SetFavorite(entry.Pin, !entry.Favorite)));
         if (entry.IsId && entry.Interactive)
             menu.Items.Add("Connection settings...", null, (_, _) => EditConnection(entry));
+        AddPasswordActions(menu,entry);
         menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
         menu.Items.Add("Remove from history", null, (_, _) => {
-            if (MessageBox.Show(this, "Remove this recent server? Saved TLS profiles and server permissions are unchanged.",
+            if (MessageBox.Show(this, "Remove this recent server and its saved password? Saved TLS profiles and server permissions are unchanged.",
                 "Remove recent server", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                 Change(() => store.Remove(entry.Pin));
         });
         row.Disposed += (_, _) => menu.Dispose();
         more.Click += (_, _) => menu.Show(more, new Point(0, more.Height));
-        open.Click += async (_, _) => await connect(entry);
-        name.DoubleClick += async (_, _) => await connect(entry);
-        id.DoubleClick += async (_, _) => await connect(entry);
-        meta.DoubleClick += async (_, _) => await connect(entry);
-        row.DoubleClick += async (_, _) => await connect(entry);
+        open.Click += async (_, _) => await connect(entry,true);
+        name.DoubleClick += async (_, _) => await connect(entry,true);
+        id.DoubleClick += async (_, _) => await connect(entry,true);
+        meta.DoubleClick += async (_, _) => await connect(entry,true);
+        row.DoubleClick += async (_, _) => await connect(entry,true);
         row.Controls.Add(name, 0, 0); row.Controls.Add(id, 0, 1);
         row.Controls.Add(meta, 1, 0); row.Controls.Add(StatusLabel(entry), 1, 1);
         row.Controls.Add(open, 2, 0); row.Controls.Add(more, 2, 1);
         return row;
+    }
+    private string PasswordSummary(LabRecentServer entry) => entry.HasSavedPassword ? "Password saved (Windows protected)" :
+        canSavePassword(entry) ? "Password not saved" : "Certificate authentication";
+
+    private void AddPasswordActions(ContextMenuStrip menu,LabRecentServer entry)
+    {
+        if (canSavePassword(entry))
+        {
+            menu.Items.Add(entry.HasSavedPassword ? "Change saved password..." : "Save password...", null, (_,_) => EditSavedPassword(entry));
+            if (entry.HasSavedPassword)
+                menu.Items.Add("Connect without saved password",null,async (_,_)=>await connect(entry,false));
+        }
+        if (entry.HasSavedPassword)
+            menu.Items.Add("Forget saved password",null,(_,_)=> {
+                if (MessageBox.Show(this,"Remove the saved password for this Server? Server-side settings are unchanged.",
+                    "Forget password",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes)
+                    Change(()=>store.ForgetPassword(entry));
+            });
+    }
+    private void EditSavedPassword(LabRecentServer entry)
+    {
+        if (!canSavePassword(entry)) return;
+        using var dialog=new Form { Text="Save Server password",StartPosition=FormStartPosition.CenterParent,
+            ClientSize=new Size(590,285),MinimumSize=new Size(500,260),AutoScaleMode=AutoScaleMode.Dpi,
+            AutoScaleDimensions=new SizeF(96,96),MinimizeBox=false,MaximizeBox=false };
+        var layout=new TableLayoutPanel { Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=5 };
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var field=new TextBox { UseSystemPasswordChar=true,Dock=DockStyle.Top,MaxLength=128 };
+        var note=new Label { AutoSize=true,MaximumSize=new Size(540,0),Text=
+            "Server: "+entry.DisplayName+"\r\nSHA-256: "+entry.Pin+"\r\nThis password will be encrypted for the current Windows user and used only after this exact Server is verified. Anyone using this Windows account can connect using the saved password." };
+        var error=new Label { AutoSize=true,ForeColor=Color.DarkRed,MaximumSize=new Size(540,0) };
+        var buttons=new FlowLayoutPanel { Dock=DockStyle.Fill,AutoSize=true,FlowDirection=FlowDirection.RightToLeft };
+        var save=new Button { Text="Save & use automatically",AutoSize=true };
+        var cancel=new Button { Text="Cancel",AutoSize=true,DialogResult=DialogResult.Cancel };
+        buttons.Controls.Add(save);buttons.Controls.Add(cancel);
+        layout.Controls.Add(note,0,0);
+        layout.Controls.Add(new Label{Text="New password (not displayed)",AutoSize=true},0,1);
+        layout.Controls.Add(field,0,2);layout.Controls.Add(error,0,3);layout.Controls.Add(buttons,0,4);
+        save.Click+=(_,_)=>{
+            try
+            {
+                if (!canSavePassword(entry)) throw new InvalidDataException("Server authentication settings changed.");
+                store.SavePassword(entry,field.Text);
+                dialog.DialogResult=DialogResult.OK;
+            }
+            catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or
+                System.Security.Cryptography.CryptographicException or System.Text.Json.JsonException)
+            {error.Text=e is System.Security.Cryptography.CryptographicException?"Windows could not protect the password. Nothing saved.":e.Message;}
+            finally {field.Clear();}
+        };
+        dialog.Controls.Add(layout);dialog.AcceptButton=save;dialog.CancelButton=cancel;
+        if (dialog.ShowDialog(this)==DialogResult.OK) Reload();
+        field.Clear();
     }
     private bool ConfirmPresence()
     {

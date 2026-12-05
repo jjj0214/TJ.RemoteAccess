@@ -15,6 +15,8 @@
     <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerCore.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerProcess.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerLocalState.cs" />
+    <Compile Include="../src/TJRemoteAccess.Core/DirectoryManagerAppStore.cs" />
+    <Compile Include="directory_manager_app_update_tests.cs" />
     <Compile Include="directory_manager_reliability_tests.cs" />
     <Compile Include="../src/TJRemoteAccess.Core/DesktopUpdateCatalog.cs" />
     <Compile Include="desktop_update_tests.cs" />

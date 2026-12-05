@@ -198,7 +198,7 @@ internal sealed class LabViewerForm : Form
         toolbar.Controls.Add(_linkHealth);
         _canvasHost.Controls.Add(_picture);
 #if TJRA_STANDALONE_PREVIEW
-        _recentView = new LabRecentServersView(_recentStore, ConnectRecentAsync);
+        _recentView = new LabRecentServersView(_recentStore, ConnectRecentAsync, CanSaveRecentPassword);
         _canvasHost.Controls.Add(_recentView);
         _recentView.BringToFront();
         _recentView.Reload();
@@ -642,7 +642,7 @@ internal sealed class LabViewerForm : Form
         UpdateProfileControls();
         ShowStatus(_connected && next.ViewOnly != previous.ViewOnly
             ? "View-only preference changed. Reconnect to negotiate the Server role."
-            : "Connection Options saved (no passwords stored).");
+            : "Connection Options saved.");
     }
 
     private void SetFullScreen(bool enabled)
@@ -987,7 +987,7 @@ private LabViewerProfile? SelectedProfile =>
         catch (Exception ex) { ShowConnectionFailure("Connection", "Settings", ex); }
     }
 
-    private async Task ConnectRecentAsync(LabRecentServer entry)
+    private async Task ConnectRecentAsync(LabRecentServer entry, bool useSavedPassword)
     {
         if (_connecting || _connected || _tcp is not null || _externalTransport is not null) return;
         try
@@ -995,39 +995,76 @@ private LabViewerProfile? SelectedProfile =>
             if (entry.IsId)
                 await ConnectByIdAsync(explicitRequest: new LabIdDialogs.ConnectRequest(
                     entry.Directory, entry.ServerId, entry.Password, entry.TryLan, entry.P2p,
-                    entry.Stun, entry.Interactive, LanHint: entry.LanHint, ExpectedPin: entry.Pin, ProfileId: entry.ProfileId, SavedHint: true));
+                    entry.Stun, entry.Interactive, LanHint: entry.LanHint, ExpectedPin: entry.Pin, ProfileId: entry.ProfileId, SavedHint: true), useSavedPassword: useSavedPassword);
             else
             {
                 var profile = _profileStore.Load().Profiles.SingleOrDefault(p => p.Id == entry.ProfileId &&
                     string.Equals(p.ServerSha256, entry.Pin, StringComparison.OrdinalIgnoreCase));
                 if (profile is null) throw new AuthenticationException("Saved profile was removed or identity changed. Pair again.");
                 ReloadProfiles(profile.Id);
-                await ConnectAsync(resolvedProfile: profile);
+                await ConnectAsync(resolvedProfile: profile, useSavedPassword: useSavedPassword);
             }
         }
         catch (Exception ex) { ShowConnectionFailure("Recent server", "Saved identity", ex); }
     }
 
-    private void RememberSuccessfulServer(LabViewerProfile profile)
+    private bool CanSaveRecentPassword(LabRecentServer entry)
+    {
+        if (entry.IsId && (entry.Interactive || entry.Password)) return true;
+        try
+        {
+            return _profileStore.Load().Profiles.Any(p => p.Id == entry.ProfileId &&
+                p.AuthMode == "Password" && string.Equals(p.ServerSha256,entry.Pin,StringComparison.OrdinalIgnoreCase));
+        }
+        catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        { return false; }
+    }
+
+    private LabRecentServer RecentEntry(LabViewerProfile profile)
+    {
+        var request = _idSession ? _lastIdRequest : null;
+        bool byId = request is not null && !string.IsNullOrWhiteSpace(request.Directory);
+        return new LabRecentServer(profile.ServerSha256,
+            byId ? "" : profile.Name, DateTimeOffset.UtcNow, _connectionRoute,
+            byId && (request!.Interactive || request.Password) ? "" : profile.Id,
+            byId ? request!.Directory : "", byId ? request!.Stun : "",
+            byId && request!.Password, byId && request!.Interactive,
+            byId && request!.TryLan, byId && request!.P2p,
+            byId && (_connectionRoute == "ID / LAN / direct TLS" || _connectionRoute == "ID / Routed LAN / direct TLS") ? profile.Host : "");
+    }
+
+    private LabSavedPassword? ReadSavedPassword(LabRecentServer target)
+    {
+        try { return _recentStore.LoadPassword(target); }
+        catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or
+            System.Text.Json.JsonException or ArgumentException or System.Security.Cryptography.CryptographicException or FormatException)
+        { _status.Text="Saved password unavailable. Enter the password manually."; return null; }
+    }
+
+    private void ForgetRejectedPassword(LabSavedPassword rejected)
+    {
+        try { _recentStore.ForgetRejectedPassword(rejected); }
+        catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or
+            System.Text.Json.JsonException or ArgumentException)
+        { _status.Text="Saved password rejected. Remove or change it in Recent servers."; }
+    }
+
+    private void RememberSuccessfulServer(LabViewerProfile profile, string? passwordToRemember)
     {
         try
         {
-            var request = _idSession ? _lastIdRequest : null;
-            bool byId = request is not null && !string.IsNullOrWhiteSpace(request.Directory);
-            _recentStore.RecordSuccessful(new LabRecentServer(profile.ServerSha256,
-                byId ? "" : profile.Name, DateTimeOffset.UtcNow, _connectionRoute,
-                byId && (request!.Interactive || request.Password) ? "" : profile.Id,
-                byId ? request!.Directory : "", byId ? request!.Stun : "",
-                byId && request!.Password, byId && request!.Interactive,
-                byId && request!.TryLan, byId && request!.P2p,
-                byId && (_connectionRoute == "ID / LAN / direct TLS" || _connectionRoute == "ID / Routed LAN / direct TLS") ? profile.Host : ""));
+            var entry=RecentEntry(profile);
+            _recentStore.RecordSuccessful(entry);
+            if(passwordToRemember is not null && CanSaveRecentPassword(entry))
+                _recentStore.SavePassword(entry,passwordToRemember);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
-            System.Text.Json.JsonException or ArgumentException)
-        { _status.AppendText(Environment.NewLine + "Recent server history was not saved: " + ex.Message); }
+            System.Text.Json.JsonException or ArgumentException or System.Security.Cryptography.CryptographicException)
+        { _status.AppendText(Environment.NewLine + "Recent server or optional saved password could not be saved."); }
     }
 
-    private async Task ConnectByIdAsync(bool reuseLast = false, LabIdDialogs.ConnectRequest? explicitRequest = null)
+    private async Task ConnectByIdAsync(bool reuseLast = false, LabIdDialogs.ConnectRequest? explicitRequest = null,
+        bool useSavedPassword = true)
     {
         if (_connecting || _connected || _tcp is not null) return;
         _reconnectTimer.Stop();
@@ -1038,6 +1075,7 @@ private LabViewerProfile? SelectedProfile =>
         X509Certificate2? interactiveIdentity = null;
         LabViewerProfile? selected = null;
         string? password = null;
+        bool usingSavedPassword=false;
         string route = "ID / LAN / direct TLS";
         string phase = "Connection settings";
         _manualDisconnect = false;
@@ -1166,9 +1204,25 @@ private LabViewerProfile? SelectedProfile =>
             else if (request.Password)
             {
                 if (endpoint.PasswordPort == 0)
-                    throw new AuthenticationException("Server has not enabled password TLS.");
-                password = LabViewerPasswordDialogs.PromptPassword(this);
-                if (password is null || lookup.IsCancellationRequested) return;
+                    throw new AuthenticationException("Server has not enabled the separate IP password TLS mode.");
+                if (string.IsNullOrEmpty(request.Directory))
+                {
+                    // Legacy LAN-only discovery, still use the existing
+                    // separately confirmed quick-password trust path.
+                    password = LabViewerPasswordDialogs.PromptPassword(this);
+                    if (password is null || lookup.IsCancellationRequested) return;
+                }
+                else
+                {
+                    if (!string.Equals(expectedPin,endpoint.Pin,StringComparison.OrdinalIgnoreCase) &&
+                        !LabViewerQuickPasswordDialog.ConfirmFirstUse(this,endpoint.Address,endpoint.PasswordPort,endpoint.Pin))
+                        throw new AuthenticationException("Server identity not approved. Password was NOT sent.");
+                    selected=new LabViewerProfile {
+                        Id=Guid.NewGuid().ToString("N"),Name="ID "+LabIdDirectory.DisplayId(request.Id),
+                        Host=endpoint.Address,Port=endpoint.PasswordPort,AuthMode="Password",
+                        ClientCertificateThumbprint="",ServerSha256=endpoint.Pin
+                    };
+                }
             }
             else
             {
@@ -1178,19 +1232,26 @@ private LabViewerProfile? SelectedProfile =>
                 if (selected.Port == 0)
                     throw new AuthenticationException("Server has not enabled the selected authentication method.");
             }
+            // Older password-TLS listeners allow only ten seconds after TLS.
+            // Collect any manual input BEFORE negotiating the carrier, but
+            // never transmit it until the pinned inner TLS handshake succeeds.
+            if (!request.Interactive && selected?.AuthMode == "Password")
+            {
+                if (useSavedPassword)
+                {
+                    var saved=ReadSavedPassword(RecentEntry(selected));
+                    password=saved?.Password;
+                    usingSavedPassword=saved is not null;
+                }
+                password ??= LabViewerPasswordDialogs.PromptPassword(this);
+                if(password is null || lookup.IsCancellationRequested) return;
+            }
             if (p2p is null && request.P2p && route == "ID / Directory / direct TLS")
             {
                 if (!endpoint.ExternalP2p)
                     throw new IOException("This Server has not enabled external P2P, or its P2P engine is missing.");
                 bool passwordMode = request.Password || selected?.AuthMode == "Password";
-                if (passwordMode && !request.Password)
-                {
-                    password = LabViewerPasswordDialogs.PromptPassword(this);
-                    if (password is null || lookup.IsCancellationRequested) return;
-                }
-                if (request.Password && !LabViewerQuickPasswordDialog.ConfirmFirstUse(
-                    this, endpoint.Address, endpoint.PasswordPort, endpoint.Pin))
-                    throw new AuthenticationException("Server identity not approved. Password was NOT sent.");
+                // Password transmission remains gated by pinned inner TLS.
                 using var signing = request.Interactive ? null : passwordMode ? LabP2pConnect.CreateViewerIdentity() :
                     LabCertificates.LoadPrivateCertificate(selected!.ClientCertificateThumbprint);
                 Trace(request.TryLan ? "LAN route unavailable; switching to external direct P2P." : "LAN skipped; using external direct P2P.");
@@ -1235,13 +1296,14 @@ private LabViewerProfile? SelectedProfile =>
                 ProfileId = request.Interactive || request.Password ? null : selected?.Id,
                 LanHint = route is "ID / LAN / direct TLS" or "ID / Routed LAN / direct TLS" ? endpoint.Address : request.LanHint,
                 SavedHint = true };
-            if (request.Password)
+            if (request.Password && string.IsNullOrEmpty(request.Directory))
                 await ConnectAsync(new LabQuickPasswordRequest(endpoint.Address,
                     endpoint.PasswordPort, password!), directoryPin: endpoint.Pin, idRoute: route,
-                    externalTransport: p2p);
+                    externalTransport: p2p, useSavedPassword: false);
             else
                 await ConnectAsync(resolvedProfile: selected, directoryPin: endpoint.Pin, idRoute: route,
-                    externalTransport: p2p, suppliedPassword: password, interactiveIdentity: interactiveIdentity);
+                    externalTransport: p2p, suppliedPassword: password, interactiveIdentity: interactiveIdentity,
+                    useSavedPassword: useSavedPassword, suppliedSavedPassword: usingSavedPassword);
         }
         finally { interactiveIdentity?.Dispose(); }
     }
@@ -1250,7 +1312,8 @@ private LabViewerProfile? SelectedProfile =>
     private async Task ConnectAsync(LabQuickPasswordRequest? quick = null,
         LabViewerProfile? resolvedProfile = null, string? directoryPin = null,
         string? idRoute = null, Stream? externalTransport = null, string? suppliedPassword = null,
-        X509Certificate2? interactiveIdentity = null, bool autoRetry = false)
+        X509Certificate2? interactiveIdentity = null, bool autoRetry = false, bool useSavedPassword = true,
+        bool suppliedSavedPassword = false)
     {
         if (_connecting || _connected || _tcp is not null || _externalTransport is not null)
         { externalTransport?.Dispose(); return; }
@@ -1267,6 +1330,10 @@ private LabViewerProfile? SelectedProfile =>
         _connecting = true;
         _manualDisconnect = false;
         string phase = "Connection settings";
+        bool savedLoginAttempted=suppliedSavedPassword;
+#if TJRA_STANDALONE_PREVIEW
+        string? passwordToRemember=null;
+#endif
         try
         {
             UpdateProfileControls();
@@ -1316,9 +1383,20 @@ private LabViewerProfile? SelectedProfile =>
                         ? _profileStore.Edit(selected.Id, selected.Name, host, port)
                         : selected;
                 }
-                loginPassword = profile.AuthMode == "Password" ?
-                    suppliedPassword ?? LabViewerPasswordDialogs.PromptPassword(this) : null;
-                if (profile.AuthMode == "Password" && loginPassword is null) return;
+                loginPassword = profile.AuthMode == "Password" ? suppliedPassword : null;
+                if (profile.AuthMode == "Password" && loginPassword is null)
+                {
+#if TJRA_STANDALONE_PREVIEW
+                    if(useSavedPassword)
+                    {
+                        var saved=ReadSavedPassword(RecentEntry(profile));
+                        loginPassword=saved?.Password;
+                        savedLoginAttempted=saved is not null;
+                    }
+#endif
+                    loginPassword ??= LabViewerPasswordDialogs.PromptPassword(this);
+                    if(loginPassword is null) { _manualDisconnect=true; return; }
+                }
             }
             phase = "TLS authentication";
             _status.Text = $"Authenticating TLS: {profile.Name}...";
@@ -1403,7 +1481,7 @@ private LabViewerProfile? SelectedProfile =>
             if (interactiveIdentity is not null)
             {
                 phase = "Server approval or password";
-                await AwaitInteractiveAdmissionAsync(_tls, profile.ServerSha256, token);
+                passwordToRemember = await AwaitInteractiveAdmissionAsync(_tls, RecentEntry(profile), useSavedPassword, token);
             }
 #endif
             if (passwordMode)
@@ -1416,6 +1494,8 @@ private LabViewerProfile? SelectedProfile =>
                     observedServerPin, identityApproved))
                     throw new AuthenticationException(
                         "Server identity was not verified. Password was NOT sent.");
+                if(savedLoginAttempted) _status.Text="Authenticating with saved password...";
+                token.ThrowIfCancellationRequested();
                 byte[] secret = LabWire.PasswordLogin(loginPassword!);
                 loginPassword = null;
                 try {
@@ -1463,7 +1543,8 @@ private LabViewerProfile? SelectedProfile =>
             _status.Text = $"Connected to {profile.Name} ({_role}), desktop {_desktopWidth}x{_desktopHeight}. " +
                 _connectionRoute + " (no relay). Secure desktop/UAC not supported.";
 #if TJRA_STANDALONE_PREVIEW
-            RememberSuccessfulServer(profile);
+            RememberSuccessfulServer(profile,passwordToRemember);
+            passwordToRemember=null;
 #endif
             // Both transport loops belong to this exact stream and writer.
             var activeStream = _tls;
@@ -1480,6 +1561,8 @@ private LabViewerProfile? SelectedProfile =>
                 if (_manualDisconnect) _status.Text = "Connection canceled.";
                 else if (_idSession) ShowConnectionFailure("ID connection", phase, ex);
                 else _status.Text = "Connection failed: " + ex.Message;
+                if(savedLoginAttempted && !_manualDisconnect)
+                    _status.AppendText(Environment.NewLine + "Saved password was tried. If it changed, use Recent servers > ... > Change saved password or Connect without saved password.");
             }
             if (autoRetry && !_idSession && _reconnectAttempts > 0 && _reconnectAttempts < 3 &&
                 LabSessionHealth.IsTransportFailure(ex) && resolvedProfile is not null &&
@@ -1518,7 +1601,8 @@ private LabViewerProfile? SelectedProfile =>
     }
 
 #if TJRA_STANDALONE_PREVIEW
-    private async Task AwaitInteractiveAdmissionAsync(SslStream tls, string serverPin, CancellationToken stop)
+    private async Task<string?> AwaitInteractiveAdmissionAsync(SslStream tls, LabRecentServer target,
+        bool useSavedPassword, CancellationToken stop)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(65));
@@ -1530,74 +1614,124 @@ private LabViewerProfile? SelectedProfile =>
             challenge.Payload[0] > 1)
             throw new AuthenticationException("Invalid interactive authentication challenge.");
         bool passwordAvailable = challenge.Payload[0] == 1;
-        using var dialog = new Form { Text = "Waiting for Server approval", Width = 620, Height = 280,
+
+        async Task<byte> ReadResult()
+        {
+            var reply=await LabWire.ReadAsync(tls,ct,LabWire.MaxControlPacketBytes).WaitAsync(ct);
+            if(reply.Type!=LabMessage.InteractiveResult || reply.Payload.Length!=1)
+                throw new AuthenticationException("Invalid interactive authentication result.");
+            return reply.Payload[0];
+        }
+        async Task SendPasswordAsync(byte[] secret)
+        {
+            try { await LabWire.WriteAsync(tls,_outgoingMutex,LabMessage.PasswordLogin,secret,ct); }
+            catch { deadline.Cancel(); throw; }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
+        }
+
+        string? automaticStatus=null;
+        if (passwordAvailable && useSavedPassword)
+        {
+            // Caller has already completed TLS with the verified full Server
+            // pin. Never load or send a saved secret to the Directory/STUN.
+            var saved=ReadSavedPassword(target);
+            if(saved is not null)
+            {
+                _status.Text="Authenticating with saved ID password...";
+                await SendPasswordAsync(LabWire.PasswordLogin(saved.Password));
+                byte result=await ReadResult();
+                switch(result)
+                {
+                    case LabInteractiveAuth.Accept:
+                        return null;
+                    case LabInteractiveAuth.Retry:
+                        ForgetRejectedPassword(saved);
+                        automaticStatus="Saved password rejected. Enter the new password; the rejected saved value will not be retried.";
+                        break;
+                    case LabInteractiveAuth.PasswordUnavailable:
+                        passwordAvailable=false;
+                        automaticStatus="Password temporarily unavailable. Wait for approval if the Server allows it, or cancel.";
+                        break;
+                    case LabInteractiveAuth.Reject:
+                        throw new AuthenticationException("Server rejected the saved-password request. Update the saved password or connect without it.");
+                    default:
+                        throw new AuthenticationException("Invalid interactive authentication state.");
+                }
+            }
+        }
+
+        using var dialog = new Form { Text = passwordAvailable ? "Server ID password" : "Waiting for Server approval",
+            Width = 680, Height = 340, MinimumSize=new Size(550,300),
             StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi,
-            MinimizeBox = false, MaximizeBox = false };
+            AutoScaleDimensions = new SizeF(96,96), MinimizeBox = false, MaximizeBox = false };
         var content = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
             WrapContents = false, Padding = new Padding(15), AutoScroll = true };
-        var status = new Label { AutoSize = true, MaximumSize = new Size(550, 0),
-            Text = "Wait for local approval, or enter the configured password.\nServer SHA-256: " + serverPin };
+        var status = new Label { AutoSize = true, MaximumSize = new Size(590, 0),
+            Text = (automaticStatus ?? (passwordAvailable ?
+                "Enter the configured Server ID password. Older Servers may also allow local approval." :
+                "Waiting for local approval, or Server password access is temporarily unavailable.")) +
+                "\nServer SHA-256: " + target.Pin };
         var input = new TextBox { Width = 420, UseSystemPasswordChar = true, MaxLength = 128,
             Visible = passwordAvailable };
+        var remember = new CheckBox { Text="Remember entered password after successful connection (Windows user)",
+            AutoSize=true,Checked=false,Visible=passwordAvailable };
+        var note=new Label{AutoSize=true,MaximumSize=new Size(590,0),Visible=passwordAvailable,
+            Text="Saved passwords can be used by anyone signed into this Windows account."};
         var submit = new Button { Text = "Authenticate", AutoSize = true, Visible = passwordAvailable };
         var cancel = new Button { Text = "Cancel", AutoSize = true };
-        if (!passwordAvailable) status.Text = "Waiting for local Server approval. Password is unavailable.\nServer SHA-256: " + serverPin;
-        content.Controls.Add(status); content.Controls.Add(input); content.Controls.Add(submit); content.Controls.Add(cancel);
+        content.Controls.Add(status);content.Controls.Add(input);content.Controls.Add(remember);
+        content.Controls.Add(note);content.Controls.Add(submit);content.Controls.Add(cancel);
         dialog.Controls.Add(content);
         dialog.AcceptButton = submit; dialog.CancelButton = cancel;
         bool completed = false, authorized = false;
+        string? rememberCandidate=null;
         Task send = Task.CompletedTask;
         void Submit()
         {
             if (completed || !passwordAvailable || !submit.Enabled || ct.IsCancellationRequested) return;
             if (!LabWire.ValidPassword(input.Text))
             { status.Text = "Enter at least 6 printable characters (maximum 128)."; return; }
+            rememberCandidate=remember.Checked?input.Text:null;
             byte[] secret = LabWire.PasswordLogin(input.Text);
-            input.Clear(); submit.Enabled = false; input.Enabled = false;
-            status.Text = "Authenticating; local approval is still possible...";
+            input.Clear(); submit.Enabled = false; input.Enabled = false; remember.Enabled=false;
+            status.Text = "Authenticating...";
             send = SendPasswordAsync(secret);
-        }
-        async Task SendPasswordAsync(byte[] secret)
-        {
-            try { await LabWire.WriteAsync(tls, _outgoingMutex, LabMessage.PasswordLogin, secret, ct); }
-            catch (Exception) { deadline.Cancel(); throw; }
-            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
         }
         submit.Click += (_, _) => Submit();
         cancel.Click += (_, _) => dialog.Close();
         dialog.FormClosed += (_, _) => {
             if (!completed) { _manualDisconnect = true; deadline.Cancel(); }
         };
-        _status.Text = "Waiting for Server approval or password...";
+        _status.Text = passwordAvailable ? "Waiting for ID password authentication..." : "Waiting for Server approval...";
         dialog.Show(this);
         try
         {
             while (true)
             {
-                var reply = await LabWire.ReadAsync(tls, ct, LabWire.MaxControlPacketBytes).WaitAsync(ct);
-                if (reply.Type != LabMessage.InteractiveResult || reply.Payload.Length != 1)
-                    throw new AuthenticationException("Invalid interactive authentication result.");
-                switch (reply.Payload[0])
+                byte result=await ReadResult();
+                switch (result)
                 {
                     case LabInteractiveAuth.Accept:
                         completed = true;
                         dialog.Close();
                         await send.WaitAsync(ct);
                         authorized = true;
-                        return;
+                        return rememberCandidate;
                     case LabInteractiveAuth.Reject:
-                        throw new AuthenticationException("Server rejected the request.");
+                        throw new AuthenticationException("Server rejected the request or password attempts were limited.");
                     case LabInteractiveAuth.Retry when passwordAvailable:
                         await send.WaitAsync(ct);
-                        status.Text = "Incorrect password. Try again or wait for Server approval.";
-                        input.Enabled = submit.Enabled = true;
+                        rememberCandidate=null;
+                        status.Text = "Incorrect password. Enter the current Server password.";
+                        input.Enabled = submit.Enabled = remember.Enabled = true;
                         input.Focus();
                         break;
                     case LabInteractiveAuth.PasswordUnavailable:
                         await send.WaitAsync(ct);
+                        rememberCandidate=null;
                         passwordAvailable = false;
-                        input.Enabled = submit.Enabled = false;
-                        status.Text = "Password attempts limited. Waiting for Server approval.";
+                        input.Enabled = submit.Enabled = remember.Enabled = false;
+                        status.Text = "Password attempts limited. Local approval is possible only if allowed by the Server.";
                         break;
                     default:
                         throw new AuthenticationException("Invalid interactive authentication state.");
@@ -1607,6 +1741,7 @@ private LabViewerProfile? SelectedProfile =>
         finally
         {
             completed = true;
+            rememberCandidate=null;
             if (!input.IsDisposed) input.Clear();
             if (!dialog.IsDisposed) dialog.Close();
             deadline.Cancel();

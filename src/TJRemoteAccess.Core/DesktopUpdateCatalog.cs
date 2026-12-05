@@ -235,7 +235,7 @@ internal static class DesktopUpdateCatalog
             // Preserve optional Manager delivery notes and scanner evidence without
             // extracting arbitrary archive paths or interpreting them as trust.
             if (a.Kind==DesktopUpdateKind.Manager)
-                foreach (string name in new[]{"DIRECTORY_MANAGER_0_5_9_KO.md","PRESENCE_UPDATE_0_5_12_KO.md","defender-scan.json"})
+                foreach (string name in new[]{"DIRECTORY_MANAGER_0_5_9_KO.md","PRESENCE_UPDATE_0_5_12_KO.md","DIRECTORY_MANAGER_APP_UPDATE_0_5_11_KO.md","defender-scan.json"})
                     if (archive.GetEntry(name) is { } note) await CopyAsync(note,Path.Combine(folder,name)).ConfigureAwait(false);
             stop.ThrowIfCancellationRequested();
             File.Move(pending,output);

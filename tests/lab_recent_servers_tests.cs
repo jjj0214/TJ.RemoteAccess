@@ -10,6 +10,111 @@ public sealed class LabRecentServersTests
         new(pin, alias, DateTimeOffset.UnixEpoch.AddSeconds(second), "ID / LAN / direct TLS",
             Directory: "https://directory.example.test/", Stun: "stun:directory.example.test:3478",
             Interactive: true);
+    [Fact] public void WindowsSavedPasswordUsesDpapiAndSurvivesRouteRenameAndRestart()
+    {
+        using var tmp=new TempCatalog();
+        const string secret="Test-only password 2026!";
+        var entry=Entry(new string('A',64));
+        tmp.Store.RecordSuccessful(entry);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+        tmp.Store.SavePassword(entry,secret);
+        string json=File.ReadAllText(Path.Combine(tmp.Path,"viewer-recent.json"));
+        Assert.DoesNotContain(secret,json,StringComparison.Ordinal);
+        var stored=Assert.Single(tmp.Store.Load());
+        Assert.True(stored.HasSavedPassword);
+        Assert.Equal(secret,new LabRecentServerStore(tmp.Path).LoadPassword(entry)!.Password);
+        Assert.DoesNotContain(secret,tmp.Store.LoadPassword(entry)!.ToString(),StringComparison.Ordinal);
+        tmp.Store.Rename(entry.Pin,"PC");
+        tmp.Store.SetFavorite(entry.Pin,true);
+        tmp.Store.EditConnection(entry.Pin,true,false,"192.168.193.115");
+        tmp.Store.RecordSuccessful(entry with{Route="ID / External P2P / direct TLS"});
+        Assert.Equal(secret,tmp.Store.LoadPassword(entry)!.Password);
+        Assert.True(Assert.Single(tmp.Store.Load()).Favorite);
+        tmp.Store.ForgetPassword(entry);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+        Assert.False(Assert.Single(tmp.Store.Load()).HasSavedPassword);
+    }
+
+    [Fact] public void SavedPasswordCannotTransferToSameShortIdDifferentPinDirectoryOrAuthMode()
+    {
+        using var tmp=new TempCatalog();
+        var first=Entry(new string('A',32)+new string('B',32));
+        var other=Entry(new string('A',32)+new string('C',32));
+        var directory=first with {Directory="https://other.example.test/"};
+        var legacyMode=first with {Interactive=false,Password=true};
+        tmp.Store.RecordSuccessful(first);
+        tmp.Store.RecordSuccessful(other);
+        tmp.Store.SavePassword(first,"unique test secret");
+        var saved=tmp.Store.LoadPassword(first)!;
+        Assert.Null(tmp.Store.LoadPassword(other));
+        Assert.Null(tmp.Store.LoadPassword(directory));
+        Assert.Null(tmp.Store.LoadPassword(legacyMode));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(()=>
+            LabSavedPasswordProtection.Unprotect(saved.Ciphertext,other.PasswordScope!));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(()=>
+            LabSavedPasswordProtection.Unprotect(saved.Ciphertext,directory.PasswordScope!));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(()=>
+            LabSavedPasswordProtection.Unprotect(saved.Ciphertext,legacyMode.PasswordScope!));
+        tmp.Store.RecordSuccessful(directory);
+        Assert.Null(tmp.Store.LoadPassword(directory));
+        Assert.Throws<InvalidDataException>(()=>tmp.Store.SavePassword(first,"another test secret"));
+    }
+
+    [Fact] public void RejectedSavedCredentialRemovalCannotEraseNewPassword()
+    {
+        using var tmp=new TempCatalog();
+        var entry=Entry(new string('A',64));
+        tmp.Store.RecordSuccessful(entry);
+        tmp.Store.SavePassword(entry,"old fixture password");
+        var rejected=tmp.Store.LoadPassword(entry)!;
+        tmp.Store.SavePassword(entry,"new fixture password");
+        tmp.Store.ForgetRejectedPassword(rejected);
+        Assert.Equal("new fixture password",tmp.Store.LoadPassword(entry)!.Password);
+        tmp.Store.ForgetRejectedPassword(tmp.Store.LoadPassword(entry)!);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+        tmp.Store.SavePassword(entry,"test credential");
+        tmp.Store.Remove(entry.Pin);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+        tmp.Store.RecordSuccessful(entry);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+    }
+
+    [Fact] public void DirectPasswordProfileHasItsOwnScopeAndHistoryCannotInjectCredential()
+    {
+        using var tmp=new TempCatalog();
+        var direct=new LabRecentServer(new string('A',64),"Test direct",DateTimeOffset.UtcNow,
+            "IP / direct TLS",Guid.NewGuid().ToString("N"));
+        tmp.Store.RecordSuccessful(direct with { ProtectedPassword="not a valid ciphertext" });
+        Assert.Null(tmp.Store.LoadPassword(direct));
+        tmp.Store.SavePassword(direct,"profile fixture password");
+        Assert.Equal("profile fixture password",tmp.Store.LoadPassword(direct)!.Password);
+        var changed=direct with{ProfileId=Guid.NewGuid().ToString("N")};
+        Assert.Null(tmp.Store.LoadPassword(changed));
+        tmp.Store.RecordSuccessful(changed);
+        Assert.Null(tmp.Store.LoadPassword(changed));
+    }
+
+    [Fact] public void InvalidSavedBlobNeverBecomesPlaintextPasswordAndCanBeForgotten()
+    {
+        using var tmp=new TempCatalog();
+        var entry=Entry(new string('A',64));
+        tmp.Store.RecordSuccessful(entry);
+        tmp.Store.SavePassword(entry,"test secret password");
+        var saved=Assert.Single(tmp.Store.Load());
+        string path=Path.Combine(tmp.Path,"viewer-recent.json");
+        File.WriteAllText(path,JsonSerializer.Serialize(new[]{saved with{ProtectedPassword="not valid base64!"}}));
+        Assert.Throws<FormatException>(()=>tmp.Store.LoadPassword(entry));
+        tmp.Store.ForgetPassword(entry);
+        Assert.Null(tmp.Store.LoadPassword(entry));
+    }
+
+    private sealed class TempCatalog : IDisposable
+    {
+        internal string Path {get;}=Directory.CreateTempSubdirectory("tjra-recent-dpapi-").FullName;
+        internal LabRecentServerStore Store => new(Path);
+        public void Dispose()=>Directory.Delete(Path,true);
+    }
+
     [Fact] public void ReconnectPreservesFullIdentityAliasAndMostRecentOrder()
     {
         var dir = Directory.CreateTempSubdirectory();

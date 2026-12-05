@@ -65,7 +65,7 @@ internal static class LabViewerQuickPasswordDialog
             advanced.Enabled = isId || empty;
             info.Text = isId
                 ? "Try same-subnet discovery, then an exact authorized private route, then direct external P2P. Server approval or password required. No relay."
-                : "No Viewer certificate needed. First connection requires verifying the full Server fingerprint. The password is never saved in Viewer profiles.";
+                : "No Viewer certificate needed. First connection requires verifying the full Server fingerprint. After connecting, save it optionally in Recent servers.";
             error.Text = "";
         }
         void Choose(bool useAdvanced)

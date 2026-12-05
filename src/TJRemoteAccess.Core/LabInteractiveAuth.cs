@@ -27,7 +27,7 @@ internal static class LabInteractiveAuth
         Stream tls, bool passwordAvailable,
         Action<LabInteractiveDecision, CancellationToken> prompt,
         Func<string, LabInteractiveGrant?> verifyPassword,
-        CancellationToken stop, TimeSpan? timeout = null)
+        CancellationToken stop, TimeSpan? timeout = null, bool passwordRequired = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(timeout ?? Deadline);
@@ -43,9 +43,17 @@ internal static class LabInteractiveAuth
             if (start.Type != LabMessage.InteractiveStart || start.Payload.Length != 0)
                 throw new InvalidDataException("Interactive authentication start required.");
 
-            prompt(decision, promptStop.Token);
+            // Password-only is an explicit Server policy, not a fallback
+            // to approval when throttled. Keep the original wire challenge
+            // so previous Viewers can still authenticate.
+            if (!passwordRequired) prompt(decision, promptStop.Token);
             await LabWire.WriteAsync(tls, writer, LabMessage.InteractiveChallenge,
                 new byte[] { passwordAvailable ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
+            if (passwordRequired && !passwordAvailable)
+            {
+                await Result(Reject).ConfigureAwait(false);
+                throw new System.Security.Authentication.AuthenticationException("ID password access temporarily unavailable.");
+            }
 
             int attempts = 0;
             while (!decision.Completion.IsCompleted)
@@ -65,7 +73,15 @@ internal static class LabInteractiveAuth
                 if (verified is not null) decision.TryPassword(verified);
                 else if (!decision.Completion.IsCompleted)
                 {
-                    if (attempts == 5) passwordAvailable = false;
+                    if (attempts == 5)
+                    {
+                        passwordAvailable = false;
+                        if (passwordRequired)
+                        {
+                            await Result(Reject).ConfigureAwait(false);
+                            throw new System.Security.Authentication.AuthenticationException("ID password attempts exhausted.");
+                        }
+                    }
                     await Result(passwordAvailable ? Retry : PasswordUnavailable).ConfigureAwait(false);
                 }
             }

@@ -37,15 +37,17 @@ internal sealed record DesktopUpdatePreferences(string Channel, bool AutoCheck)
 
 internal static class DesktopUpdateDialog
 {
-    internal static Button CreateButton(Form owner,DesktopUpdateKind kind)
+    internal static Button CreateButton(Form owner,DesktopUpdateKind kind,
+        Func<DesktopUpdate,string?,CancellationToken,Task>? restartManager=null)
     {
-        var button=new Button { Text="Check updates...",AutoSize=true };
+        string label=kind==DesktopUpdateKind.Manager?"Update Manager app...":"Check updates...";
+        var button=new Button { Text=label,AutoSize=true };
         bool opened=false;
         button.Click+=(_,_)=>{
             if (opened) return;
             opened=true;
-            try { Show(owner,kind); }
-            finally { opened=false;button.Text="Check updates..."; }
+            try { if (Show(owner,kind,restartManager)) owner.Close(); }
+            finally { opened=false;if(!button.IsDisposed)button.Text=label; }
         };
         AttachAutoCheck(owner,kind,t=>{ if (!button.IsDisposed && !opened) button.Text=t; });
         return button;
@@ -56,7 +58,7 @@ internal static class DesktopUpdateDialog
         owner.Disposed+=(_,_)=>{ try { stop.Cancel(); } catch(ObjectDisposedException) {} };
         owner.Shown+=async (_,_)=>{
             var prefs=DesktopUpdatePreferences.Load(kind);
-            if (!prefs.AutoCheck) { stop.Dispose(); return; }
+            if (!prefs.AutoCheck || !owner.Enabled) { stop.Dispose(); return; }
             try
             {
                 var a=await DesktopUpdateCatalog.FindAsync(kind,prefs.Channel,stop.Token);
@@ -68,7 +70,8 @@ internal static class DesktopUpdateDialog
             finally { stop.Dispose(); }
         };
     }
-    internal static void Show(Form owner,DesktopUpdateKind kind)
+    internal static bool Show(Form owner,DesktopUpdateKind kind,
+        Func<DesktopUpdate,string?,CancellationToken,Task>? restartManager=null)
     {
         using var form=new Form {
             Text=kind==DesktopUpdateKind.Product?"TJ.RemoteAccess updates":"Directory Manager app updates",
@@ -90,22 +93,24 @@ internal static class DesktopUpdateDialog
         var verify=new Button{Text="Verify downloaded ZIP...",AutoSize=true,Enabled=false};
         var open=new Button{Text="Open verified folder",AutoSize=true,Enabled=false};
         var close=new Button{Text="Close",AutoSize=true};
+        var restart=new Button{Text="Update & Restart...",AutoSize=true,Enabled=false,Visible=restartManager is not null};
         var top=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
         top.Controls.Add(new Label{Text="Channel",AutoSize=true,Margin=new Padding(3,8,3,3)});
         top.Controls.Add(channel);top.Controls.Add(check);top.Controls.Add(auto);
         var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        actions.Controls.AddRange(new Control[]{browser,download,verify,open,close});
+        actions.Controls.AddRange(new Control[]{browser,download,verify,open,restart,close});
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=4};
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var note=new Label{AutoSize=true,MaximumSize=new Size(720,0),Text="Installed: "+current.ToString(3)+
             "-preview. Checks successful builds on the selected channel. Packages are unsigned previews. "+
-            "Nothing is installed, executed or restarted automatically. Review and scan verified files before using them."};
+            "Nothing is installed, executed or restarted without your approval. Review and scan verified files before using them."+
+            (restartManager is null?"":" Update & Restart retains the old Manager and does not change the Oracle server.")};
         layout.Controls.Add(note,0,0);layout.Controls.Add(top,0,1);layout.Controls.Add(status,0,2);layout.Controls.Add(actions,0,3);
         form.Controls.Add(layout);
         DesktopUpdate? candidate=null;
         StagedDesktopUpdate? staged=null;
-        bool busy=false, closeAfterCancel=false;
+        bool busy=false, closeAfterCancel=false, switched=false;
         void Refresh()
         {
             channel.Enabled=check.Enabled=auto.Enabled=!busy;
@@ -114,6 +119,7 @@ internal static class DesktopUpdateDialog
             download.Enabled=newer && File.Exists(DesktopUpdateCatalog.GitHubCli);
             verify.Enabled=newer;
             open.Enabled=!busy && staged is not null;
+            restart.Enabled=newer && restartManager is not null && candidate!.Version>=new Version(0,5,11);
             close.Text=busy?"Cancel / close":"Close";
         }
         void Save()
@@ -128,14 +134,14 @@ internal static class DesktopUpdateDialog
             if(busy)return;
             busy=true;Refresh();
             try { await action(); }
-            catch(OperationCanceledException) { if(!form.IsDisposed)status.AppendText("\r\nCanceled or timed out. Nothing installed."); }
-            catch(Exception e) when(e is IOException or HttpRequestException or InvalidDataException or UnauthorizedAccessException or
+            catch(OperationCanceledException) { if(!form.IsDisposed)status.AppendText("\r\nCanceled or timed out. Running version unchanged; a verified retained copy may remain."); }
+            catch(Exception e) when(e is IOException or TimeoutException or HttpRequestException or InvalidDataException or UnauthorizedAccessException or
                 JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or System.ComponentModel.Win32Exception)
             { if(!form.IsDisposed)status.AppendText("\r\nVerification/check failed: "+e.Message); }
             finally
             {
                 busy=false;
-                if (!form.IsDisposed) { if (closeAfterCancel) form.Close(); else Refresh(); }
+                if (!form.IsDisposed) { if (closeAfterCancel || switched) form.Close(); else Refresh(); }
             }
         }
         async Task Check()
@@ -177,11 +183,41 @@ internal static class DesktopUpdateDialog
                 if(form.IsDisposed)return;
                 staged=result;
                 status.Text="VERIFIED STAGING COMPLETE\r\n"+result.Executable+"\r\nEXE SHA-256: "+result.Digest+
-                    "\r\n\r\nThe file is unsigned. Scan and review it. Exit all current Server/Viewer/Setup processes (including tray) before installing."+
-                    (kind==DesktopUpdateKind.Manager?" For Manager, close the old EXE and copy the verified files to a durable user-selected folder before using the new EXE; LocalAppData settings remain.":"")+
+                    "\r\n\r\nThe file is unsigned. Scan and review it."+
+                    (kind==DesktopUpdateKind.Manager?" For Manager, use Update & Restart or close only Manager and copy the verified files to a durable folder; LocalAppData settings remain.":" Exit all current Server/Viewer/Setup processes (including tray) before installing.")+
                     "\r\nStaging is temporary; retain the original downloaded package and corresponding source.";
             });
         }
+        restart.Click+=async (_,_)=>{
+            var a=candidate;
+            if(a is null||restartManager is null||a.Version<=current||a.Version<new Version(0,5,11))return;
+            string? path=null;
+            bool cli=File.Exists(DesktopUpdateCatalog.GitHubCli);
+            if(cli)
+            {
+                var choice=MessageBox.Show(form,"Download this exact artifact using your existing GitHub CLI login?\r\nYes: download\r\nNo: select original ZIP\r\nCancel: leave unchanged",
+                    "Update Manager app",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2);
+                if(choice==DialogResult.Cancel)return;
+                cli=choice==DialogResult.Yes;
+            }
+            if(!cli)
+            {
+                using var pick=new OpenFileDialog{Filter="Original Actions ZIP|*.zip",CheckFileExists=true};
+                if(pick.ShowDialog(form)!=DialogResult.OK)return;
+                path=pick.FileName;
+            }
+            if(MessageBox.Show(form,"Prepare and launch unsigned Manager "+a.PreviewVersion+
+                " from revision "+a.Revision+"?\r\nThe original Manager stays intact. Windows security checks still apply. "+
+                "Existing settings are retained. The Oracle Directory and other apps/services will NOT be updated or restarted.",
+                "Confirm local Manager update",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            await Run(async ()=>{
+                status.Text="Rechecking reviewed artifact, verifying and retaining a separate Manager copy...";
+                var confirmed=await DesktopUpdateCatalog.FindAsync(kind,a.Branch,lifetime.Token,a.Run);
+                if(confirmed!=a)throw new InvalidDataException("Reviewed artifact changed; check again.");
+                await restartManager(a,path,lifetime.Token);
+                switched=true;
+            });
+        };
         channel.SelectedIndexChanged+=(_,_)=>{Invalidate();Save();};
         auto.CheckedChanged+=(_,_)=>Save();
         check.Click+=async (_,_)=>await Check();
@@ -201,5 +237,6 @@ internal static class DesktopUpdateDialog
         form.FormClosing+=(_,e)=>{if(busy){e.Cancel=true;closeAfterCancel=true;lifetime.Cancel();status.AppendText("\r\nCanceling operation...");}};
         form.Shown+=async (_,_)=>await Check();
         form.ShowDialog(owner);
+        return switched;
     }
 }

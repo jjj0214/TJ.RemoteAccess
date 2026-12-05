@@ -38,11 +38,13 @@ internal static class LabIdDialogs
         return settings;
     }
 
-    internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate)
+    internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate,
+        Func<string> idPasswordStatus, Action<IWin32Window> configureIdPassword)
     {
         string pin = LabCertificates.Hash(certificate);
         var existing = LoadServer();
         using var dialog = NewDialog("Server ID access (direct TLS)");
+        dialog.Height = 660;
         var enabled = new CheckBox { Text = "HTTPS directory",
             Checked = existing.Enabled, AutoSize = true };
         var lan = new CheckBox { Text = "LAN discovery (IPv4)",
@@ -75,7 +77,22 @@ internal static class LabIdDialogs
             PlaceholderText = "Optional reachable LAN/public IP" };
         var routedNetworks = new TextBox { Text = existing.RoutedNetworks, Dock = DockStyle.Fill,
             PlaceholderText = "Optional: 192.168.110.0/24 or exact viewer IP/32" };
-        var table = NewTable(7);
+        var passwordPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        var passwordStatus = new Label { AutoSize = true, Padding = new Padding(0,7,12,0) };
+        var setPassword = new Button { Text = "Set / change ID password...", AutoSize = true };
+        void RefreshPasswordStatus()
+        {
+            passwordStatus.Text = idPasswordStatus();
+        }
+        RefreshPasswordStatus();
+        passwordPanel.Controls.Add(passwordStatus);
+        passwordPanel.Controls.Add(setPassword);
+        setPassword.Click += (_,_) => {
+            try { configureIdPassword(dialog); RefreshPasswordStatus(); }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
+            { MessageBox.Show(dialog,ex.Message,"ID password settings",MessageBoxButtons.OK,MessageBoxIcon.Warning); }
+        };
+        var table = NewTable(8);
         Row(table, "Server identity", idBar, 0);
         Row(table, "HTTPS directory", directory, 1);
         Row(table, "Advertised IP", address, 2);
@@ -83,12 +100,14 @@ internal static class LabIdDialogs
         Row(table, "Approved STUN", stun, 4);
         Row(table, "Local ID access", lanInteractive, 5);
         Row(table, "Allowed routed CIDRs", routedNetworks, 6);
+        Row(table, "ID password", passwordPanel, 7);
         AddNote(table, "LAN approval access is opt-in: requires LAN discovery, Directory, same-subnet discovery ticket and TLS. " +
             "TCP uses the Server port + 2; UDP discovery uses 15546. Routed access is optional: enter only approved private source CIDRs. " +
             "Advertised IP may be set to the exact private Server IPv4 for automatic ID routing; this publishes that address to the Directory. " +
             "No firewall changes are automatic. " +
             "External P2P needs an HTTPS directory and an approved STUN server. " +
-            "New ID requests allow local approval or the configured Password access password. " +
+            "ID password set: password required, no local approval popup. Not set: local approval required. " +
+            "ID password changes are saved separately and may restart the active Server. Direct-IP password TLS is independent. " +
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
             "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
             "Stop/start Server after saving.");
@@ -206,7 +225,7 @@ internal static class LabIdDialogs
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
             "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
-            "to the approved network/directory. New external requests can be approved locally or use the configured password. TLS remains mandatory.",
+            "to the approved network/directory. ID authentication requires the configured ID password, or local approval if no ID password is set. TLS remains mandatory.",
             "Enable ID discovery", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         LabCertificates.WriteSettings(ServerSettingsPath,

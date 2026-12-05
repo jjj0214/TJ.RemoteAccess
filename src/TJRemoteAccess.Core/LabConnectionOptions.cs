@@ -80,7 +80,7 @@ internal static class LabViewerConnectionOptionsDialog
             Checked = current.AutoReconnect
         };
         var autoId = new CheckBox {
-            Text = "Retry ID once after a transport timeout (new approval)", AutoSize = true,
+            Text = "Retry ID once after transport timeout (reauthenticate)", AutoSize = true,
             Checked = current.AutoReconnectId
         };
 #if !TJRA_STANDALONE_PREVIEW
@@ -107,8 +107,8 @@ internal static class LabViewerConnectionOptionsDialog
             Dock = DockStyle.Fill,
             Text = "JPEG/FPS settings are shared by all viewers and applied only " +
                    "by the active Controller. View-only requires reconnect. " +
-                   "ID retry requires fresh approval/password. No reconnect after ambiguous EOF or authentication denial. " +
-                   "Auto-reconnect never stores or reuses passwords. " +
+                   "ID retry reauthenticates with approval or an explicitly saved password. No retry after authentication denial. " +
+                   "Passwords are not stored in Connection Options. " +
                    "Ctrl+Alt+Del / Winlogon / UAC are not supported.",
             AutoSize = false
         };

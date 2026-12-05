@@ -3,11 +3,13 @@ using System.Text.Json;
 
 namespace TJ.RemoteAccess.Lab;
 
-// Successful authenticated sessions only. No credentials, ephemeral client
-// identities, images, or permission grants are saved by this catalog.
+// Successful authenticated sessions only. Optional password ciphertext is
+// DPAPI-bound to the current Windows user and exact verified auth scope.
+// No plaintext passwords, temporary identities, or grants are persisted.
 internal sealed record LabRecentServer(string Pin, string Alias, DateTimeOffset LastConnectedUtc,
     string Route, string ProfileId = "", string Directory = "", string Stun = "",
-    bool Password = false, bool Interactive = false, bool TryLan = true, bool P2p = true, string LanHint = "", bool Favorite = false)
+    bool Password = false, bool Interactive = false, bool TryLan = true, bool P2p = true, string LanHint = "", bool Favorite = false,
+    string ProtectedPassword = "")
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string ServerId => LabIdDirectory.IdFromPin(Pin);
@@ -15,6 +17,12 @@ internal sealed record LabRecentServer(string Pin, string Alias, DateTimeOffset 
     public string DisplayName => string.IsNullOrWhiteSpace(Alias) ? LabIdDirectory.DisplayId(ServerId) : Alias;
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsId => Directory.Length > 0;
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? PasswordScope => IsId && Interactive ? "id-interactive\n" + Pin + "\n" + Directory :
+        IsId && Password ? "id-password-tls\n" + Pin + "\n" + Directory :
+        ProfileId.Length > 0 ? "password-profile\n" + Pin + "\n" + ProfileId + "\n" + Directory : null;
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool HasSavedPassword => !string.IsNullOrEmpty(ProtectedPassword);
 }
 
 internal sealed class LabRecentServerStore
@@ -44,7 +52,8 @@ internal sealed class LabRecentServerStore
             entry.Route.Any(char.IsControl) || entry.ProfileId is null || entry.ProfileId.Length > 64 ||
             (entry.ProfileId.Length > 0 && !Guid.TryParseExact(entry.ProfileId, "N", out _)) ||
             entry.Directory is null || entry.Stun is null || entry.Stun.Length > 512 ||
-            entry.Stun.Any(char.IsControl) || (entry.Interactive && entry.Password))
+            entry.Stun.Any(char.IsControl) || (entry.Interactive && entry.Password) ||
+            entry.ProtectedPassword is null || entry.ProtectedPassword.Length > LabSavedPasswordProtection.MaxCiphertextCharacters)
             throw new InvalidDataException("Invalid recent server entry.");
         if (entry.IsId)
         {
@@ -99,7 +108,9 @@ internal sealed class LabRecentServerStore
     internal IReadOnlyList<LabRecentServer> Load() => WithLock(Read);
     internal void RecordSuccessful(LabRecentServer entry)
     {
-        var valid = Normalize(entry);
+        // Only SavePassword may introduce a credential, never connection history.
+        if (entry is null) throw new InvalidDataException("Invalid recent server entry.");
+        var valid = Normalize(entry with { ProtectedPassword = "" });
         WithLock(() =>
         {
             var entries = Read();
@@ -110,7 +121,8 @@ internal sealed class LabRecentServerStore
             if (prior is not null)
                 valid = !valid.IsId && prior.IsId
                     ? prior with { LastConnectedUtc = valid.LastConnectedUtc, Route = valid.Route }
-                    : valid with { Alias = prior.Alias, Favorite = prior.Favorite, LanHint = valid.IsId && valid.LanHint.Length == 0 ? prior.LanHint : valid.LanHint };
+                    : valid with { Alias = prior.Alias, Favorite = prior.Favorite, LanHint = valid.IsId && valid.LanHint.Length == 0 ? prior.LanHint : valid.LanHint,
+                        ProtectedPassword = prior.PasswordScope == valid.PasswordScope ? prior.ProtectedPassword : "" };
             entries.Insert(0, valid);
             Save(entries.OrderByDescending(e => e.Favorite).ThenByDescending(e => e.LastConnectedUtc).Take(Capacity).ToList());
             return true;
@@ -126,6 +138,50 @@ internal sealed class LabRecentServerStore
         string address = tryLan ? LabLanDiscovery.ParseHint(hint)?.ToString() ?? "" : "";
         return Normalize(e with { TryLan = tryLan, P2p = p2p, LanHint = address });
     });
+    internal void SavePassword(LabRecentServer reviewed, string password)
+    {
+        string scope = Normalize(reviewed).PasswordScope ?? throw new InvalidDataException("This server does not support saved passwords.");
+        string encrypted = LabSavedPasswordProtection.Protect(password, scope);
+        Change(reviewed.Pin, current =>
+        {
+            if (current.PasswordScope != scope) throw new InvalidDataException("Server identity or authentication settings changed. Refresh the list.");
+            return current with { ProtectedPassword = encrypted };
+        });
+    }
+    internal LabSavedPassword? LoadPassword(LabRecentServer target)
+    {
+        var scope = Normalize(target).PasswordScope;
+        if (scope is null) return null;
+        var match = WithLock(() => Read().SingleOrDefault(e => e.PasswordScope == scope));
+        return match is { HasSavedPassword: true }
+            ? new LabSavedPassword(scope, match.ProtectedPassword,
+                LabSavedPasswordProtection.Unprotect(match.ProtectedPassword, scope)) : null;
+    }
+    internal void ForgetPassword(LabRecentServer reviewed)
+    {
+        string? scope = Normalize(reviewed).PasswordScope;
+        Change(reviewed.Pin, current =>
+        {
+            if (scope is null || current.PasswordScope != scope)
+                throw new InvalidDataException("Server authentication settings changed. Refresh the list.");
+            return current with { ProtectedPassword = "" };
+        });
+    }
+    internal void ForgetRejectedPassword(LabSavedPassword rejected)
+    {
+        WithLock(() =>
+        {
+            var entries = Read();
+            int i = entries.FindIndex(e => e.PasswordScope == rejected.Scope &&
+                e.ProtectedPassword == rejected.Ciphertext);
+            if (i >= 0)
+            {
+                entries[i] = entries[i] with { ProtectedPassword = "" };
+                Save(entries);
+            }
+            return true;
+        });
+    }
     internal void Remove(string pin) => Change(pin, _ => null);
     private void Change(string pin, Func<LabRecentServer, LabRecentServer?> transform)
     {

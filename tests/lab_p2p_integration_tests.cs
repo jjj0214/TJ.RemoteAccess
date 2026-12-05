@@ -152,11 +152,12 @@ public class LabP2pIntegrationTests
                         var admission = await LabInteractiveAuth.AuthenticateServerAsync(tls,
                             interactiveAuth == 2,
                             (decision, _) => {
-                                if (interactiveAuth == 1) decision.TryLocal(LabRole.ViewOnly);
+                                Assert.Equal(1,interactiveAuth); // password-only must not invoke local approval
+                                decision.TryLocal(LabRole.ViewOnly);
                             },
                             candidate => candidate == "test-123456" ?
                                 new LabInteractiveGrant(LabRole.Controller, "test-verifier") : null,
-                            token);
+                            token,passwordRequired:interactiveAuth==2);
                         Assert.Equal(interactiveAuth == 1 ? LabRole.ViewOnly : LabRole.Controller,
                             admission.Grant.Role);
                         Assert.Equal(interactiveAuth == 1 ? null : "test-verifier", admission.Grant.PasswordVerifier);

@@ -90,7 +90,7 @@ public sealed class LabInteractiveAuthTests
         internal Task<LabInteractiveAdmission> Admission { get; private set; } = null!;
         private Harness(TcpClient viewer, TcpClient server) { _viewer = viewer; _server = server; }
         internal static async Task<Harness> Create(bool passwordAvailable = true, TimeSpan? timeout = null,
-            Func<string, LabInteractiveGrant?>? verify = null)
+            Func<string, LabInteractiveGrant?>? verify = null, bool passwordRequired = false)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -104,7 +104,7 @@ public sealed class LabInteractiveAuthTests
                     ct.Register(() => h.PromptClosed.TrySetResult());
                 },
                 verify ?? (pw => pw == "123456" ? new LabInteractiveGrant(LabRole.Controller, "test-verifier") : null),
-                h._stop.Token, timeout);
+                h._stop.Token, timeout, passwordRequired);
             return h;
         }
         internal async Task Start(bool passwordAvailable = true)
@@ -134,6 +134,45 @@ public sealed class LabInteractiveAuthTests
             try { await Admission; } catch (Exception) { }
             _write.Dispose(); _stop.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task RequiredPasswordDoesNotOpenApprovalPrompt()
+    {
+        await using var h=await Harness.Create(passwordRequired:true);
+        await h.Start();
+        Assert.Null(h.Approval);
+        await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("wrong1"));
+        await h.Result(LabInteractiveAuth.Retry);
+        Assert.Null(h.Approval);
+        Assert.False(h.Admission.IsCompleted);
+        await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("123456"));
+        await h.Result(LabInteractiveAuth.Accept);
+        Assert.Equal("test-verifier",(await h.Finish()).Grant.PasswordVerifier);
+    }
+
+    [Fact]
+    public async Task RequiredButThrottledPasswordNeverFallsBackToApproval()
+    {
+        await using var h=await Harness.Create(passwordAvailable:false,passwordRequired:true);
+        await h.Start(false);
+        await h.Result(LabInteractiveAuth.Reject);
+        Assert.Null(h.Approval);
+        await Assert.ThrowsAsync<AuthenticationException>(async()=>await h.Admission);
+    }
+
+    [Fact]
+    public async Task RequiredPasswordFiveFailuresEndAdmissionWithoutApproval()
+    {
+        await using var h=await Harness.Create(passwordRequired:true);
+        await h.Start();
+        for(int i=0;i<5;i++)
+        {
+            await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("wrong1"));
+            await h.Result(i==4?LabInteractiveAuth.Reject:LabInteractiveAuth.Retry);
+        }
+        Assert.Null(h.Approval);
+        await Assert.ThrowsAsync<AuthenticationException>(async()=>await h.Admission);
     }
 
     [Fact]

@@ -64,6 +64,44 @@ public sealed class LabPasswordModeTests : IDisposable
         Assert.False(access.IsSessionAuthorized(current.VerifierBase64, false));
     }
 
+    [Fact]
+    public void IdPolicyMigratesOldVerifierOnceAndDoesNotOpenIpPasswordPort()
+    {
+        var ip=Store;
+        var id=LabPasswordAccess.CreateIdPolicy(ip);
+        Assert.False(id.Current().Enabled);
+        id.Configure(Secret,true);
+        Assert.True(id.TryAuthenticate(Secret,out var old));
+        Assert.False(ip.Current().Enabled);
+        ip.Configure("another ip password",false);
+        Assert.False(id.Verify("another ip password"));
+        Assert.True(id.Verify(Secret));
+        Assert.True(ip.Verify("another ip password"));
+        id.Configure("another id password",false);
+        Assert.False(id.IsSessionAuthorized(old.VerifierBase64,false));
+        Assert.True(ip.Verify("another ip password"));
+        id.Disable();
+        Assert.False(id.Current().Enabled);
+        Assert.True(ip.Current().Enabled);
+        Assert.False(LabPasswordAccess.CreateIdPolicy(ip).Current().Enabled);
+        Assert.DoesNotContain(Secret,File.ReadAllText(id.SettingsFile),StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExistingSharedPasswordIsCopiedWithoutPlaintextThenIndependent()
+    {
+        var ip=Store;ip.Configure(Secret,true);
+        var id=LabPasswordAccess.CreateIdPolicy(ip);
+        Assert.True(id.Verify(Secret));
+        Assert.True(id.Current().CanControl);
+        Assert.NotEqual(ip.SettingsFile,id.SettingsFile);
+        ip.Disable();
+        Assert.True(id.Verify(Secret));
+        Assert.False(ip.Verify(Secret));
+        File.WriteAllText(id.SettingsFile,"{invalid");
+        Assert.Throws<InvalidDataException>(()=>LabPasswordAccess.CreateIdPolicy(ip).Current());
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("tiny")]

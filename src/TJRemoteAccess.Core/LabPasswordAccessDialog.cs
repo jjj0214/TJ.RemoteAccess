@@ -9,11 +9,12 @@ internal static class LabPasswordAccessDialog
 {
     internal static void Show(IWin32Window owner, LabPasswordAccess access,
                               LabServerSettings settings,
-                              System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
+                              System.Security.Cryptography.X509Certificates.X509Certificate2 cert, bool idOnly = false)
     {
         using var form = new Form {
-            Text = "Password access (TLS required, separate port)",
-            Width = 680, Height = 390, MinimumSize = new Size(590, 350),
+            Text = idOnly ? "ID password (encrypted TLS)" : "IP password access (TLS required, separate port)",
+            Width = 750, Height = 460, MinimumSize = new Size(640, 410),
+            AutoScaleMode = AutoScaleMode.Dpi, AutoScaleDimensions = new SizeF(96F,96F),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false
@@ -29,8 +30,8 @@ internal static class LabPasswordAccessDialog
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
-        var password = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true };
-        var again = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true };
+        var password = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 128 };
+        var again = new TextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true, MaxLength = 128 };
         var controller = new CheckBox {
             Text = "Allow remote keyboard / mouse (default: View only)",
             Checked = settingsNow.CanControl, Dock = DockStyle.Fill
@@ -40,7 +41,7 @@ internal static class LabPasswordAccessDialog
         Row("New password", password, 0);
         Row("Confirm password", again, 1);
         Row("Password access", new Label {
-            Text = settingsNow.Enabled ? "Enabled" : "Disabled",
+            Text = settingsNow.Enabled ? (idOnly ? "Required (no approval popup)" : "Enabled") : (idOnly ? "Not set (local approval)" : "Disabled"),
             AutoSize = true, Anchor = AnchorStyles.Left
         }, 2);
         Row("Password privileges", controller, 3);
@@ -48,10 +49,12 @@ internal static class LabPasswordAccessDialog
         var info = new Label {
             Dock = DockStyle.Fill,
 #if TJRA_STANDALONE_PREVIEW
-            Text = $"Password TLS port: {settings.Port + 1} (certificate port: {settings.Port}).\n" +
-                   "Viewer > Connect (ID or IP)...: enter IP + password. No Viewer certificate required.\n" +
-                   "FIRST connection: verify the shown SHA-256 against 'Copy Server pin'.\n" +
-                   "TLS always encrypted. No password is saved in the Viewer."
+            Text = idOnly ? "Set 6..128 printable characters. ID connections require this password without local approval.\n" +
+                   "Disable password to require local approval instead. This does not enable the separate IP password port.\n" +
+                   "Viewer can explicitly save it for this verified Server. Changing the policy disconnects existing viewers." :
+                   $"Password TLS port: {settings.Port + 1} (certificate port: {settings.Port}).\n" +
+                   "Viewer > Connect (ID or IP)...: enter IP + password. Verify the full Server SHA-256 on first use.\n" +
+                   "Recent servers can optionally retain the password encrypted for the current Windows user. ID password is independent."
 #else
             Text = $"Password TLS port: {settings.Port + 1} (certificate port: {settings.Port}).\n" +
                    "Use Viewer > Add password server and copy this SHA-256 pin using a trusted channel.\n" +
@@ -73,6 +76,7 @@ internal static class LabPasswordAccessDialog
         ActionButton("Copy Server pin", () => Clipboard.SetText(pin));
         ActionButton("Disable password", () => {
             if (MessageBox.Show(form,
+                    idOnly ? "Disable the ID password and require local approval for new ID sessions? Active viewers will be disconnected." :
                     "Disable password authentication and revoke all current password sessions?",
                     "Disable password access", MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning) != DialogResult.Yes) return;
@@ -81,6 +85,7 @@ internal static class LabPasswordAccessDialog
                 access.Disable();
 #if TJRA_STANDALONE_PREVIEW
                 MessageBox.Show(form,
+                    idOnly ? "ID password disabled. New ID connections require local approval. Active Server will restart." :
                     "Password access disabled. Active Server will restart and revoke existing sessions.",
                     "Password disabled");
 #else
@@ -99,12 +104,17 @@ internal static class LabPasswordAccessDialog
             {
                 if (password.Text != again.Text)
                     throw new InvalidDataException("Passwords do not match.");
+                if (!LabPasswordAccess.ValidPassword(password.Text))
+                    throw new InvalidDataException("Password must be 6..128 printable characters (max 256 UTF-8 bytes).");
+                if (idOnly && MessageBox.Show(form, "Require this ID password without local approval? Active sessions will be disconnected if Server is running. The separate IP password is unchanged.",
+                    "Set ID password", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                 access.Configure(password.Text, controller.Checked);
 #if TJRA_STANDALONE_PREVIEW
                 MessageBox.Show(form,
                     "Password verifier saved; plaintext password was NOT stored.\n" +
                     "Active Server will restart TLS listeners and disconnect existing sessions.\n" +
-                    "Viewer: Connect (ID or IP)... using IP on port " + (settings.Port + 1) + ".",
+                    (idOnly ? "Viewer: connect by Server ID using this password. No approval popup." :
+                    "Viewer: Connect (ID or IP)... using IP on port " + (settings.Port + 1) + "."),
                     "Password access configured");
 #else
                 MessageBox.Show(form,

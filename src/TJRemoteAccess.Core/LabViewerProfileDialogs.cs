@@ -93,7 +93,7 @@ internal static class LabViewerProfileDialogs
     internal static void ShowIdentity(IWin32Window owner, LabViewerProfile profile)
     {
         string identity = profile.AuthMode == "Password" ?
-            "Password TLS (no client certificate; password is never saved)" :
+            "Password TLS (no client certificate; optional saved password in Recent servers)" :
             $"Client certificate thumbprint: {profile.ClientCertificateThumbprint}";
         MessageBox.Show(owner,
             $"Profile: {profile.Name}\nHost: {profile.Host}:{profile.Port}\n\n" +

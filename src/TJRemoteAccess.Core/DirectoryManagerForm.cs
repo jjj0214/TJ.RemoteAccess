@@ -17,6 +17,11 @@ internal static class Program
                 script.Contains("tjra-directory-upgrade.lock", StringComparison.Ordinal) &&
                 ManagerCore.InspectCommand(script).EndsWith(" tjra-inspect inspect", StringComparison.Ordinal) ? 0 : 1;
         }
+        if (args.Length==3 && args[0]=="--update-handoff")
+        {
+            ApplicationConfiguration.Initialize();
+            return ManagerAppHandoff.RunChild(args[1],args[2]);
+        }
         if (args.Length != 0) return 2;
         ApplicationConfiguration.Initialize();
         Application.Run(new ManagerForm());
@@ -36,7 +41,12 @@ internal sealed class ManagerForm : Form
     private readonly Label summary = new() { AutoSize = true, Text = "Current: not checked | Package: not selected" };
     private readonly ManagerLocalState localState = ManagerLocalState.ForCurrentUser();
     private string lastZipFolder = "", currentRevision = "", currentVersion = "", packageVersion = "";
-    private readonly TableLayoutPanel layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(12) };
+    private readonly TableLayoutPanel layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 8, Padding = new Padding(12) };
+    private readonly FlowLayoutPanel appUpdates = new() { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+    private readonly ManagerAppStore appStore = ManagerAppStore.ForCurrentUser();
+    private ManagerAppHandoff? pendingHandoff;
+    private FileStream? pendingHandoffGate;
+    private bool handoffPending;
     private readonly FlowLayoutPanel operations = new() { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
     private readonly FlowLayoutPanel packages = new() { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
     private DirectoryArtifact? artifact;
@@ -44,15 +54,16 @@ internal sealed class ManagerForm : Form
     private string? ownedDownload;
     private bool busy;
 
-    internal ManagerForm()
+    internal ManagerForm(bool handoffPending=false)
     {
+        this.handoffPending=handoffPending;
         Text = "TJ.RemoteAccess Directory Manager v" + TJ.RemoteAccess.Updates.DesktopUpdateCatalog.InstalledVersion().ToString(3) + "-preview";
         AutoScaleMode = AutoScaleMode.Dpi;
         MinimumSize = new Size(860, 560);
         Size = new Size(1120, 720);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10);
-        for (int i = 0; i < 5; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 6; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -71,11 +82,12 @@ internal sealed class ManagerForm : Form
         keyRow.Controls.Add(browseKey, 1, 0);
         keyRow.Controls.Add(rememberKey, 2, 0);
         layout.Controls.Add(keyRow, 0, 1);
-        layout.Controls.Add(operations, 0, 2);
-        layout.Controls.Add(packages, 0, 3);
-        layout.Controls.Add(summary, 0, 4);
-        layout.Controls.Add(output, 0, 5);
-        layout.Controls.Add(status, 0, 6);
+        layout.Controls.Add(appUpdates, 0, 2);
+        layout.Controls.Add(operations, 0, 3);
+        layout.Controls.Add(packages, 0, 4);
+        layout.Controls.Add(summary, 0, 5);
+        layout.Controls.Add(output, 0, 6);
+        layout.Controls.Add(status, 0, 7);
         Controls.Add(layout);
         channel.Items.Add("feature/chatgpt-id-relay-connection");
         channel.Items.Add("main");
@@ -89,6 +101,15 @@ internal sealed class ManagerForm : Form
         rememberKey.CheckedChanged += (_, _) => SavePreferences();
         channel.SelectedIndexChanged += (_, _) => { InvalidateArtifact(); SavePreferences(); };
         run.TextChanged += (_, _) => InvalidateArtifact();
+        appUpdates.Controls.Add(new Label {Text="Manager app (this PC)",AutoSize=true,Padding=new Padding(0,6,8,0)});
+        appUpdates.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Manager,PrepareManagerUpdateAsync));
+        var retained=new Button{Text="Installed Manager versions...",AutoSize=true};
+        retained.Click+=(_,_)=>ShowRetainedManagers();
+        appUpdates.Controls.Add(retained);
+        var currentFolder=new Button{Text="Open current app folder",AutoSize=true};
+        currentFolder.Click+=(_,_)=>OpenAppFolder(AppContext.BaseDirectory);
+        appUpdates.Controls.Add(currentFolder);
+        operations.Controls.Add(new Label{Text="Oracle Directory (remote)",AutoSize=true,Padding=new Padding(0,6,8,0)});
         Add(operations, "Check status", async () => {
             output.Text = "Checking server over SSH...";
             string check = await ManagerCore.PreflightAsync(Key(), SetProgress);
@@ -137,11 +158,7 @@ internal sealed class ManagerForm : Form
             Process.Start(new ProcessStartInfo(localState.Folder) { UseShellExecute = true });
             return Task.CompletedTask;
         });
-        operations.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Manager));
-        Add(operations, "Manager downloads", () => {
-            Process.Start(new ProcessStartInfo("https://github.com/" + ManagerCore.Repository + "/actions/workflows/directory-manager.yml") { UseShellExecute = true });
-            return Task.CompletedTask;
-        });
+        // Local application updates are separate from remote Directory changes.
         packages.Controls.Add(new Label { Text = "Channel", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
         packages.Controls.Add(channel);
         packages.Controls.Add(new Label { Text = "Run ID (optional)", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
@@ -208,7 +225,7 @@ internal sealed class ManagerForm : Form
             string result = await ManagerCore.ApplyAsync(sshKey, selectedZip, a, current, SetProgress);
             await VerifySwitchAsync(sshKey, result, a.Revision, "Update");
         });
-        Add(packages, "Rollback...", async () => {
+        Add(packages, "Rollback Directory...", async () => {
             string sshKey = Key();
             string check = await ManagerCore.PreflightAsync(sshKey, SetProgress);
             SetCurrent(check);
@@ -233,8 +250,147 @@ internal sealed class ManagerForm : Form
         });
         FormClosing += (_, e) => {
             if (busy) { e.Cancel = true; status.Text = "Operation active. Closing cannot cancel remote work safely."; }
-            else { SavePreferences(); ClearZip(); }
+            else if (pendingHandoff is not null && !pendingHandoff.IsReady)
+            {
+                ReleasePendingHandoff();e.Cancel=true;
+                status.Text="New Manager exited; this version remains active.";
+            }
+            else if(!this.handoffPending) { SavePreferences(); ClearZip(); }
         };
+        FormClosed+=(_,_)=>{
+            if(pendingHandoff is not null)
+            {
+                try { pendingHandoff.Commit(); }
+                catch(Exception e) when(e is IOException or InvalidOperationException or UnauthorizedAccessException)
+                { MessageBox.Show("New Manager startup was not confirmed. Reopen the retained original version.","Manager update"); }
+                finally { ReleasePendingHandoff(); }
+            }
+        };
+        if(this.handoffPending)
+        {
+            Enabled=false;
+            status.Text="Waiting for the previous Manager to finish the local handoff...";
+        }
+    }
+
+    internal void CompleteAppHandoff()
+    {
+        handoffPending=false;
+        Enabled=true;
+        status.Text="Manager app ready. Oracle Directory unchanged.";
+        Record("Manager app","Activated");
+    }
+    private async Task PrepareManagerUpdateAsync(TJ.RemoteAccess.Updates.DesktopUpdate artifact,string? zip,CancellationToken stop)
+    {
+        await BeginManagerSwitchAsync(ct=>appStore.PrepareAsync(artifact,
+            TJ.RemoteAccess.Updates.DesktopUpdateCatalog.InstalledVersion(),zip,ct),stop);
+    }
+    private async Task BeginManagerSwitchAsync(Func<CancellationToken,Task<ManagerAppCopy>> select,CancellationToken stop)
+    {
+        if(busy || handoffPending || pendingHandoff is not null || pendingHandoffGate is not null)
+            throw new InvalidOperationException("Finish the current Manager operation first.");
+        SavePreferences();
+        FileStream? gate=appStore.Lock();
+        try
+        {
+            var copy=await select(stop);
+            var handoff=await ManagerAppHandoff.StartAsync(appStore,copy,stop);
+            if(stop.IsCancellationRequested)
+            {
+                handoff.Dispose();
+                stop.ThrowIfCancellationRequested();
+            }
+            pendingHandoff=handoff;
+            pendingHandoffGate=gate;
+            gate=null;
+        }
+        finally { gate?.Dispose(); }
+    }
+    private void ReleasePendingHandoff()
+    {
+        try { pendingHandoff?.Dispose(); }
+        finally
+        {
+            pendingHandoff=null;
+            pendingHandoffGate?.Dispose();
+            pendingHandoffGate=null;
+        }
+    }
+    private void OpenAppFolder(string path)
+    {
+        try { Process.Start(new ProcessStartInfo(path){UseShellExecute=true}); }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        { MessageBox.Show(this,e.Message,"Manager app folder"); }
+    }
+    private void ShowRetainedManagers()
+    {
+        if(busy||handoffPending||pendingHandoff is not null)return;
+        try
+        {
+            var copies=appStore.List();
+            using var d=new Form{Text="Installed Manager versions (local only)",StartPosition=FormStartPosition.CenterParent,
+                ClientSize=new Size(660,260),MinimumSize=new Size(560,260),AutoScaleMode=AutoScaleMode.Dpi,
+                MinimizeBox=false,MaximizeBox=false};
+            using var stop=new CancellationTokenSource();
+            var table=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=4};
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            table.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var list=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Top};
+            list.Items.AddRange(copies.Cast<object>().ToArray());
+            var details=new Label{Dock=DockStyle.Fill,AutoEllipsis=true};
+            var actions=new FlowLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,WrapContents=true};
+            var use=new Button{Text="Switch to selected version...",AutoSize=true};
+            var open=new Button{Text="Open versions folder",AutoSize=true};
+            var close=new Button{Text="Close",AutoSize=true};
+            bool switching=false,success=false,closeRequested=false;
+            void Refresh()
+            {
+                var c=list.SelectedItem as ManagerAppCopy;
+                bool same=c is not null&&string.Equals(Path.Combine(appStore.Folder(c),ManagerAppStore.ExeName),
+                    Environment.ProcessPath,StringComparison.OrdinalIgnoreCase);
+                details.Text=c is null?"No retained copies yet. The original portable Manager remains at its existing path.":
+                    c.Artifact.PreviewVersion+" / "+c.Artifact.Revision+"\r\nEXE SHA-256: "+c.Hashes[ManagerAppStore.ExeName]+
+                    (same?"\r\nCurrently running.":"\r\nExplicit switch only; all files are reverified before launch.");
+                use.Enabled=!switching&&c is not null&&!same;
+                list.Enabled=open.Enabled=!switching;
+            }
+            list.SelectedIndexChanged+=(_,_)=>Refresh();
+            if(list.Items.Count>0)list.SelectedIndex=0;
+            use.Click+=async (_,_)=>{
+                if(switching||list.SelectedItem is not ManagerAppCopy c)return;
+                if(MessageBox.Show(d,"Launch retained unsigned Manager "+c.Artifact.PreviewVersion+
+                    "? This can be an older version. Oracle Directory will not change.",
+                    "Confirm local version switch",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+                switching=true;Refresh();
+                try
+                {
+                    await BeginManagerSwitchAsync(_=>Task.FromResult(c),stop.Token);
+                    success=true;
+                }
+                catch(Exception e) when(e is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or
+                    InvalidOperationException or InvalidDataException or System.Text.Json.JsonException or ArgumentException or System.ComponentModel.Win32Exception)
+                {details.Text="Version switch not completed: "+ManagerProcessException.SafeDiagnostic(e.Message);}
+                finally
+                {
+                    switching=false;
+                    if(success||closeRequested)d.Close();
+                    else {list.Enabled=open.Enabled=use.Enabled=true;}
+                }
+            };
+            open.Click+=(_,_)=>OpenAppFolder(appStore.Root);
+            close.Click+=(_,_)=>d.Close();
+            d.FormClosing+=(_,e)=>{if(switching){e.Cancel=true;closeRequested=true;stop.Cancel();}};
+            table.Controls.Add(new Label{AutoSize=true,Text="Previously verified copies. Existing Manager files and settings are not overwritten."},0,0);
+            table.Controls.Add(list,0,1);table.Controls.Add(details,0,2);
+            actions.Controls.AddRange(new Control[]{use,open,close});table.Controls.Add(actions,0,3);
+            d.Controls.Add(table);Refresh();
+            d.ShowDialog(this);
+            if(success)Close();
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException or InvalidOperationException)
+        {MessageBox.Show(this,e.Message,"Manager versions");}
     }
 
     private string Key() => File.Exists(key.Text) ? key.Text : throw new FileNotFoundException("Choose the existing SSH key.");
@@ -327,6 +483,7 @@ internal sealed class ManagerForm : Form
         b.Click += async (_, _) => {
             if (busy) return;
             busy = true;
+            appUpdates.Enabled = false;
             operations.Enabled = false;
             packages.Enabled = false;
             key.Parent!.Enabled = false;
@@ -343,7 +500,7 @@ internal sealed class ManagerForm : Form
                 Record(label, ex is ManagerProcessException pe ? "Failed exit " + (pe.ExitCode?.ToString() ?? "UNKNOWN") : "Failed or unconfirmed");
                 MessageBox.Show(this, detail, "Operation failed / unconfirmed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            finally { operations.Enabled = true; packages.Enabled = true; key.Parent!.Enabled = true; busy = false; }
+            finally { appUpdates.Enabled = true; operations.Enabled = true; packages.Enabled = true; key.Parent!.Enabled = true; busy = false; }
         };
     }
     private void ShowCode(string code)
