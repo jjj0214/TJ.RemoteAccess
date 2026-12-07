@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.20-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.21-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -49,7 +49,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.20-preview compact offline installer:**
+- **0.5.21-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -127,6 +127,29 @@ for concrete implementation blockers. The static audit never approves deployment
   be set together after confirmation; permissions and salted verifiers stay separate.
   Viewer canvas is double-buffered; Connection info reports received image size,
   decoded/presented frame counts, UI replacements, mean decode time and image bytes.
+  0.5.21 reuses capture bitmaps and exact RGB comparisons to avoid re-encoding
+  unchanged JPEG frames; Performance uses faster scaling and bounded JPEG adaptation.
+  TightVNC 2.8.90 is the comparative performance target, not a measured claim.
+  Automatic clipboard: Viewer > Clipboard > Automatic text sync (this session).
+  Both endpoints explicitly approve the current Controller session; newly copied
+  Unicode text (up to 16 KiB) is exchanged on a 150 ms Viewer timer. Preexisting
+  clipboard text is not sent when enabling. No file/image clipboard transfer,
+  content logging, permanent grant or grant across reconnect/desktop transition.
+  Legacy peers retain manual consent. UAC/secure desktop and lock-screen control
+  remain unavailable in this build. The M4 service-only authorization model now
+  binds approvals to a distinct verified consent instance, and models a one-time
+  local administrator preapproval for only the next verified consent transition.
+  Password, ordinary owner approval, unknown/credential/lock desktops and stale
+  connection, prompt or generation evidence cannot grant access. Agent suspension
+  or failure revokes the model state. Service status exposes UacControlState and
+  explicitly reports no privileged worker, verified classifier or transport.
+  These are synthetic policy tests and read-only diagnostics, NOT an installed
+  UAC control path. A separately verified worker and isolated Windows VM
+  acceptance remain mandatory before activation. After a protected-desktop
+  disconnect, the Viewer offers explicit reconnect to the same verified ID
+  or unchanged saved TLS profile, with a fresh authentication exchange and
+  no reuse of saved passwords or prior clipboard grants. This is a new
+  connection after local approval, not secure-desktop session continuity.
 - Directory Manager **0.5.14-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key

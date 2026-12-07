@@ -45,12 +45,28 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
 $statusFile = Join-Path $dir 'service-status.json'
 $runtime = $null
 $runtimeStatus = 'NotAvailable'
+$uacControlState = 'ServiceStatusUnavailable'
 if (Test-Path -LiteralPath $statusFile -PathType Leaf) {
     try {
         $runtime = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
         if ($runtime.RemoteAccessEnabled -eq $false -and
             $runtime.Component -eq 'TJRA.ControlService') {
             $runtimeStatus = 'Preview'
+            # This is reported readiness only, not an authorization decision.
+            # Legacy status files do not contain the new diagnostic fields.
+            $state = $runtime.PSObject.Properties['UacControlState']
+            if ($null -ne $state -and $state.Value -in @(
+                'PolicyNotEnrolled','PolicyRejected','PrivilegedWorkerNotImplemented')) {
+                $uacControlState = $state.Value
+            } else {
+                $uacControlState = 'LegacyOrUnknownReadiness'
+            }
+            $capability = $runtime.PSObject.Properties['SecureDesktopControlAvailable']
+            if ($null -eq $capability -or $capability.Value -isnot [bool] -or $capability.Value) {
+                $runtimeStatus = 'INVALID'
+                $uacControlState = 'UnexpectedCapabilityClaim'
+                $runtime = $null
+            }
         } else {
             $runtimeStatus = 'INVALID'
             $runtime = $null
@@ -119,6 +135,10 @@ $tightVnc = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
     TightVncServices = $tightVnc
     RemoteAccessEnabled = $false
     SecureDesktopControlAvailable = $false
+    UacControlState = $uacControlState
+    SecureDesktopWorkerAvailable = $false
+    ConsentPromptClassificationVerified = $false
+    ElevatedTransportVerified = $false
     UacPolicy = $uacPolicy
     Note = 'Visible desktop only after TWO opt-ins; Winlogon/UAC never authorized. Listener presence does not imply TLS acceptance.'
 } | ConvertTo-Json -Depth 6

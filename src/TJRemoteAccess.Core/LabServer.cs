@@ -1177,7 +1177,7 @@ internal sealed partial class LabServerForm : Form
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                    ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveMode),
+                    ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveMode, clipboardSync:true),
 #else
                     ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1364,18 +1364,7 @@ internal sealed partial class LabServerForm : Form
                         transport.Dispose();
                     }, shareStore, sharePolicy);
                 var clipboard = new LabServerClipboardSession(this, tls, writeMutex,
-                    peer,
-                    () => {
-                        bool permitted;
-                        lock (_guard)
-                            permitted = _running && _controller == session && _sessions.Contains(session) &&
-                                        !token.IsCancellationRequested;
-#if TJRA_STANDALONE_PREVIEW
-                        return permitted && IsDesktopAvailable(frames, desktopGeneration);
-#else
-                        return permitted;
-#endif
-                    });
+                    peer, FileAuthorized);
                 var fileBrowser = new LabServerRemoteFiles(this, tls, writeMutex,
                     peer, FileAuthorized, shareStore, sharePolicy);
                 transfers.SetRemoteFiles(fileBrowser);
@@ -1410,6 +1399,8 @@ internal sealed partial class LabServerForm : Form
                 TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
                 long lastRefreshAt = 0; // per-viewer refresh throttling
                 Task pendingFile = Task.CompletedTask;
+                Task pendingClipboardReply = Task.CompletedTask;
+                Task pendingClipboardApproval = Task.CompletedTask;
                 // Approval, folder enumeration and initial file hashing must not
                 // occupy the receive loop. File messages remain strictly serial.
                 // Do not queue unbounded requests from a misbehaving Viewer.
@@ -1490,6 +1481,8 @@ internal sealed partial class LabServerForm : Form
                         }
                         if (packet.Type == LabMessage.FileManagerRequest || LabServerTransferSession.IsFileMessage(packet.Type))
                         {
+                            if(!pendingClipboardApproval.IsCompleted)
+                                throw new InvalidDataException("Concurrent clipboard and file approvals are not supported.");
                             // A normal client waits for its reply/offer before the
                             // next file message. Join any prior operation before
                             // touching the transfer state machine.
@@ -1508,12 +1501,51 @@ internal sealed partial class LabServerForm : Form
                             else await transfers.HandleAsync(packet,token);
                             continue;
                         }
-                        if (!pendingFile.IsCompleted &&
+                        if ((!pendingFile.IsCompleted || !pendingClipboardApproval.IsCompleted) &&
                             packet.Type is (LabMessage.Key or LabMessage.Pointer or LabMessage.Wheel))
                             continue;
+                        if (packet.Type==LabMessage.ClipboardSyncRequest)
+                        {
+                            // At most one automatic exchange. Apply a push before
+                            // dispatching following input, but do not stall input
+                            // while its acknowledgement waits for the TLS writer.
+                            if(!pendingClipboardApproval.IsCompleted)
+                                throw new InvalidDataException("Clipboard approval already pending.");
+                            await pendingClipboardReply;
+                            var request=LabClipboardWire.ParseSyncRequest(packet.Payload);
+                            if(request.Op==LabClipboardSyncOp.Start && FileAuthorized())
+                            {
+                                lock(_guard)
+                                    if(_controller==session) LabNativeInput.ReleaseAll(_pressedKeys,ref _pressedMouse);
+                            }
+                            if(request.Op==LabClipboardSyncOp.Start)
+                            {
+                                bool fileApprovalPending=!pendingFile.IsCompleted;
+                                // Continue heartbeat; discard remote input while the
+                                // owner decides instead of queueing approval clicks.
+                                var approval=Task.Run(()=>clipboard.PrepareSyncReplyAsync(request,fileApprovalPending,token),token);
+                                pendingClipboardApproval=approval;
+                                async Task SendApprovalAsync()
+                                {
+                                    await clipboard.SendSyncReplyAsync(await approval,token);
+                                }
+                                pendingClipboardReply=SendApprovalAsync();
+                            }
+                            else
+                            {
+                                byte[] reply=await clipboard.PrepareSyncReplyAsync(request,!pendingFile.IsCompleted,token);
+                                pendingClipboardReply=clipboard.SendSyncReplyAsync(reply,token);
+                            }
+                            _=pendingClipboardReply.ContinueWith(task=>{
+                                Log("Clipboard reply failed: "+task.Exception?.GetBaseException().GetType().Name);
+                                try{lifetime.Cancel();}catch(ObjectDisposedException){}
+                                transport.Dispose();
+                            },CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
+                            continue;
+                        }
                         if (LabServerClipboardSession.IsClipboardMessage(packet.Type))
                         {
-                            if (!pendingFile.IsCompleted)
+                            if (!pendingFile.IsCompleted || !pendingClipboardApproval.IsCompleted)
                                 throw new InvalidDataException("Concurrent clipboard and file approvals are not supported.");
                             await clipboard.HandleAsync(packet, token);
                             continue;
@@ -1575,6 +1607,8 @@ internal sealed partial class LabServerForm : Form
                     lifetime.Cancel();
                     try { await pendingFile; }
                     catch (Exception) { /* canceled or failed file operation; session closes */ }
+                    try { await pendingClipboardReply; }
+                    catch (Exception) { /* session closes; no clipboard grant survives */ }
                     try { await capture; }
                     catch (Exception) { /* capture cancellation or socket closure */ }
                 }
@@ -1699,6 +1733,8 @@ internal sealed partial class LabServerForm : Form
         var token = run.Token;
         LabDisplaySettings? lastCaptureSettings = null;
         int consecutiveCaptureFailures = 0;
+        using var captureBuffers = new LabCaptureBuffers();
+        long bufferEpoch = -1;
         try
         {
             while (!token.IsCancellationRequested)
@@ -1711,6 +1747,7 @@ internal sealed partial class LabServerForm : Form
                 // of capture latency; the producer cannot reopen a blocked epoch.
                 if (frames.DesktopBlocked)
                 {
+                    captureBuffers.Reset();bufferEpoch=-1;
                     await Task.Delay(100, token);
                     continue;
                 }
@@ -1742,6 +1779,10 @@ internal sealed partial class LabServerForm : Form
                     if (geometryChanged) Log($"Display geometry changed: {desktop.Width} x {desktop.Height}; refreshing frame.");
                     long generation = frames.DesktopGeneration;
                     long epoch=frames.CaptureEpoch;
+                    if(bufferEpoch!=epoch || geometryChanged)
+                    {
+                        captureBuffers.Reset();bufferEpoch=epoch;
+                    }
 #if TJRA_STANDALONE_PREVIEW
                     if (!IsDesktopAvailable(frames, generation))
                     {
@@ -1753,7 +1794,7 @@ internal sealed partial class LabServerForm : Form
                     (byte[]? Jpeg, LabDisplaySnapshot? Tiles, Func<byte[]>? JpegFactory) captured;
                     try
                     {
-                        captured = CaptureJpeg(desktop, settings, lastCaptureSettings == settings ? frames.Latest : null);
+                        captured = CaptureJpeg(desktop, settings, lastCaptureSettings == settings ? frames.Latest : null,captureBuffers);
                     }
                     catch (System.Runtime.InteropServices.ExternalException)
                     {
@@ -1803,6 +1844,7 @@ internal sealed partial class LabServerForm : Form
                         }
                     }
                 }
+                else if(bufferEpoch!=-1) { captureBuffers.Reset();bufferEpoch=-1; }
                 // Do not capture a private desktop when no one is connected.
                 await Task.Delay(hasViewer ? LabSharedFrameStore.CaptureDelayMilliseconds(frames.FramesPerSecond,Environment.TickCount64-cycleStarted) : 100, token);
             }
@@ -1919,22 +1961,16 @@ internal sealed partial class LabServerForm : Form
     }
 
     private static (byte[]? Jpeg, LabDisplaySnapshot? Tiles, Func<byte[]>? JpegFactory) CaptureJpeg(Rectangle desktop,
-        LabDisplaySettings settings, LabSharedFrame? prior)
+        LabDisplaySettings settings, LabSharedFrame? prior,LabCaptureBuffers buffers)
     {
         if (desktop.Width < 1 || desktop.Height < 1 || (long)desktop.Width * desktop.Height > 32_000_000)
             throw new InvalidDataException("Desktop exceeds bounded capture capacity.");
-        using var bitmap = new Bitmap(desktop.Width, desktop.Height, PixelFormat.Format24bppRgb);
-        using (var graphics = Graphics.FromImage(bitmap))
-            graphics.CopyFromScreen(desktop.Location, Point.Empty, desktop.Size);
-        var size = LabDisplayWire.FitSize(desktop.Width,desktop.Height,settings.Mode);
-        using var reduced = bitmap.Width == size.Width && bitmap.Height == size.Height ? null :
-            LabDisplayImages.Resize(bitmap,size.Width,size.Height);
-        Bitmap source = reduced ?? bitmap;
+        Bitmap source = buffers.Capture(desktop,settings);
         LabDisplaySnapshot? tiles = settings.UsesTiles ? LabDisplayImages.Snapshot(source,prior?.Tiles) : null;
         // No full-screen JPEG compression on the native PNG capture path.
         if (tiles is not null)
             return (null,tiles,()=>LabDisplayImages.JpegFromSnapshot(tiles,settings.Quality));
-        return (LabDisplayImages.Jpeg(source,settings.Quality),null,null);
+        return (buffers.EncodeJpeg(source,settings.Quality),null,null);
     }
 }
 

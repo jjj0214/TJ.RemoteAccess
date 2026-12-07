@@ -48,6 +48,9 @@ internal sealed class M3ServiceStatus
             {
                 Directory.CreateDirectory(_directory);
                 temp = Path.Combine(_directory, ".m3-" + Guid.NewGuid().ToString("N") + ".tmp");
+                var elevatedState = _elevatedPolicyState();
+                // A staged policy, an Agent or a normal-desktop host is never
+                // evidence that a privileged consent worker has been verified.
                 var report = new
                 {
                     SchemaVersion = 1,
@@ -57,7 +60,16 @@ internal sealed class M3ServiceStatus
                     // verified accessible remote desktop from status alone.
                     RemoteAccessEnabled = false,
                     SecureDesktopControlAvailable = false,
-                    ElevatedPolicyState = _elevatedPolicyState().ToString(),
+                    ElevatedPolicyState = elevatedState.ToString(),
+                    UacControlState = elevatedState switch
+                    {
+                        ElevatedPolicyState.Disabled => "PolicyNotEnrolled",
+                        ElevatedPolicyState.Rejected => "PolicyRejected",
+                        _ => "PrivilegedWorkerNotImplemented"
+                    },
+                    SecureDesktopWorkerAvailable = false,
+                    ConsentPromptClassificationVerified = false,
+                    ElevatedTransportVerified = false,
                     DesktopHostProcessStarted = state == "DesktopHostStarted",
                     TransportVerified = false,
                     TimestampUtc = DateTimeOffset.UtcNow.ToString("O"),

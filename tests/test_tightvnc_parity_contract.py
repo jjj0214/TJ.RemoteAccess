@@ -48,6 +48,19 @@ class TightVncParityContracts(unittest.TestCase):
         self.assertIn("Controller permission required for clipboard transfer", self.viewer)
         self.assertIn("Replace THIS PC's clipboard?", self.viewer)
 
+    def test_automatic_clipboard_is_negotiated_session_scoped_and_revocable(self):
+        self.assertIn("HasClipboardSync(_tls.NegotiatedApplicationProtocol)", self.transport)
+        self.assertIn("request.Op==LabClipboardSyncOp.Start || _syncSequence.HasValue", self.transport)
+        self.assertIn("request.Op==LabClipboardSyncOp.Stop", self.transport)
+        self.assertIn("PromptSyncGrant(owner,peer,Allowed,token)", self.consent)
+        self.assertIn("dialog.AcceptButton=deny", self.consent)
+        self.assertIn("GetClipboardSequenceNumber()", self.consent)
+        self.assertIn("!pendingClipboardApproval.IsCompleted", self.server)
+        self.assertIn("peer, FileAuthorized);", self.server)
+        self.assertIn("Interlocked.Exchange(ref _clipboardSync,null)?.Dispose()", self.viewer)
+        self.assertIn("sync.Owns(stream)", self.viewer)
+        self.assertIn("reply.Id!=pendingId", self.viewer)
+
     def test_multifile_upload_never_grants_batch_consent(self):
         for item in ("Multiselect = true", "pick.FileNames.Length > 32",
                      "foreach (string file in pick.FileNames)",

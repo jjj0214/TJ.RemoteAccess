@@ -17,7 +17,8 @@ internal enum LabMessage : byte
     FileManagerRequest = 23, FileManagerReply = 24,
     FilePause = 25, FileResume = 26, FileAbort = 27,
     InteractiveStart = 28, InteractiveChallenge = 29, InteractiveResult = 30,
-    DisplayOptions = 31, DisplayTiles = 32
+    DisplayOptions = 31, DisplayTiles = 32,
+    ClipboardSyncRequest = 33, ClipboardSyncReply = 34
 }
 internal enum LabRole : byte { ViewOnly = 0, Controller = 1 }
 internal enum LabDisplayMode : byte { Performance = 0, Balanced = 1, SharpText = 2, Lossless = 3 }
@@ -162,13 +163,22 @@ internal static class LabWire
     // Version 4 is negotiated only by ID peers that understand distinct
     // password/local acceptance. It retains the complete v3 display wire.
     internal static readonly System.Net.Security.SslApplicationProtocol DualAdmissionProtocol = new("tjra-health/4");
-    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false, bool dualAdmission = false) =>
+    // Clipboard opt-in is distinct for paired/IP and interactive ID admission.
+    // Older peers keep the v3/v4 wire, including manual clipboard consent.
+    internal static readonly System.Net.Security.SslApplicationProtocol ClipboardSyncProtocol = new("tjra-health/5");
+    internal static readonly System.Net.Security.SslApplicationProtocol ClipboardSyncDualProtocol = new("tjra-health/6");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false, bool dualAdmission = false, bool clipboardSync = false) =>
+        display && dualAdmission && clipboardSync ? [ClipboardSyncDualProtocol, DualAdmissionProtocol, DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
+        display && clipboardSync ? [ClipboardSyncProtocol, DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         display && dualAdmission ? [DualAdmissionProtocol, DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         display ? [DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         desktopStatus ? [DesktopStatusProtocol, HealthProtocol] : [HealthProtocol];
-    internal static bool HasDualAdmission(System.Net.Security.SslApplicationProtocol protocol) => protocol == DualAdmissionProtocol;
+    internal static bool HasDualAdmission(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == DualAdmissionProtocol || protocol == ClipboardSyncDualProtocol;
+    internal static bool HasClipboardSync(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == ClipboardSyncProtocol || protocol == ClipboardSyncDualProtocol;
     internal static bool HasDisplay(System.Net.Security.SslApplicationProtocol protocol) =>
-        protocol == DisplayProtocol || HasDualAdmission(protocol);
+        protocol == DisplayProtocol || HasDualAdmission(protocol) || HasClipboardSync(protocol);
     internal static bool HasDesktopStatus(System.Net.Security.SslApplicationProtocol protocol) =>
         protocol == DesktopStatusProtocol || HasDisplay(protocol);
     internal static bool HasHeartbeat(System.Net.Security.SslApplicationProtocol protocol) =>

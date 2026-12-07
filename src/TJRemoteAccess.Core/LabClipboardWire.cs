@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Bounded, manually approved clipboard text transport over the existing TLS channel.
-// Clipboard content is never logged or automatically synchronized.
+// Bounded clipboard text over the authenticated TLS channel. Manual operations
+// retain one-time consent; negotiated automatic synchronization requires a session grant.
 using System.Text;
 
 namespace TJ.RemoteAccess.Lab;
@@ -68,4 +68,56 @@ internal static class LabClipboardWire
             throw new InvalidDataException("Invalid clipboard decision.");
         return (ParseRequest(body[..16]), body[16] == 1);
     }
+
+    internal static byte[] SyncRequest(Guid id,LabClipboardSyncOp op,string? text=null)
+    {
+        if(!Enum.IsDefined(op) || (op==LabClipboardSyncOp.Push)!=(text is not null))
+            throw new InvalidDataException("Invalid clipboard synchronization request.");
+        return SyncEnvelope((byte)op,id,text);
+    }
+    internal static LabClipboardSyncRequest ParseSyncRequest(ReadOnlySpan<byte> body)
+    {
+        if(body.Length<17 || !Enum.IsDefined((LabClipboardSyncOp)body[0]))
+            throw new InvalidDataException("Invalid clipboard synchronization request.");
+        var op=(LabClipboardSyncOp)body[0];
+        if(op==LabClipboardSyncOp.Push)
+        {
+            var data=ParseText(body[1..]);
+            return new(data.Id,op,data.Text);
+        }
+        return new(ParseRequest(body[1..]),op,null);
+    }
+    internal static byte[] SyncReply(Guid id,LabClipboardSyncStatus status,string? text=null)
+    {
+        if(!Enum.IsDefined(status) || (status==LabClipboardSyncStatus.Text)!=(text is not null))
+            throw new InvalidDataException("Invalid clipboard synchronization reply.");
+        return SyncEnvelope((byte)status,id,text);
+    }
+    internal static LabClipboardSyncReply ParseSyncReply(ReadOnlySpan<byte> body)
+    {
+        if(body.Length<17 || !Enum.IsDefined((LabClipboardSyncStatus)body[0]))
+            throw new InvalidDataException("Invalid clipboard synchronization reply.");
+        var status=(LabClipboardSyncStatus)body[0];
+        if(status==LabClipboardSyncStatus.Text)
+        {
+            var data=ParseText(body[1..]);
+            return new(data.Id,status,data.Text);
+        }
+        return new(ParseRequest(body[1..]),status,null);
+    }
+    private static byte[] SyncEnvelope(byte type,Guid id,string? text)
+    {
+        byte[] data=text is null?Request(id):Text(id,text);
+        var result=new byte[data.Length+1];result[0]=type;
+        data.CopyTo(result,1);return result;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    internal static extern uint GetClipboardSequenceNumber();
+    internal static bool Changed(uint baseline,uint current) => current!=0 && current!=baseline;
 }
+
+internal enum LabClipboardSyncOp : byte { Start=1,Poll=2,Push=3,Stop=4 }
+internal enum LabClipboardSyncStatus : byte { Denied=0,Ok=1,Text=2,Busy=3 }
+internal readonly record struct LabClipboardSyncRequest(Guid Id,LabClipboardSyncOp Op,string? Text);
+internal readonly record struct LabClipboardSyncReply(Guid Id,LabClipboardSyncStatus Status,string? Text);

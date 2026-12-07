@@ -63,4 +63,35 @@ public sealed class LabClipboardTransportTests
         Assert.Equal(LabMessage.ClipboardDecision, packet.Type);
         Assert.Equal((id, false), LabClipboardWire.ParseDecision(packet.Payload));
     }
+
+    [Fact]
+    public void SyncEnvelopesAreExplicitBoundedAndRejectUnknownOperations()
+    {
+        var id=Guid.NewGuid();
+        foreach(var op in new[]{LabClipboardSyncOp.Start,LabClipboardSyncOp.Poll,LabClipboardSyncOp.Stop})
+        {
+            Assert.Equal(new LabClipboardSyncRequest(id,op,null),LabClipboardWire.ParseSyncRequest(LabClipboardWire.SyncRequest(id,op)));
+            Assert.Throws<InvalidDataException>(()=>LabClipboardWire.SyncRequest(id,op,"unexpected"));
+        }
+        Assert.Equal(new LabClipboardSyncRequest(id,LabClipboardSyncOp.Push,"한글\r\ntext"),
+            LabClipboardWire.ParseSyncRequest(LabClipboardWire.SyncRequest(id,LabClipboardSyncOp.Push,"한글\r\ntext")));
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.SyncRequest(id,LabClipboardSyncOp.Push));
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.SyncRequest(id,LabClipboardSyncOp.Push,new string('x',LabClipboardWire.MaxTextBytes+1)));
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.ParseSyncRequest(new byte[17]));
+        var malformed=LabClipboardWire.SyncRequest(id,LabClipboardSyncOp.Poll);
+        malformed[0]=255;
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.ParseSyncRequest(malformed));
+        foreach(var code in new[]{LabClipboardSyncStatus.Denied,LabClipboardSyncStatus.Ok,LabClipboardSyncStatus.Busy})
+        {
+            Assert.Equal(new LabClipboardSyncReply(id,code,null),LabClipboardWire.ParseSyncReply(LabClipboardWire.SyncReply(id,code)));
+            Assert.Throws<InvalidDataException>(()=>LabClipboardWire.SyncReply(id,code,"unexpected"));
+        }
+        Assert.Equal(new LabClipboardSyncReply(id,LabClipboardSyncStatus.Text,"new text"),
+            LabClipboardWire.ParseSyncReply(LabClipboardWire.SyncReply(id,LabClipboardSyncStatus.Text,"new text")));
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.SyncReply(id,LabClipboardSyncStatus.Text));
+        Assert.Throws<InvalidDataException>(()=>LabClipboardWire.ParseSyncReply(new byte[16]));
+        Assert.False(LabClipboardWire.Changed(9,9));
+        Assert.False(LabClipboardWire.Changed(9,0));
+        Assert.True(LabClipboardWire.Changed(uint.MaxValue,1));
+    }
 }

@@ -29,6 +29,30 @@ public sealed class LabProfileTests : IDisposable
     }
 
     [Fact]
+    public void ProtectedDesktopRecoveryMatchesOnlyThePreviousVerifiedTarget()
+    {
+        var first=Store.RegisterProvisioned(Credentials(ClientA,ServerA),"Server A","192.168.10.15");
+        var second=Store.RegisterProvisioned(Credentials(ClientB,ServerB),"Server B","192.168.10.16");
+        var previous=first.Copy();
+        Store.Select(second.Id);
+        Assert.Equal(first.Id,Store.Load().Profiles.Single(previous.MatchesRecoveryTarget).Id);
+        foreach(var mutate in new Action<LabViewerProfile>[] {
+            p=>p.Id=second.Id,p=>p.Host=second.Host,p=>p.Port++,
+            p=>p.ServerSha256=ServerB,p=>p.ClientCertificateThumbprint=ClientB,
+            p=>p.AuthMode="Password",p=>p.ServerSha256="" })
+        {
+            var changed=first.Copy();
+            mutate(changed);
+            Assert.False(previous.MatchesRecoveryTarget(changed));
+        }
+        var renamed=first.Copy();
+        renamed.Name="New display name";
+        Assert.True(previous.MatchesRecoveryTarget(renamed));
+        Store.Edit(first.Id,"Server A","192.168.10.99",first.Port);
+        Assert.DoesNotContain(Store.Load().Profiles,previous.MatchesRecoveryTarget);
+    }
+
+    [Fact]
     public void EmptyCatalogAllowsFirstServerImport()
     {
         var blank = Store.Load();

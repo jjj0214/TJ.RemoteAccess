@@ -84,9 +84,23 @@ internal sealed class LabViewerForm : Form
     private readonly System.Windows.Forms.Timer _reconnectTimer = new() { Interval = 4000 };
     private int _reconnectAttempts;
     private LabViewerProfile? _retryProfile;
+    private LabViewerProfile? _protectedRetryProfile;
 #if TJRA_STANDALONE_PREVIEW
     private LabIdDialogs.ConnectRequest? _retryId;
+    private LabIdDialogs.ConnectRequest? _protectedRetryId;
 #endif
+    private bool HasProtectedRecovery => _protectedRetryProfile is not null
+#if TJRA_STANDALONE_PREVIEW
+        || _protectedRetryId is not null
+#endif
+        ;
+    private void ClearProtectedRecovery()
+    {
+        _protectedRetryProfile=null;
+#if TJRA_STANDALONE_PREVIEW
+        _protectedRetryId=null;
+#endif
+    }
     private LabSessionHealth? _health;
     private string _lastSessionDiagnostics = "";
     private readonly Label _linkHealth = new() { Text = "Disconnected", AutoSize = true, Padding = new Padding(8,6,0,0) };
@@ -111,6 +125,8 @@ internal sealed class LabViewerForm : Form
     private readonly object _clipboardGuard = new();
     private Guid? _clipboardWriteId;
     private Guid? _clipboardReadId;
+    private LabViewerClipboardSync? _clipboardSync;
+    private ToolStripMenuItem? _autoClipboardMenu = null;
     private bool _manualDisconnect;
     private bool _idSession;
     private string _connectionRoute = "IP / direct TLS";
@@ -152,6 +168,7 @@ internal sealed class LabViewerForm : Form
     {
         _profileStore = profileStore;
         _options = LabViewerConnectionOptions.Load();
+        _picture.FastScaling=_options.DisplayQuality==LabDisplayMode.Performance;
         _remoteFileClient = new LabRemoteFileClient(SendTransferAsync);
         _transfers = new LabViewerTransfers(SendTransferAsync, SelectDownloadDestinationAsync,
             message => {
@@ -343,6 +360,7 @@ internal sealed class LabViewerForm : Form
             await OnRemoteKey(e, pressed: true);
         };
         KeyUp += async (_, e) => await OnRemoteKey(e, pressed: false);
+        Activated += async (_,_)=>{if(_clipboardSync is { } sync) await sync.PumpAsync();};
         Deactivate += async (_, _) => await ReleaseHeldKeysAsync();
         _picture.LostFocus += async (_, _) => await ReleaseHeldKeysAsync();
         FormClosing += (_, _) => { _manualDisconnect = true; Disconnect(); };
@@ -379,6 +397,11 @@ internal sealed class LabViewerForm : Form
     private async Task ReconnectFromUiAsync()
     {
         if(_connecting)return;
+        if(HasProtectedRecovery)
+        {
+            await ReconnectAfterProtectedDesktopAsync();
+            return;
+        }
         var profile=_activeProfile?.Copy();
 #if TJRA_STANDALONE_PREVIEW
         bool byId=_idSession && _lastIdRequest is not null;
@@ -391,6 +414,55 @@ internal sealed class LabViewerForm : Form
         else
 #endif
         await ConnectAsync(resolvedProfile:profile);
+    }
+
+    private async Task ReconnectAfterProtectedDesktopAsync()
+    {
+        var former=_protectedRetryProfile?.Copy();
+#if TJRA_STANDALONE_PREVIEW
+        var request=_protectedRetryId;
+#endif
+        _manualDisconnect=true;
+        Disconnect();
+        _manualDisconnect=false;
+        try
+        {
+#if TJRA_STANDALONE_PREVIEW
+            if(request is not null)
+            {
+                // A fresh lookup and authenticated connection, no previous
+                // session grant or saved password may be resumed here.
+                await ConnectByIdAsync(explicitRequest:request,useSavedPassword:false);
+            }
+            else
+#endif
+            if(former is not null)
+            {
+                var current=_profileStore.Load().Profiles.SingleOrDefault(former.MatchesRecoveryTarget);
+                if(current is null)
+                {
+                    ShowStatus("Previous Server profile changed or was removed. Choose and verify a Server again.");
+                    return;
+                }
+                await ConnectAsync(resolvedProfile:current,useSavedPassword:false);
+            }
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or
+            InvalidOperationException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
+        {
+            ShowStatus("Reconnect unavailable: "+ex.GetType().Name+". Choose and verify a Server again.");
+            return;
+        }
+        // A local prompt may still be open. Keep only the same public target
+        // for another deliberate attempt, never schedule a reconnect loop.
+        if(!IsDisposed && !Disposing && !_connected && !_connecting && !_manualDisconnect)
+        {
+            _protectedRetryProfile=former;
+#if TJRA_STANDALONE_PREVIEW
+            _protectedRetryId=request;
+#endif
+            UpdateProfileControls();
+        }
     }
 
     private Action? _measureChrome;
@@ -470,6 +542,16 @@ internal sealed class LabViewerForm : Form
         keyMenu.DropDownItems.Add(_ctrlToggle);
         keyMenu.DropDownItems.Add(_altToggle);
         var clipboardMenu = new ToolStripMenuItem("&Clipboard");
+#if TJRA_STANDALONE_PREVIEW
+        _autoClipboardMenu=new ToolStripMenuItem("Automatic text sync (this session)");
+        _autoClipboardMenu.Click+=async (_,_)=>await ToggleClipboardSyncAsync();
+        clipboardMenu.DropDownItems.Add(_autoClipboardMenu);
+        clipboardMenu.DropDownOpening+=(_,_)=>{
+            _autoClipboardMenu.Enabled=_clipboardSync?.Enabled==true ||
+                (CanControl && _tls is { } live && LabWire.HasClipboardSync(live.NegotiatedApplicationProtocol) &&
+                 _clipboardSync?.IsBusy!=true);
+        };
+#endif
         clipboardMenu.DropDownItems.Add("Send local &text to Server...", null,
             async (_, _) => await SendLocalClipboardAsync());
         clipboardMenu.DropDownItems.Add("Request Server text &clipboard...", null,
@@ -542,8 +624,28 @@ internal sealed class LabViewerForm : Form
         ShowStatus("Requested full remote screen refresh over authenticated TLS.");
     }
 
+    private async Task ToggleClipboardSyncAsync()
+    {
+        if(_clipboardSync is { Enabled:true } active) { await active.ToggleAsync();return; }
+        if(!CanControl || _tls is not { } live || _stop is null ||
+            !LabWire.HasClipboardSync(live.NegotiatedApplicationProtocol))
+        { ShowStatus("Automatic clipboard requires compatible Server and Viewer with Controller permission.");return; }
+        lock(_clipboardGuard)
+        {
+            if(_clipboardWriteId.HasValue || _clipboardReadId.HasValue)
+            {ShowStatus("Finish the manual clipboard operation first.");return;}
+        }
+        if(_clipboardSync is null)
+            Volatile.Write(ref _clipboardSync,new LabViewerClipboardSync(this,live,_outgoingMutex,_stop.Token,
+                ()=>CanControl && ReferenceEquals(_tls,live),ShowStatus,
+                enabled=>{if(_autoClipboardMenu is not null)_autoClipboardMenu.Checked=enabled;}));
+        await _clipboardSync!.ToggleAsync();
+    }
+
     private async Task SendLocalClipboardAsync()
     {
+        if(_clipboardSync?.IsActiveOrPending==true)
+        {ShowStatus("Automatic clipboard is enabled or pending. Turn it off to use manual transfer.");return;}
         if (!CanControl || _stop is null)
         { ShowStatus("Controller permission required for clipboard transfer."); return; }
         Guid id = Guid.NewGuid();
@@ -573,6 +675,8 @@ internal sealed class LabViewerForm : Form
 
     private async Task RequestRemoteClipboardAsync()
     {
+        if(_clipboardSync?.IsActiveOrPending==true)
+        {ShowStatus("Automatic clipboard is enabled or pending. Turn it off to use manual transfer.");return;}
         if (!CanControl) { ShowStatus("Controller permission required for clipboard transfer."); return; }
         Guid id = Guid.NewGuid();
         lock (_clipboardGuard)
@@ -729,7 +833,7 @@ internal sealed class LabViewerForm : Form
     private async Task ApplyConnectionOptionsAsync(LabViewerConnectionOptions next)
     {
         var previous = _options;
-        try { next.Save(); _options = next; }
+        try { next.Save(); _options = next; _picture.FastScaling=next.DisplayQuality==LabDisplayMode.Performance; _picture.Invalidate(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
             InvalidDataException or OverflowException)
         { ShowStatus("Unable to save Connection Options: " + ex.Message); return; }
@@ -992,7 +1096,8 @@ private LabViewerProfile? SelectedProfile =>
         // Cancellation remains visible throughout every connection phase.
         _sessionActions.Visible=true;
         _disconnect.Visible=busy || _reconnectTimer.Enabled;
-        _reconnect.Visible=_connected || (!busy && (_idSession || SelectedProfile is not null));
+        _reconnect.Visible=_connected || (!busy && (HasProtectedRecovery || _idSession || SelectedProfile is not null));
+        _reconnect.Text=HasProtectedRecovery?"Reconnect after local approval":"Reconnect";
         _transferFiles.Visible=_connected;
         _connectionInfo.Visible=_connected || _lastSessionDiagnostics.Length>0;
         _fullScreenButton.Visible=_connected;
@@ -1005,8 +1110,8 @@ private LabViewerProfile? SelectedProfile =>
         _sessionRoute.Text=_connected?_connectionRoute+(_picture.Image is { } frame ? " | "+frame.Width+" x "+frame.Height+" "+_receivedCodec : " | Waiting for frame"):"";
         if(!_connected)
         {
-            _linkHealth.Text=_connecting?"Connecting...":_reconnectTimer.Enabled?"Reconnect scheduled":"Disconnected";
-            _linkHealth.ForeColor=_connecting||_reconnectTimer.Enabled?DesktopUi.Warning:DesktopUi.Muted;
+            _linkHealth.Text=_connecting?"Connecting...":_reconnectTimer.Enabled?"Reconnect scheduled":HasProtectedRecovery?"Protected desktop / reconnect required":"Disconnected";
+            _linkHealth.ForeColor=_connecting||_reconnectTimer.Enabled||HasProtectedRecovery?DesktopUi.Warning:DesktopUi.Muted;
         }
         _sessionSummary.Visible=busy||_reconnectTimer.Enabled||_lastSessionDiagnostics.Length>0;
         _profilePicker.Enabled = !busy;
@@ -1027,10 +1132,10 @@ private LabViewerProfile? SelectedProfile =>
         _disconnect.Text = !busy && _reconnectTimer.Enabled ? "Cancel reconnect" :
             _connecting && !_connected ? "Cancel connection" : "Disconnect";
 #if TJRA_STANDALONE_PREVIEW
-        _reconnect.Enabled = !_connecting && (_idSession ?
-            _lastIdRequest is not null : SelectedProfile is not null);
+        _reconnect.Enabled = !_connecting && (HasProtectedRecovery || (_idSession ?
+            _lastIdRequest is not null : SelectedProfile is not null));
 #else
-        _reconnect.Enabled = !_connecting && SelectedProfile is not null;
+        _reconnect.Enabled = !_connecting && (HasProtectedRecovery || SelectedProfile is not null);
 #endif
         _transferFiles.Enabled = CanControl;
         _sendFile.Enabled = CanControl;
@@ -1205,6 +1310,7 @@ private LabViewerProfile? SelectedProfile =>
         bool useSavedPassword = true)
     {
         if (_connecting || _connected || _tcp is not null) return;
+        ClearProtectedRecovery();
         _reconnectTimer.Stop();
         _retryId = null; _retryProfile = null;
         LabIdDialogs.ConnectRequest? request = null;
@@ -1507,6 +1613,7 @@ private LabViewerProfile? SelectedProfile =>
     {
         if (_connecting || _connected || _tcp is not null || _externalTransport is not null)
         { externalTransport?.Dispose(); return; }
+        ClearProtectedRecovery();
         _reconnectTimer.Stop();
 #if TJRA_STANDALONE_PREVIEW
         _retryId = null;
@@ -1648,7 +1755,7 @@ private LabViewerProfile? SelectedProfile =>
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveIdentity is not null),
+                ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveIdentity is not null, clipboardSync:true),
 #else
                 ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -2056,6 +2163,15 @@ private LabViewerProfile? SelectedProfile =>
                     await _transfers.HandleAsync(packet, token);
                     continue;
                 }
+                if(packet.Type==LabMessage.ClipboardSyncReply)
+                {
+                    var sync=Volatile.Read(ref _clipboardSync);
+                    if(token.IsCancellationRequested) return;
+                    if(!LabWire.HasClipboardSync(stream.NegotiatedApplicationProtocol) || sync is null || !sync.Owns(stream))
+                        throw new InvalidDataException("Unsolicited automatic clipboard reply.");
+                    sync.Accept(packet.Payload);
+                    continue;
+                }
                 if (packet.Type is LabMessage.ClipboardDecision or LabMessage.ClipboardText)
                 {
                     await HandleClipboardResponseAsync(packet, token);
@@ -2183,12 +2299,25 @@ private LabViewerProfile? SelectedProfile =>
                 var id = retry && _idSession && _options.AutoReconnectId &&
                     _lastIdRequest is { ExpectedPin.Length:64 } request ? request : null;
 #endif
+#if TJRA_STANDALONE_PREVIEW
+                var protectedId = _idSession && _lastIdRequest is { ExpectedPin.Length:64 } previous &&
+                    profile is not null && string.Equals(previous.ExpectedPin,profile.ServerSha256,StringComparison.OrdinalIgnoreCase)
+                    ? previous : null;
+#endif
+                bool wasId=_idSession;
                 Disconnect();
                 if (failure is LabProtectedDesktopException)
                 {
+                    if(!wasId && profile is not null && profile.ServerSha256.Length==64)
+                        _protectedRetryProfile=profile;
+#if TJRA_STANDALONE_PREVIEW
+                    _protectedRetryId=protectedId;
+#endif
+                    UpdateProfileControls();
                     _linkHealth.Text = "Protected desktop";
                     _linkHealth.ForeColor = DesktopUi.Warning;
-                    _status.Text = LabProtectedDesktopException.UserMessage;
+                    _status.Text = LabProtectedDesktopException.UserMessage +
+                        (HasProtectedRecovery ? Environment.NewLine+"After local approval, use Reconnect after local approval to reauthenticate the same Server." : "");
                     return;
                 }
 #if TJRA_STANDALONE_PREVIEW
@@ -2324,6 +2453,7 @@ private LabViewerProfile? SelectedProfile =>
 
     private void Disconnect()
     {
+        ClearProtectedRecovery();
 #if TJRA_STANDALONE_PREVIEW
         _idLookup?.Cancel();
 #endif
@@ -2345,6 +2475,7 @@ private LabViewerProfile? SelectedProfile =>
         _managerDownloadFolder = null;
         _managerExpectedFile = null;
         _stop?.Cancel();
+        Interlocked.Exchange(ref _clipboardSync,null)?.Dispose();
         _tcp?.Dispose();
         _externalTransport?.Dispose();
         _externalTransport = null;
@@ -2395,6 +2526,7 @@ private LabViewerProfile? SelectedProfile =>
     protected override void Dispose(bool disposing)
     {
         if (disposing) {
+            Interlocked.Exchange(ref _clipboardSync,null)?.Dispose();
             _picture.Image?.Dispose();
             // Network tasks already own their exact retired stream/gate.
             _reconnectTimer.Dispose();
@@ -2409,6 +2541,7 @@ private LabViewerProfile? SelectedProfile =>
 // selected keyboard target after a user clicks its image area.
 internal sealed class RemoteCanvas : PictureBox
 {
+    internal bool FastScaling;
     internal RemoteCanvas()
     {
         SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
@@ -2440,11 +2573,228 @@ internal sealed class RemoteCanvas : PictureBox
                          bounds.Height%image.Height==0;
         e.Graphics.InterpolationMode=integerZoom ?
             System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor :
-            System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            FastScaling ? System.Drawing.Drawing2D.InterpolationMode.Bilinear : System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
         e.Graphics.PixelOffsetMode=System.Drawing.Drawing2D.PixelOffsetMode.Half;
         using var attributes=new System.Drawing.Imaging.ImageAttributes();
         attributes.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
         e.Graphics.DrawImage(image,bounds,0,0,image.Width,image.Height,GraphicsUnit.Pixel,attributes);
     }
     protected override bool IsInputKey(Keys keyData) => true;
+}
+
+// One instance belongs to one exact authenticated TLS stream. Clipboard calls
+// and the timer run on the STA UI thread; the reader only matches responses.
+internal sealed class LabViewerClipboardSync : IDisposable
+{
+    private readonly Form owner;
+    private readonly SslStream stream;
+    private readonly SemaphoreSlim writer;
+    private readonly CancellationToken stop;
+    private readonly Func<bool> allowed;
+    private readonly Action<string> status;
+    private readonly Action<bool> changed;
+    private readonly System.Windows.Forms.Timer timer=new(){Interval=150};
+    private readonly object gate=new();
+    private TaskCompletionSource<LabClipboardSyncReply>? pending;
+    private Guid pendingId;
+    private LabClipboardSyncOp pendingOp;
+    private volatile bool disposed;
+    private bool granted,busy;
+    private uint sequence;
+    private string? retryText;
+    private uint retrySequence;
+    private int retries;
+    internal bool Enabled { get; private set; }
+    internal bool IsBusy=>busy;
+    internal bool IsActiveOrPending=>granted||busy;
+    internal LabViewerClipboardSync(Form owner,SslStream stream,SemaphoreSlim writer,CancellationToken stop,
+        Func<bool> allowed,Action<string> status,Action<bool> changed)
+    {
+        this.owner=owner;this.stream=stream;this.writer=writer;this.stop=stop;
+        this.allowed=allowed;this.status=status;this.changed=changed;
+        timer.Tick+=async (_,_)=>await PumpAsync();
+    }
+    internal bool Owns(SslStream candidate)=>ReferenceEquals(stream,candidate);
+    private bool Allowed()=>!disposed&&!stop.IsCancellationRequested&&allowed();
+    private void SetEnabled(bool enabled)
+    {
+        Enabled=enabled;
+        if(enabled)timer.Start();else{timer.Stop();retryText=null;}
+        changed(enabled);
+    }
+    internal async Task ToggleAsync()
+    {
+        if(disposed)return;
+        if(Enabled)
+        {
+            SetEnabled(false);
+            if(!busy)await StopGrantAsync();
+            return;
+        }
+        if(busy||granted||!Allowed())return;
+        if(MessageBox.Show(owner,
+            "Share newly copied plain text in both directions for this connection?\n\nClipboard text may contain secrets. Existing clipboard text will not be transferred on enabling. Disable from Clipboard or disconnect.",
+            "TJ.RemoteAccess - Automatic clipboard",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+        if(!Allowed())return;
+        busy=true;
+        try
+        {
+            var reply=await ExchangeAsync(LabClipboardSyncOp.Start);
+            if(disposed)return;
+            granted=reply.Status==LabClipboardSyncStatus.Ok;
+            if(granted&&Allowed()&&(sequence=LabClipboardWire.GetClipboardSequenceNumber())!=0)
+            {
+                SetEnabled(true);
+                status("Automatic text clipboard enabled for this connection.");
+            }
+            else status(reply.Status==LabClipboardSyncStatus.Busy?"Clipboard busy. Enable again when ready.":"Automatic clipboard not granted.");
+        }
+        catch(Exception ex) when(IsExpected(ex)){Fail(ex);}
+        finally
+        {
+            busy=false;
+            if(!disposed&&!Enabled&&granted)await StopGrantAsync();
+        }
+    }
+
+    internal void Accept(byte[] body)
+    {
+        var reply=LabClipboardWire.ParseSyncReply(body);
+        lock(gate)
+        {
+            if(disposed||stop.IsCancellationRequested)return;
+            if(pending is null||reply.Id!=pendingId||
+                (reply.Status==LabClipboardSyncStatus.Text&&pendingOp!=LabClipboardSyncOp.Poll))
+                throw new InvalidDataException("Unexpected clipboard synchronization reply.");
+            if(!pending.TrySetResult(reply))throw new InvalidDataException("Duplicate clipboard synchronization reply.");
+        }
+    }
+    private async Task<LabClipboardSyncReply> ExchangeAsync(LabClipboardSyncOp op,string? text=null)
+    {
+        stop.ThrowIfCancellationRequested();
+        if(disposed)throw new ObjectDisposedException(nameof(LabViewerClipboardSync));
+        Guid id=Guid.NewGuid();
+        var signal=new TaskCompletionSource<LabClipboardSyncReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        byte[] body=LabClipboardWire.SyncRequest(id,op,text);
+        lock(gate)
+        {
+            if(disposed)throw new ObjectDisposedException(nameof(LabViewerClipboardSync));
+            if(pending is not null)throw new InvalidOperationException("Clipboard request already pending.");
+            pending=signal;pendingId=id;pendingOp=op;
+        }
+        try
+        {
+            await LabWire.WriteAsync(stream,writer,LabMessage.ClipboardSyncRequest,body,stop);
+            return await signal.Task.WaitAsync(TimeSpan.FromSeconds(op==LabClipboardSyncOp.Start?35:5),stop);
+        }
+        catch(TimeoutException)
+        {
+            // An uncertain grant cannot be reused. Close the exact session.
+            stream.Dispose();throw;
+        }
+        finally
+        {
+            Array.Clear(body);
+            lock(gate)if(ReferenceEquals(pending,signal))pending=null;
+        }
+    }
+    internal async Task PumpAsync()
+    {
+        if(disposed||busy||!Enabled)return;
+        if(!Allowed()){SetEnabled(false);await StopGrantAsync();return;}
+        busy=true;
+        try
+        {
+            uint observed=LabClipboardWire.GetClipboardSequenceNumber();
+            if(observed==0)return;
+            if(retryText is not null)
+            {
+                if(retrySequence!=observed)retryText=null;
+                else
+                {
+                    if(TryApply(retryText,observed))retryText=null;
+                    else if(++retries>=3){retryText=null;status("Local clipboard busy; copy the remote text again.");}
+                    return;
+                }
+            }
+            string? text=null;
+            if(LabClipboardWire.Changed(sequence,observed))
+            {
+                if(Clipboard.ContainsText(TextDataFormat.UnicodeText))
+                {
+                    text=Clipboard.GetText(TextDataFormat.UnicodeText);
+                    try{LabClipboardWire.Text(Guid.NewGuid(),text);}
+                    catch(InvalidDataException){text=null;}
+                }
+                if(LabClipboardWire.GetClipboardSequenceNumber()!=observed)return;
+                if(text is null)sequence=observed;
+            }
+            if(!Allowed()||!Enabled)return;
+            var op=text is null?LabClipboardSyncOp.Poll:LabClipboardSyncOp.Push;
+            var reply=await ExchangeAsync(op,text);
+            if(disposed||!Enabled)return;
+            if(!Allowed()){SetEnabled(false);return;}
+            if(reply.Status==LabClipboardSyncStatus.Denied)
+            {
+                granted=false;SetEnabled(false);status("Server revoked automatic clipboard sharing.");return;
+            }
+            if(reply.Status==LabClipboardSyncStatus.Busy)return;
+            if(op==LabClipboardSyncOp.Push){sequence=observed;return;}
+            if(reply.Status==LabClipboardSyncStatus.Text&&reply.Text is { } incoming &&
+                LabClipboardWire.GetClipboardSequenceNumber()==observed)
+            {
+                if(!TryApply(incoming,observed))
+                {retryText=incoming;retrySequence=observed;retries=0;}
+            }
+        }
+        catch(System.Runtime.InteropServices.ExternalException){/* Clipboard momentarily busy; retry. */}
+        catch(Exception ex) when(IsExpected(ex)){Fail(ex);}
+        finally
+        {
+            busy=false;
+            if(!disposed&&!Enabled&&granted)await StopGrantAsync();
+        }
+    }
+    private bool TryApply(string text,uint observed)
+    {
+        if(!Allowed()||!Enabled||LabClipboardWire.GetClipboardSequenceNumber()!=observed)return true;
+        try
+        {
+            Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText,text),true,0,0);
+            sequence=LabClipboardWire.GetClipboardSequenceNumber();
+            if(sequence==0){SetEnabled(false);status("Clipboard sequence unavailable; sharing stopped.");}
+            return true;
+        }
+        catch(System.Runtime.InteropServices.ExternalException){return false;}
+    }
+    private async Task StopGrantAsync()
+    {
+        if(disposed||busy||!granted)return;
+        busy=true;
+        try
+        {
+            var reply=await ExchangeAsync(LabClipboardSyncOp.Stop);
+            if(reply.Status!=LabClipboardSyncStatus.Ok){stream.Dispose();throw new IOException("Clipboard stop not acknowledged.");}
+            if(!disposed)status("Automatic clipboard sharing stopped.");
+        }
+        catch(Exception ex) when(IsExpected(ex)){Fail(ex);}
+        finally{granted=false;busy=false;}
+    }
+    private static bool IsExpected(Exception ex)=>ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or OperationCanceledException or AuthenticationException;
+    private void Fail(Exception ex)
+    {
+        if(disposed||stop.IsCancellationRequested)return;
+        SetEnabled(false);
+        granted=false;
+        // Do not keep an uncertain session grant after a protocol/transport failure.
+        stream.Dispose();
+        status("Automatic clipboard ended: "+ex.GetType().Name);
+    }
+    public void Dispose()
+    {
+        if(disposed)return;
+        disposed=true;timer.Stop();timer.Dispose();retryText=null;
+        Enabled=false;granted=false;changed(false);
+        lock(gate)pending?.TrySetCanceled();
+    }
 }

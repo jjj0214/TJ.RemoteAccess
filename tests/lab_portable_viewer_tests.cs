@@ -128,4 +128,17 @@ public sealed class PortableViewerTests
         }
         Assert.Equal(sharp,store.EffectiveSettings);
     }
+
+    [Fact]
+    public void PerformancePresetAlsoAdaptsAndReturnsToRequestedCeiling()
+    {
+        var store=new LabSharedFrameStore();
+        var fast=new LabDisplaySettings(LabDisplayMode.Performance,65,20);
+        store.Configure(fast);
+        for(int i=0;i<3;i++)store.ObserveControllerWrite(fast,250);
+        Assert.Equal(60,store.Quality);Assert.Equal(18,store.FramesPerSecond);
+        for(int i=0;i<16;i++)store.ObserveControllerWrite(fast,10);
+        Assert.Equal(65,store.Quality);Assert.Equal(20,store.FramesPerSecond);
+        Assert.Equal(LabDisplayMode.Performance,store.EffectiveSettings.Mode);
+    }
 }

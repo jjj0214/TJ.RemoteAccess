@@ -76,10 +76,10 @@ class QuickPasswordDelivery(unittest.TestCase):
         for file in ("TJ.RemoteAccess.Server.csproj", "TJ.RemoteAccess.Viewer.csproj",
                      "TJ.RemoteAccess.Setup.csproj", "TJ.RemoteAccess.M3.Agent.csproj",
                      "TJ.RemoteAccess.M3.ControlService.csproj"):
-            self.assertIn("0.5.20-preview", (SRC / file).read_text(encoding="utf-8-sig"))
+            self.assertIn("0.5.21-preview", (SRC / file).read_text(encoding="utf-8-sig"))
         for file in ("Build-TJRemoteAccess-Preview-OfflinePackage.ps1",
                      "Build-TJRemoteAccess-ServicePreviewPackage.ps1"):
-            self.assertIn("0.5.20-preview", (TOOLS / file).read_text(encoding="utf-8-sig"))
+            self.assertIn("0.5.21-preview", (TOOLS / file).read_text(encoding="utf-8-sig"))
         doc = (DOCS / "QUICK_PASSWORD_ACCESS_0_5_2_20261116_KO.md").read_text(
             encoding="utf-8-sig")
         for phrase in ("15544", "15545", "Q01", "Q13", "TLS", "SHA-256"):

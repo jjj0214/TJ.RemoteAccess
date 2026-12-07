@@ -14,10 +14,10 @@ public sealed class M4ElevatedAccessPolicyTests
     private static ElevatedAccessContext Context(ElevatedAccessGate gate) =>
         new(gate.Generation, Guid.NewGuid(), 2, 1, Sid, Host, Viewer,
             ElevatedAuthentication.VerifiedClientCertificate, true, true,
-            ElevatedDesktopKind.UacConsent, true);
+            ElevatedDesktopKind.UacConsent, true, Guid.NewGuid());
     private ElevatedLocalApproval Approval(ElevatedAccessGate gate, ElevatedAccessContext ctx) =>
         new(Guid.NewGuid(), ctx.ServiceGeneration, gate.PolicyRevision, ctx.ConnectionId, ctx.ConsoleSessionId,
-            ctx.DesktopGeneration, ctx.OwnerSid, ctx.ViewerCertificateSha256, now + 60_000, true);
+            ctx.DesktopGeneration, ctx.OwnerSid, ctx.ViewerCertificateSha256, now + 60_000, true, ctx.ConsentPromptInstance);
 
     [Fact]
     public void DefaultDenyThenExplicitPolicyAndLocalAdministratorApproval()
@@ -50,6 +50,7 @@ public sealed class M4ElevatedAccessPolicyTests
             ctx with { ConsoleSessionId = 0 },
             ctx with { ConsoleSessionId = uint.MaxValue },
             ctx with { DesktopGeneration = 0 },
+            ctx with { ConsentPromptInstance = Guid.Empty },
             ctx with { ServiceGeneration = Guid.Empty },
             ctx with { ConnectionId = Guid.Empty },
             ctx with { HostCertificateSha256 = Viewer },
@@ -109,6 +110,8 @@ public sealed class M4ElevatedAccessPolicyTests
             approval with { ConnectionId = Guid.NewGuid() },
             approval with { ConsoleSessionId = 3 },
             approval with { DesktopGeneration = 2 },
+            approval with { ConsentPromptInstance = Guid.NewGuid() },
+            approval with { ConsentPromptInstance = Guid.Empty },
             approval with { OwnerSid = "S-1-5-21-100-200-300-1002" },
             approval with { ViewerCertificateSha256 = Host },
             approval with { ExpiresAtMs = now },
@@ -153,6 +156,7 @@ public sealed class M4ElevatedAccessPolicyTests
             ctx with { ServiceGeneration = Guid.NewGuid() },
             ctx with { ConsoleSessionId = 3 },
             ctx with { DesktopGeneration = 2 },
+            ctx with { ConsentPromptInstance = Guid.NewGuid() },
             ctx with { Desktop = ElevatedDesktopKind.Default },
             ctx with { WorkerVerified = false },
             ctx with { IsController = false }
@@ -198,6 +202,131 @@ public sealed class M4ElevatedAccessPolicyTests
         Assert.False(gate.TryGrant(ctx, Approval(gate, ctx)));
         var current = Context(gate);
         Assert.True(gate.TryGrant(current, Approval(gate, current)));
+    }
+
+    private static ElevatedAccessContext Normal(ElevatedAccessGate gate) =>
+        Context(gate) with { Desktop = ElevatedDesktopKind.Default, ConsentPromptInstance = Guid.Empty };
+
+    private static ElevatedAccessContext NextConsent(ElevatedAccessContext normal) =>
+        normal with { DesktopGeneration = normal.DesktopGeneration + 1,
+            Desktop = ElevatedDesktopKind.UacConsent, ConsentPromptInstance = Guid.NewGuid() };
+
+    [Fact]
+    public void LocalApprovalOnNormalDesktopArmsOnlyTheNextVerifiedConsent()
+    {
+        var gate = Gate();
+        gate.ReplacePolicy(Policy());
+        var normal = Normal(gate);
+        var approval = Approval(gate, normal);
+        var consent = NextConsent(normal);
+        Assert.False(gate.TryArmNextConsent(normal, null));
+        Assert.True(gate.TryArmNextConsent(normal, approval));
+        Assert.False(gate.TryArmNextConsent(normal, approval));
+        Assert.False(gate.IsAllowed(normal, ElevatedOperation.ControlConsent));
+        Assert.False(gate.TryActivateNextConsent(normal));
+        Assert.False(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        Assert.False(gate.TryGrant(consent, Approval(gate, consent)));
+        Assert.True(gate.TryActivateNextConsent(consent));
+        Assert.True(gate.IsAllowed(consent, ElevatedOperation.ViewConsent));
+        Assert.True(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        Assert.False(gate.TryActivateNextConsent(consent));
+        Assert.False(gate.IsAllowed(consent with { ConsentPromptInstance = Guid.NewGuid() }, ElevatedOperation.ControlConsent));
+        Assert.False(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        Assert.False(gate.TryArmNextConsent(normal, approval));
+    }
+
+    [Theory]
+    [InlineData((int)ElevatedDesktopKind.Unknown)]
+    [InlineData((int)ElevatedDesktopKind.CredentialPrompt)]
+    [InlineData((int)ElevatedDesktopKind.LockedOrLogon)]
+    [InlineData((int)ElevatedDesktopKind.Default)]
+    public void NonConsentTransitionConsumesThePendingApproval(int rejectedValue)
+    {
+        var rejected = (ElevatedDesktopKind)rejectedValue;
+        var gate = Gate();
+        gate.ReplacePolicy(Policy());
+        var normal = Normal(gate);
+        var approval = Approval(gate, normal);
+        var consent = NextConsent(normal);
+        Assert.True(gate.TryArmNextConsent(normal, approval));
+        Assert.False(gate.TryActivateNextConsent(consent with { Desktop = rejected }));
+        Assert.False(gate.TryActivateNextConsent(consent));
+        Assert.False(gate.TryArmNextConsent(normal, approval));
+        Assert.False(gate.IsAllowed(consent, ElevatedOperation.ViewConsent));
+    }
+
+    [Fact]
+    public void ArmedApprovalRevokesOnMissedEpochWrongIdentityAndUnverifiedPrompt()
+    {
+        var gate = Gate();
+        var normal = Normal(gate);
+        var consent = NextConsent(normal);
+        foreach (var changed in new[] {
+            consent with { DesktopGeneration = consent.DesktopGeneration + 1 },
+            consent with { ConnectionId = Guid.NewGuid() },
+            consent with { ConsoleSessionId = 3 },
+            consent with { Authentication = ElevatedAuthentication.Password },
+            consent with { VerifiedActiveConsole = false },
+            consent with { WorkerVerified = false },
+            consent with { ConsentPromptInstance = Guid.Empty },
+            consent with { ViewerCertificateSha256 = Host },
+            consent with { IsController = false }
+        })
+        {
+            gate.ReplacePolicy(Policy());
+            var approval = Approval(gate, normal);
+            Assert.True(gate.TryArmNextConsent(normal, approval));
+            Assert.False(gate.TryActivateNextConsent(changed));
+            Assert.False(gate.TryActivateNextConsent(consent));
+            Assert.False(gate.TryArmNextConsent(normal, approval));
+        }
+    }
+
+    [Fact]
+    public void ArmExpiryAndPolicyReloadNeverExtendOrRestoreConsent()
+    {
+        var gate = Gate();
+        gate.ReplacePolicy(Policy());
+        var normal = Normal(gate);
+        var consent = NextConsent(normal);
+        Assert.True(gate.TryArmNextConsent(normal, Approval(gate, normal)));
+        now += 29_000;
+        Assert.True(gate.TryActivateNextConsent(consent));
+        Assert.True(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        now += 1_000;
+        Assert.False(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        var next = Approval(gate, normal);
+        Assert.True(gate.TryArmNextConsent(normal, next));
+        gate.ReplacePolicy(Policy());
+        Assert.False(gate.TryActivateNextConsent(consent));
+        Assert.False(gate.TryArmNextConsent(normal, next));
+        Assert.True(gate.TryArmNextConsent(normal, Approval(gate, normal)));
+        now += 30_000;
+        Assert.False(gate.TryActivateNextConsent(consent));
+        Assert.False(gate.IsAllowed(consent, ElevatedOperation.ControlConsent));
+        Assert.True(gate.TryArmNextConsent(normal, Approval(gate, normal)));
+        gate.ResetGeneration();
+        gate.ReplacePolicy(Policy());
+        Assert.False(gate.TryActivateNextConsent(consent));
+    }
+
+    [Fact]
+    public void OrdinaryRemoteAuthenticationCannotArmElevatedAccess()
+    {
+        var gate = Gate();
+        gate.ReplacePolicy(Policy());
+        var normal = Normal(gate);
+        foreach (var rejected in new[] {
+            normal with { Authentication = ElevatedAuthentication.Password },
+            normal with { Authentication = ElevatedAuthentication.OwnerApproval },
+            normal with { IsController = false },
+            normal with { WorkerVerified = false },
+            normal with { VerifiedActiveConsole = false },
+            normal with { ConsentPromptInstance = Guid.NewGuid() },
+            normal with { DesktopGeneration = long.MaxValue }
+        })
+            Assert.False(gate.TryArmNextConsent(rejected, Approval(gate, rejected)));
+        Assert.False(gate.TryArmNextConsent(normal, Approval(gate, normal) with { VerifiedLocalAdministrator = false }));
     }
 
     [Fact]

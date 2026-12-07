@@ -82,6 +82,26 @@ public sealed class M3ServiceStatusTests
             Assert.Throws<System.Security.Authentication.AuthenticationException>(() => M3Wire.ParseDesktopHostStatus(bad));
     }
 
+    [Theory]
+    [InlineData(false,"PolicyNotEnrolled")]
+    [InlineData(true,"PolicyRejected")]
+    public void UacReadinessReportsBlockerWithoutAdvertisingAWorker(bool rejected,string expected)
+    {
+        string folder = Path.Combine(Path.GetTempPath(),"TJRA-M4-Status-"+Guid.NewGuid().ToString("N"));
+        try
+        {
+            var state = rejected ? TJ.RemoteAccess.M4.ElevatedPolicyState.Rejected : TJ.RemoteAccess.M4.ElevatedPolicyState.Disabled;
+            var status = new M3ServiceStatus(folder,()=>state);
+            status.TryWrite("DesktopHostStarted",agentPid:123,sessionId:2);
+            using var json = JsonDocument.Parse(File.ReadAllText(status.StatusPath));
+            Assert.Equal(expected,json.RootElement.GetProperty("UacControlState").GetString());
+            Assert.False(json.RootElement.GetProperty("SecureDesktopControlAvailable").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("SecureDesktopWorkerAvailable").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("ConsentPromptClassificationVerified").GetBoolean());
+        }
+        finally { if(Directory.Exists(folder)) Directory.Delete(folder,true); }
+    }
+
     [Fact]
     public void StagedElevatedPolicyNeverAdvertisesSecureDesktopAvailability()
     {
@@ -92,6 +112,10 @@ public sealed class M3ServiceStatusTests
             status.TryWrite("AgentAuthenticated", agentPid: 12, sessionId: 2);
             using var json = JsonDocument.Parse(File.ReadAllText(status.StatusPath));
             Assert.Equal("StagedNotActive", json.RootElement.GetProperty("ElevatedPolicyState").GetString());
+            Assert.Equal("PrivilegedWorkerNotImplemented", json.RootElement.GetProperty("UacControlState").GetString());
+            Assert.False(json.RootElement.GetProperty("SecureDesktopWorkerAvailable").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("ConsentPromptClassificationVerified").GetBoolean());
+            Assert.False(json.RootElement.GetProperty("ElevatedTransportVerified").GetBoolean());
             Assert.False(json.RootElement.GetProperty("SecureDesktopControlAvailable").GetBoolean());
             Assert.False(json.RootElement.GetProperty("RemoteAccessEnabled").GetBoolean());
         }

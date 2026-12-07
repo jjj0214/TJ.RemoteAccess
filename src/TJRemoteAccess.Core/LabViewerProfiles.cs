@@ -20,6 +20,16 @@ internal sealed class LabViewerProfile
     public string ServerSha256 { get; set; } = "";
 
     public LabViewerProfile Copy() => (LabViewerProfile)MemberwiseClone();
+
+    // Only metadata is kept for an explicit recovery. Re-read the catalog
+    // and refuse if the saved endpoint, authentication or identity changed.
+    internal bool MatchesRecoveryTarget(LabViewerProfile current) =>
+        Id.Length != 0 && Id == current.Id &&
+        ServerSha256.Length == 64 && ServerSha256.All(char.IsAsciiHexDigit) &&
+        string.Equals(ServerSha256,current.ServerSha256,StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(Host,current.Host,StringComparison.OrdinalIgnoreCase) &&
+        Port == current.Port && AuthMode == current.AuthMode &&
+        string.Equals(ClientCertificateThumbprint,current.ClientCertificateThumbprint,StringComparison.OrdinalIgnoreCase);
     public override string ToString() => $"{Name}  ({Host}:{Port})" +
         (AuthMode == "Password" ? " [Password TLS]" : "");
 }

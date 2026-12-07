@@ -55,7 +55,9 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('result==LabInteractiveAuth.AcceptLocal ? null : rememberCandidate', viewer)
         self.assertIn('await pendingFile;', server)
         self.assertIn('BeginFileOperation(packet);', server)
-        self.assertIn('return permitted && IsDesktopAvailable(frames, desktopGeneration)', server)
+        self.assertIn('peer, FileAuthorized);', server)
+        self.assertIn('clipboard.PrepareSyncReplyAsync', server)
+        self.assertIn('await pendingClipboardReply;', server)
         guard = server.split('private bool IsDesktopAvailable(', 1)[1].split('#endif', 1)[0]
         self.assertIn('M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()', guard)
         self.assertIn('frames.BlockDesktop()', guard)
@@ -69,6 +71,16 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('frames.Configure(LabDisplaySettings.Stable)', server)
         self.assertIn('Certificate', opts)
         self.assertNotIn('ClientCertificateThumbprint { get;', opts)
+
+    def test_protected_desktop_reconnect_is_explicit_and_reauthenticates_exact_target(self):
+        viewer = (SRC / 'LabViewer.cs').read_text(encoding='utf-8-sig')
+        recovery = viewer.split('private async Task ReconnectAfterProtectedDesktopAsync()', 1)[1].split('private ', 1)[0]
+        self.assertIn('SingleOrDefault(former.MatchesRecoveryTarget)', recovery)
+        self.assertIn('ConnectByIdAsync(explicitRequest:request,useSavedPassword:false)', recovery)
+        self.assertIn('ConnectAsync(resolvedProfile:current,useSavedPassword:false)', recovery)
+        self.assertNotIn('_reconnectTimer.Start()', recovery)
+        self.assertIn('ClearProtectedRecovery();', viewer)
+        self.assertIn('previous.ExpectedPin,profile.ServerSha256', viewer)
 
     def test_short_id_retry_retains_unconfirmed_target_until_pin_check(self):
         viewer = (SRC / 'LabViewer.cs').read_text(encoding='utf-8-sig')

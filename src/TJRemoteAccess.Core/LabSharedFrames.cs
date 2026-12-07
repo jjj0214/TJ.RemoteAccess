@@ -150,14 +150,14 @@ internal sealed class LabSharedFrameStore
     }
 
     // Only the authenticated Controller's JPEG transport may influence the
-    // shared Balanced preset. Never silently reduce a lossless preset.
+    // shared JPEG presets. Never silently reduce a lossless preset.
     // This measures observed packet-write delay, not internet bandwidth or RTT.
     internal void ObserveControllerWrite(LabDisplaySettings requested, long elapsedMs)
     {
         if (elapsedMs < 0) return;
         lock (_settingsGate)
         {
-            if (!ReferenceEquals(_settings,requested) || requested.Mode != LabDisplayMode.Balanced) return;
+            if (!ReferenceEquals(_settings,requested) || requested.UsesTiles) return;
             var current = _effective;
             double interval = 1000.0 / current.Fps;
             if (elapsedMs >= interval * 2)

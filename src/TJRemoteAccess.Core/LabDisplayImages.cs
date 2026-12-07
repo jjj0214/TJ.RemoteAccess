@@ -59,18 +59,26 @@ internal static class LabDisplayImages
             }
             catch { target.Dispose(); throw; }
         }
-        using var g = Graphics.FromImage(target);
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        using var attributes = new ImageAttributes();
-        attributes.SetWrapMode(WrapMode.TileFlipXY);
-        g.DrawImage(source,new Rectangle(0,0,width,height),0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
-        return target;
+        try { ResizeInto(source,target,false); return target; }
+        catch { target.Dispose(); throw; }
     }
 
+    internal static void ResizeInto(Bitmap source,Bitmap target,bool fast)
+    {
+        using var g = Graphics.FromImage(target);
+        g.CompositingMode=CompositingMode.SourceCopy;
+        g.InterpolationMode = fast ? InterpolationMode.Bilinear : InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = fast ? PixelOffsetMode.Half : PixelOffsetMode.HighQuality;
+        using var attributes = new ImageAttributes();
+        attributes.SetWrapMode(WrapMode.TileFlipXY);
+        g.DrawImage(source,new Rectangle(0,0,target.Width,target.Height),0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
+    }
+
+    private static readonly Lazy<ImageCodecInfo> JpegCodec = new(() =>
+        ImageCodecInfo.GetImageEncoders().First(e => e.MimeType == "image/jpeg"));
     internal static byte[] Jpeg(Bitmap source, int quality)
     {
-        var codec = ImageCodecInfo.GetImageEncoders().First(e => e.MimeType == "image/jpeg");
+        var codec = JpegCodec.Value;
         // A photographic/noisy desktop must not exceed the existing packet cap.
         for (int q = quality; q >= 25; q = Math.Max(24,q-10))
         {
@@ -185,4 +193,69 @@ internal static class LabDisplayImages
         }
         catch { next.Dispose(); throw; }
     }
+}
+
+// Owned by one capture producer only. No bitmap or mutable RGB buffer is
+// published to a Viewer. Clear on capture/desktop epochs and idle disconnect.
+internal sealed class LabCaptureBuffers : IDisposable
+{
+    private Bitmap? full, scaled;
+    private byte[]? priorPixels, currentPixels, jpeg;
+    private Size priorSize;
+    private int priorQuality;
+    private static Bitmap Ensure(ref Bitmap? bitmap,int width,int height)
+    {
+        if (bitmap is not null && bitmap.Width==width && bitmap.Height==height) return bitmap;
+        bitmap?.Dispose(); bitmap=null;
+        return bitmap=new Bitmap(width,height,PixelFormat.Format24bppRgb);
+    }
+
+    internal Bitmap Capture(Rectangle desktop,LabDisplaySettings settings)
+    {
+        var source=Ensure(ref full,desktop.Width,desktop.Height);
+        using(var graphics=Graphics.FromImage(source))
+            graphics.CopyFromScreen(desktop.Location,Point.Empty,desktop.Size);
+        var fit=LabDisplayWire.FitSize(desktop.Width,desktop.Height,settings.Mode);
+        if (source.Width==fit.Width && source.Height==fit.Height) return source;
+        var target=Ensure(ref scaled,fit.Width,fit.Height);
+        LabDisplayImages.ResizeInto(source,target,settings.Mode==LabDisplayMode.Performance);
+        return target;
+    }
+
+    // Compare visible pixel bytes, excluding stride padding. Reuse the previous
+    // immutable JPEG only after a complete exact comparison (never a hash).
+    internal byte[] EncodeJpeg(Bitmap source,int quality)
+    {
+        int row=checked(source.Width*3), bytes=checked(row*source.Height);
+        if(priorPixels?.Length!=bytes || priorSize!=source.Size || priorQuality!=quality)
+        {
+            ResetJpeg();
+            priorPixels=new byte[bytes]; currentPixels=new byte[bytes];
+            priorSize=source.Size; priorQuality=quality;
+        }
+        var pixels=currentPixels!;
+        var data=source.LockBits(new Rectangle(Point.Empty,source.Size),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            for(int y=0;y<source.Height;y++)
+                Marshal.Copy(IntPtr.Add(data.Scan0,y*data.Stride),pixels,y*row,row);
+        }
+        finally { source.UnlockBits(data); }
+        if(jpeg is not null && pixels.AsSpan().SequenceEqual(priorPixels)) return jpeg;
+        var next=LabDisplayImages.Jpeg(source,quality);
+        (priorPixels,currentPixels)=(pixels,priorPixels);
+        jpeg=next;
+        return next;
+    }
+    private void ResetJpeg()
+    {
+        if(priorPixels is not null) Array.Clear(priorPixels);
+        if(currentPixels is not null) Array.Clear(currentPixels);
+        priorPixels=currentPixels=jpeg=null;priorSize=Size.Empty;priorQuality=0;
+    }
+    internal void Reset()
+    {
+        full?.Dispose();scaled?.Dispose();full=scaled=null;ResetJpeg();
+    }
+    public void Dispose()=>Reset();
 }

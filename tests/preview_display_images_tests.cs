@@ -201,6 +201,42 @@ public sealed class PreviewDisplayImagesTests
     }
 
 
+    [Fact]
+    public void CaptureCacheReusesExactStaticJpegAndInvalidatesOnPixelsQualityGeometryOrReset()
+    {
+        using var cache=new LabCaptureBuffers();
+        using var source=new Bitmap(519,301,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(source))g.Clear(Color.White);
+        var original=cache.EncodeJpeg(source,85);
+        Assert.Same(original,cache.EncodeJpeg(source,85));
+        source.SetPixel(518,300,Color.Black);
+        var changed=cache.EncodeJpeg(source,85);
+        Assert.NotSame(original,changed);
+        Assert.Same(changed,cache.EncodeJpeg(source,85));
+        var quality=cache.EncodeJpeg(source,65);
+        Assert.NotSame(changed,quality);
+        using var resized=new Bitmap(301,519,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(resized))g.Clear(Color.White);
+        var differentGeometry=cache.EncodeJpeg(resized,65);
+        Assert.Equal((301,519),LabDisplayWire.JpegSize(differentGeometry));
+        cache.Reset();
+        Assert.NotSame(differentGeometry,cache.EncodeJpeg(resized,65));
+    }
+
+    [Fact]
+    public void PerformanceResizeOverwritesOldTargetPixelsAndKeepsExactDimensions()
+    {
+        using var input=new Bitmap(1920,1080,PixelFormat.Format24bppRgb);
+        using var target=new Bitmap(1600,900,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(input))g.Clear(Color.White);
+        using(var g=Graphics.FromImage(target))g.Clear(Color.Black);
+        LabDisplayImages.ResizeInto(input,target,true);
+        Assert.Equal(new Size(1600,900),target.Size);
+        Assert.Equal(Color.White.ToArgb(),target.GetPixel(1599,899).ToArgb());
+        Assert.Equal(Color.White.ToArgb(),target.GetPixel(0,0).ToArgb());
+        Assert.Equal(Color.White.ToArgb(),target.GetPixel(800,450).ToArgb());
+    }
+
     private static void AssertRgbEqual(Bitmap expected,Bitmap actual)
     {
         Assert.Equal(expected.Size,actual.Size);

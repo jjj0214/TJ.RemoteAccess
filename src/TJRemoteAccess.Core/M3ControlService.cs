@@ -63,6 +63,9 @@ internal sealed class M3ControlService : ServiceBase
                      onDesktopStatus: (pid, session, hostStatus) =>
                      {
                          var started = hostStatus == M3DesktopHostStatus.Started;
+                         // Agent/host suspension is also an authorization
+                         // boundary, even without an SCM session-change event.
+                         if (!started) _elevatedGate.ResetGeneration();
                          _status.TryWrite(hostStatus switch {
                              M3DesktopHostStatus.Started => "DesktopHostStarted",
                              M3DesktopHostStatus.Suspended => "DesktopHostSuspended",
@@ -70,6 +73,7 @@ internal sealed class M3ControlService : ServiceBase
                          }, started ? pid : null, started ? session : null);
                      }),
                 ex => {
+                    _elevatedGate.ResetGeneration();
                     _status.TryWrite("AgentFailed", diagnostic: ex.GetType().Name);
                     Trace.TraceWarning("M3 Agent stopped: " + ex.GetType().Name);
                 });
