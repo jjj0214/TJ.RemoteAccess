@@ -20,10 +20,13 @@
   <ItemGroup>
     <Compile Include="preview_isolation_tests.cs" />
     <Compile Include="preview_connection_options_tests.cs" />
+    <Compile Include="preview_display_images_tests.cs" />
     <Compile Include="desktop_ui_layout_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\DesktopUi.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabConnectionOptions.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabSharedFrames.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabDisplayWire.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabDisplayImages.cs" />
     <Compile Include="preview_tray_tests.cs" />
     <Compile Include="preview_quick_password_tests.cs" />
     <Compile Include="preview_installer_tests.cs" />

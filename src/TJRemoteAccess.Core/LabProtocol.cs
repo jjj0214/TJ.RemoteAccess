@@ -16,9 +16,30 @@ internal enum LabMessage : byte
     ClipboardSet = 19, ClipboardGet = 20, ClipboardText = 21, ClipboardDecision = 22,
     FileManagerRequest = 23, FileManagerReply = 24,
     FilePause = 25, FileResume = 26, FileAbort = 27,
-    InteractiveStart = 28, InteractiveChallenge = 29, InteractiveResult = 30
+    InteractiveStart = 28, InteractiveChallenge = 29, InteractiveResult = 30,
+    DisplayOptions = 31, DisplayTiles = 32
 }
 internal enum LabRole : byte { ViewOnly = 0, Controller = 1 }
+internal enum LabDisplayMode : byte { Performance = 0, Balanced = 1, SharpText = 2, Lossless = 3 }
+internal sealed record LabDisplaySettings(LabDisplayMode Mode, byte Quality, byte Fps)
+{
+    internal static LabDisplaySettings Legacy => new(LabDisplayMode.Performance,65,6);
+    internal static LabDisplaySettings Sharp => new(LabDisplayMode.SharpText,90,8);
+    internal bool UsesTiles => Mode is LabDisplayMode.SharpText or LabDisplayMode.Lossless;
+    internal byte[] Encode()
+    {
+        if (!Enum.IsDefined(Mode)) throw new InvalidDataException("Invalid display mode.");
+        LabWire.CaptureSettings(Quality,Fps);
+        return [(byte)Mode,Quality,Fps];
+    }
+    internal static LabDisplaySettings Parse(ReadOnlySpan<byte> body)
+    {
+        if (body.Length != 3) throw new InvalidDataException("Invalid display settings packet.");
+        var settings=new LabDisplaySettings((LabDisplayMode)body[0],body[1],body[2]);
+        settings.Encode();
+        return settings;
+    }
+}
 internal readonly record struct LabPacket(LabMessage Type, byte[] Payload);
 internal readonly record struct LabWelcome(LabRole Role, int Width, int Height,
                                              int OriginX, int OriginY);
@@ -120,10 +141,14 @@ internal static class LabWire
     // empty KeepAlive and JPEG protocol. Never send an extension to them.
     internal static readonly System.Net.Security.SslApplicationProtocol HealthProtocol = new("tjra-health/1");
     internal static readonly System.Net.Security.SslApplicationProtocol DesktopStatusProtocol = new("tjra-health/2");
-    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false) =>
+    internal static readonly System.Net.Security.SslApplicationProtocol DisplayProtocol = new("tjra-health/3");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false) =>
+        display ? [DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         desktopStatus ? [DesktopStatusProtocol, HealthProtocol] : [HealthProtocol];
+    internal static bool HasDesktopStatus(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == DesktopStatusProtocol || protocol == DisplayProtocol;
     internal static bool HasHeartbeat(System.Net.Security.SslApplicationProtocol protocol) =>
-        protocol == HealthProtocol || protocol == DesktopStatusProtocol;
+        protocol == HealthProtocol || HasDesktopStatus(protocol);
 
     // A fixed, non-privileged status code, never a request for elevated input.
     internal const byte ProtectedDesktopStatus = 1;
@@ -138,7 +163,7 @@ internal static class LabWire
         System.Net.Security.SslApplicationProtocol protocol)
     {
         if (packet.Type != LabMessage.Status) return;
-        if (protocol != DesktopStatusProtocol)
+        if (!HasDesktopStatus(protocol))
             throw new InvalidDataException("Unexpected desktop status packet.");
         ValidateProtectedDesktopStatus(packet.Payload);
         throw new LabProtectedDesktopException();
@@ -150,7 +175,7 @@ internal static class LabWire
     {
         try
         {
-            if (tls.NegotiatedApplicationProtocol != DesktopStatusProtocol || stop.IsCancellationRequested)
+            if (!HasDesktopStatus(tls.NegotiatedApplicationProtocol) || stop.IsCancellationRequested)
                 return;
             // Best effort, with no queue behind busy file/video writers.
             await WritePacketAsync(tls, writer, LabMessage.Status, new byte[] { ProtectedDesktopStatus },
@@ -175,6 +200,10 @@ internal static class LabWire
     internal static Task<bool> TryWriteLatestFrameAsync(Stream stream, SemaphoreSlim writeMutex,
         ReadOnlyMemory<byte> body, CancellationToken stop) =>
         WritePacketAsync(stream, writeMutex, LabMessage.JpegFrame, body, stop, true, SessionWriteTimeout);
+
+    internal static Task<bool> TryWriteDisplayTilesAsync(Stream stream, SemaphoreSlim writeMutex,
+        ReadOnlyMemory<byte> body, CancellationToken stop) =>
+        WritePacketAsync(stream, writeMutex, LabMessage.DisplayTiles, body, stop, true, SessionWriteTimeout);
 
     internal static async Task<bool> WritePacketAsync(Stream stream, SemaphoreSlim writeMutex,
         LabMessage type, ReadOnlyMemory<byte> body, CancellationToken stop, bool skipBusy, TimeSpan timeout)

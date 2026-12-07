@@ -32,5 +32,7 @@
     <Compile Include="LabPasswordAccess.cs" />
     <Compile Include="LabPasswordAccessDialog.cs" />
     <Compile Include="LabSharedFrames.cs" />
+    <Compile Include="LabDisplayWire.cs" />
+    <Compile Include="LabDisplayImages.cs" />
   </ItemGroup>
 </Project>

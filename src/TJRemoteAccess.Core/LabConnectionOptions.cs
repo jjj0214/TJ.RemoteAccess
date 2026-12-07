@@ -9,16 +9,22 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabViewerConnectionOptions(
     bool ViewOnly = false, bool FullScreen = false, bool AutoReconnect = false,
-    int JpegQuality = 65, int FramesPerSecond = 6, bool SwapMouseButtons = false, bool AutoReconnectId = false)
+    int JpegQuality = 90, int FramesPerSecond = 8, bool SwapMouseButtons = false, bool AutoReconnectId = false,
+    LabDisplayMode DisplayQuality = LabDisplayMode.SharpText)
 {
     internal static string SettingsFile =>
         Path.Combine(LabCertificates.ConfigDirectory, "viewer-connection-options.json");
 
     internal LabViewerConnectionOptions Validate()
     {
-        LabWire.CaptureSettings(checked((byte)JpegQuality), checked((byte)FramesPerSecond));
+        Capture.Encode();
         return this;
     }
+
+    internal LabDisplaySettings Capture => new(DisplayQuality,checked((byte)JpegQuality),checked((byte)FramesPerSecond));
+    internal (LabMessage Type, byte[] Payload) CapturePacket(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == LabWire.DisplayProtocol ? (LabMessage.DisplayOptions,Capture.Encode()) :
+            (LabMessage.CaptureOptions,LabWire.CaptureSettings(Capture.Quality,Capture.Fps));
 
     // Original TightVNC Viewer supports swapping only the two primary mouse buttons.
     // Middle-button state must remain unchanged; never alter remote click authority.
@@ -63,7 +69,7 @@ internal static class LabViewerConnectionOptionsDialog
     {
         using var form = new Form {
             Text = "TJ.RemoteAccess - Connection Options",
-            Width = 760, Height = 510, MinimumSize = new Size(540, 430),
+            Width = 760, Height = 560, MinimumSize = new Size(540, 430),
             StartPosition = FormStartPosition.CenterParent,
             FormBorderStyle = FormBorderStyle.Sizable,
             MaximizeBox = false, MinimizeBox = false
@@ -71,11 +77,11 @@ internal static class LabViewerConnectionOptionsDialog
         DesktopUi.FormStyle(form);DesktopUi.FitWorkArea(form);
         var layout = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(14),
-            RowCount = 9, ColumnCount = 2,AutoScroll=true
+            RowCount = 10, ColumnCount = 2,AutoScroll=true
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for(int i=0;i<9;i++)layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for(int i=0;i<10;i++)layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var viewOnly = new CheckBox { Text = "View only (no input)", AutoSize = true, Checked = current.ViewOnly };
         var fullScreen = new CheckBox { Text = "Full screen on connect", AutoSize = true, Checked = current.FullScreen };
         var autoReconnect = new CheckBox {
@@ -97,25 +103,38 @@ internal static class LabViewerConnectionOptionsDialog
             Minimum = 2, Maximum = 20, Value = current.FramesPerSecond,
             DecimalPlaces = 0, Width = 80
         };
+        var mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width=330 };
+        mode.Items.AddRange(new object[] { "Performance - reduced JPEG", "Balanced - native JPEG",
+            "Sharp Text - native lossless tiles", "Lossless - native lossless tiles" });
+        mode.SelectedIndex=(int)current.DisplayQuality;
+#if !TJRA_STANDALONE_PREVIEW
+        mode.Enabled=false;
+#endif
+        mode.SelectedIndexChanged += (_,_) =>
+        {
+            (int q,int rate) = mode.SelectedIndex switch { 0 => (65,15), 1 => (85,10), 2 => (90,8), _ => (90,6) };
+            quality.Value=q; fps.Value=rate;
+        };
         var swapMouse = new CheckBox { Text = "Swap left / right mouse buttons", AutoSize = true,
             Checked = current.SwapMouseButtons };
         AddRow(0, "Input mode", viewOnly);
         AddRow(1, "Display", fullScreen);
         AddRow(2, "Recovery", autoReconnect);
         AddRow(3, "ID recovery", autoId);
-        AddRow(4, "JPEG quality (25–90)", quality);
-        AddRow(5, "Max FPS (2–20)", fps);
-        AddRow(6, "Mouse", swapMouse);
+        AddRow(4, "Quality preset", mode);
+        AddRow(5, "JPEG / fallback (25–90)", quality);
+        AddRow(6, "Max FPS (2–20)", fps);
+        AddRow(7, "Mouse", swapMouse);
         var message = new Label {
             Dock = DockStyle.Fill,
-            Text = "JPEG/FPS settings are shared by all viewers and applied only " +
-                   "by the active Controller. View-only requires reconnect. " +
+            Text = "Sharp Text and Lossless use native-size PNG tiles with a compatible Server (bounded to 9 MP). " +
+                   "JPEG is the fallback for older peers. Capture settings are shared and applied only by the Controller. View-only requires reconnect. " +
                    "ID retry reauthenticates with approval or an explicitly saved password. No retry after authentication denial. " +
                    "Passwords are not stored in Connection Options. " +
                    "Ctrl+Alt+Del / Winlogon / UAC are not supported.",
             AutoSize = true, ForeColor=DesktopUi.Muted,Padding=new Padding(0,8,0,8)
         };
-        DesktopUi.Wrap(message,layout,44);layout.Controls.Add(message, 0, 7);
+        DesktopUi.Wrap(message,layout,44);layout.Controls.Add(message, 0, 8);
         layout.SetColumnSpan(message, 2);
         var buttons = new FlowLayoutPanel {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft,AutoSize=true,WrapContents=true
@@ -125,14 +144,15 @@ internal static class LabViewerConnectionOptionsDialog
         DesktopUi.Action(save,true);DesktopUi.Action(cancel);
         buttons.Controls.Add(save);
         buttons.Controls.Add(cancel);
-        layout.Controls.Add(buttons, 0, 8);
+        layout.Controls.Add(buttons, 0, 9);
         layout.SetColumnSpan(buttons, 2);
         form.Controls.Add(layout);
         form.AcceptButton = save;
         form.CancelButton = cancel;
         if (form.ShowDialog(owner) != DialogResult.OK) return null;
         return new LabViewerConnectionOptions(viewOnly.Checked, fullScreen.Checked,
-            autoReconnect.Checked, (int)quality.Value, (int)fps.Value, swapMouse.Checked, autoId.Checked).Validate();
+            autoReconnect.Checked, (int)quality.Value, (int)fps.Value, swapMouse.Checked, autoId.Checked,
+            (LabDisplayMode)mode.SelectedIndex).Validate();
 
         void AddRow(int row, string label, Control ctrl)
         {

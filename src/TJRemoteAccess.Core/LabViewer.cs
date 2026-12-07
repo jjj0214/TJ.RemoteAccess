@@ -140,7 +140,7 @@ internal sealed class LabViewerForm : Form
     private int _desktopWidth = 1, _desktopHeight = 1;
     private int _frameCount;
     // A busy UI must not accumulate an unbounded backlog of decoded Bitmaps.
-    private int _frameUpdatePending;
+    private string _receivedCodec = "Waiting for frame";
     private int _lastX, _lastY;
     private long _lastMoveAt;
     private bool _connected;
@@ -659,6 +659,9 @@ internal sealed class LabViewerForm : Form
             "TLS: " + _tls.SslProtocol,
             "Server SHA-256 pin: " + profile.ServerSha256,
             "Desktop: " + _desktopWidth + " x " + _desktopHeight,
+            "Received image: " + (_picture.Image is { } frame ? frame.Width + " x " + frame.Height : "not available"),
+            "Received encoding: " + _receivedCodec,
+            "Requested display preset: " + _options.DisplayQuality,
             "Frames rendered: " + _frameCount,
             "Session started (UTC): " + _connectedAt.ToString("u"),
             "Preferred JPEG quality: " + _options.JpegQuality,
@@ -719,10 +722,12 @@ internal sealed class LabViewerForm : Form
         { ShowStatus("Unable to save Connection Options: " + ex.Message); return; }
         if (_connected && next.FullScreen != previous.FullScreen)
             SetFullScreen(next.FullScreen);
-        if (_connected && _role == LabRole.Controller && !next.ViewOnly &&
-            (next.JpegQuality != previous.JpegQuality || next.FramesPerSecond != previous.FramesPerSecond))
-            await SendAsync(LabMessage.CaptureOptions,
-                LabWire.CaptureSettings((byte)next.JpegQuality, (byte)next.FramesPerSecond));
+        if (_connected && _role == LabRole.Controller && !next.ViewOnly && next.Capture != previous.Capture &&
+            _tls is { } live)
+        {
+            var capture = next.CapturePacket(live.NegotiatedApplicationProtocol);
+            await SendAsync(capture.Type,capture.Payload);
+        }
         UpdateProfileControls();
         ShowStatus(_connected && next.ViewOnly != previous.ViewOnly
             ? "View-only preference changed. Reconnect to negotiate the Server role."
@@ -762,14 +767,17 @@ internal sealed class LabViewerForm : Form
         }
         string text = (string)_displayMode.SelectedItem!;
         double scale = int.Parse(text.TrimEnd('%'), System.Globalization.CultureInfo.InvariantCulture) / 100.0;
+        bool changeMode = _picture.Dock != DockStyle.None;
         _picture.Dock = DockStyle.None;
-        _picture.Location = Point.Empty;
+        if (changeMode) _picture.Location = Point.Empty;
         _picture.SizeMode = PictureBoxSizeMode.StretchImage;
         _canvasHost.AutoScroll = true;
         if (_picture.Image is { } image)
-            _picture.Size = new Size(
-                Math.Max(1, (int)Math.Round(image.Width * scale)),
-                Math.Max(1, (int)Math.Round(image.Height * scale)));
+        {
+            var size = new Size(Math.Max(1,(int)Math.Round(image.Width*scale)),
+                                Math.Max(1,(int)Math.Round(image.Height*scale)));
+            if (_picture.Size != size) _picture.Size = size;
+        }
     }
 
     private async Task ToggleDisplayPauseAsync()
@@ -779,6 +787,8 @@ internal sealed class LabViewerForm : Form
         _pauseDisplay.Text = _displayPaused ? "Resume display" : "Pause display";
         UpdateProfileControls();
         _status.Text = _displayPaused ? "Display paused locally; session stays active." : "Display resumed.";
+        if (!_displayPaused && _connected)
+            await RequestScreenRefreshAsync();
     }
 
     private async Task SendSelectedFileAsync()
@@ -1570,7 +1580,7 @@ private LabViewerProfile? SelectedProfile =>
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                ApplicationProtocols = LabWire.HealthProtocols(desktopStatus: true),
+                ApplicationProtocols = LabWire.HealthProtocols(display: true),
 #else
                 ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1643,8 +1653,10 @@ private LabViewerProfile? SelectedProfile =>
             _desktopHeight = metadata.Height;
             _role = metadata.Role;
             if (_role == LabRole.Controller)
-                await LabWire.WriteAsync(_tls, _outgoingMutex, LabMessage.CaptureOptions,
-                    LabWire.CaptureSettings((byte)_options.JpegQuality, (byte)_options.FramesPerSecond), token);
+            {
+                var capture = _options.CapturePacket(_tls.NegotiatedApplicationProtocol);
+                await LabWire.WriteAsync(_tls,_outgoingMutex,capture.Type,capture.Payload,token);
+            }
             _activeProfile = profile;
             _connectedAt = DateTimeOffset.UtcNow;
             _health = new LabSessionHealth(LabWire.HasHeartbeat(_tls.NegotiatedApplicationProtocol));
@@ -1882,6 +1894,61 @@ private LabViewerProfile? SelectedProfile =>
     private async Task ReadFramesAsync(SslStream stream, LabSessionHealth health, CancellationToken token)
     {
         Exception? failure = null;
+        var receiver = new LabDisplayWire.Receiver();
+        Bitmap? tileBaseline = null;
+        // One replaceable pending image per receive session. Unlike dropping
+        // decoded frames, this also preserves the final static update.
+        object renderGate = new();
+        Bitmap? pendingBitmap = null;
+        string pendingCodec = "";
+        bool renderPosted = false, retired = false;
+        void QueueFrame(Bitmap bitmap, string codec)
+        {
+            lock (renderGate)
+            {
+                if (retired || IsDisposed) { bitmap.Dispose(); return; }
+                pendingBitmap?.Dispose();
+                pendingBitmap = bitmap;
+                pendingCodec = codec;
+                if (renderPosted) return;
+                renderPosted = true;
+            }
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    Bitmap? next;
+                    string encoding;
+                    lock (renderGate)
+                    {
+                        next=pendingBitmap; pendingBitmap=null;
+                        encoding=pendingCodec; renderPosted=false;
+                    }
+                    if (next is null) return;
+                    if (IsDisposed || !_connected || _displayPaused || !ReferenceEquals(_tls,stream))
+                    { next.Dispose(); return; }
+                    var oldImage=_picture.Image;
+                    bool changed=oldImage is null || oldImage.Size!=next.Size || _receivedCodec!=encoding;
+                    _picture.Image=next;
+                    _receivedCodec=encoding;
+                    ApplyDisplayScale();
+                    oldImage?.Dispose();
+                    _frameCount++;
+                    if (changed || _frameCount%30==0)
+                    {
+                        _status.Text=$"Connected ({_role}) | {next.Width}x{next.Height} {encoding} | {_connectionRoute} | {health.State}";
+                    }
+                }));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                lock (renderGate)
+                {
+                    pendingBitmap?.Dispose(); pendingBitmap=null;
+                    renderPosted=false;
+                }
+            }
+        }
         try
         {
             while (!token.IsCancellationRequested)
@@ -1911,71 +1978,30 @@ private LabViewerProfile? SelectedProfile =>
                     _remoteFileClient.HandleReply(packet.Payload);
                     continue;
                 }
-                if (packet.Type != LabMessage.JpegFrame)
-                    throw new InvalidDataException("Unexpected server packet.");
-                // Local freeze keeps reading authenticated frames to avoid
-                // backpressure, while preserving the last rendered bitmap.
-                if (_displayPaused) continue;
-                if (packet.Payload.Length < 4 ||
-                    packet.Payload[0] != 0xFF || packet.Payload[1] != 0xD8)
-                    throw new InvalidDataException("Invalid JPEG frame.");
-                using var memory = new MemoryStream(packet.Payload, writable: false);
-                using var image = Image.FromStream(memory);
-                if (image.Width is < 1 or > 4096 || image.Height is < 1 or > 2304 ||
-                    (long)image.Width * image.Height > 9_000_000)
-                    throw new InvalidDataException("Remote JPEG dimensions exceed lab limits.");
-                var bitmap = new Bitmap(image);
-                if (Interlocked.CompareExchange(ref _frameUpdatePending, 1, 0) != 0)
+                if (packet.Type == LabMessage.DisplayTiles)
                 {
-                    // A busy UI never accumulates a queue of decoded Bitmaps.
-                    bitmap.Dispose();
+                    if (stream.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                        throw new InvalidDataException("Display tiles not negotiated.");
+                    var update = receiver.Accept(packet.Payload);
+                    if (update is null) continue;
+                    Bitmap decoded = LabDisplayImages.Apply(tileBaseline,update);
+                    tileBaseline?.Dispose(); tileBaseline=decoded;
+                    // Paused displays still consume all deltas. Resume asks
+                    // for a fresh keyframe even if the screen is static.
+                    if (!_displayPaused) QueueFrame((Bitmap)decoded.Clone(),"PNG lossless");
                     continue;
                 }
-                if (IsDisposed)
-                {
-                    Interlocked.Exchange(ref _frameUpdatePending, 0);
-                    bitmap.Dispose();
-                    return;
-                }
-                try
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        try
-                        {
-                            if (IsDisposed || !_connected || _displayPaused || !ReferenceEquals(_tls, stream))
-                            {
-                                bitmap.Dispose();
-                                return;
-                            }
-                            var oldImage = _picture.Image;
-                            _picture.Image = bitmap;
-                            ApplyDisplayScale();
-                            oldImage?.Dispose();
-                            _frameCount++;
-                            if (_frameCount % 30 == 0)
-                            {
-#if TJRA_STANDALONE_PREVIEW
-                                _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
-                                               $"{_desktopWidth}x{_desktopHeight} | {_connectionRoute} | no relay | {health.State}";
-#else
-                                _status.Text = $"Connected ({_role}) | {_frameCount} frames | " +
-                                               $"{_desktopWidth}x{_desktopHeight} | LAB ONLY";
-#endif
-                            }
-                        }
-                        finally
-                        {
-                            Interlocked.Exchange(ref _frameUpdatePending, 0);
-                        }
-                    }));
-                }
-                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
-                {
-                    Interlocked.Exchange(ref _frameUpdatePending, 0);
-                    bitmap.Dispose();
-                    break;
-                }
+                if (packet.Type != LabMessage.JpegFrame)
+                    throw new InvalidDataException("Unexpected server packet.");
+                receiver.Reset();
+                tileBaseline?.Dispose(); tileBaseline=null;
+                if (_displayPaused) continue;
+                var size=LabDisplayWire.JpegSize(packet.Payload);
+                using var memory = new MemoryStream(packet.Payload, writable: false);
+                using var image = Image.FromStream(memory);
+                if (image.Width!=size.Width || image.Height!=size.Height)
+                    throw new InvalidDataException("Remote JPEG dimensions exceed lab limits.");
+                QueueFrame(new Bitmap(image),"JPEG");
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException
@@ -1985,6 +2011,12 @@ private LabViewerProfile? SelectedProfile =>
         { failure = ex; }
         finally
         {
+            tileBaseline?.Dispose();
+            lock (renderGate)
+            {
+                retired=true;
+                pendingBitmap?.Dispose(); pendingBitmap=null;
+            }
             if (!token.IsCancellationRequested)
                 EndSession(stream, health, "receive", failure ?? new EndOfStreamException("Reader ended."), token);
         }
@@ -2165,22 +2197,9 @@ private LabViewerProfile? SelectedProfile =>
         long now = Environment.TickCount64;
         if (!force && now - _lastMoveAt < 33) return; // capped ~30 input/s
         _lastMoveAt = now;
-        var control = _picture.ClientRectangle;
-        float displayedWidth, displayedHeight, left, top;
-        if (_picture.SizeMode == PictureBoxSizeMode.StretchImage)
-        {
-            displayedWidth = control.Width; displayedHeight = control.Height;
-            left = 0; top = 0;
-        }
-        else
-        {
-            float factor = Math.Min((float)control.Width / _desktopWidth,
-                                    (float)control.Height / _desktopHeight);
-            displayedWidth = _desktopWidth * factor;
-            displayedHeight = _desktopHeight * factor;
-            left = (control.Width - displayedWidth) / 2.0f;
-            top = (control.Height - displayedHeight) / 2.0f;
-        }
+        var rectangle = _picture.DisplayedImageBounds();
+        float displayedWidth=rectangle.Width, displayedHeight=rectangle.Height;
+        float left=rectangle.Left, top=rectangle.Top;
         if (displayedWidth <= 0 || displayedHeight <= 0) return;
         float x = (location.X - left) / displayedWidth;
         float y = (location.Y - top) / displayedHeight;
@@ -2258,6 +2277,7 @@ private LabViewerProfile? SelectedProfile =>
         _pauseDisplay.Text = "Pause display";
         _role = LabRole.ViewOnly;
         _frameCount = 0;
+        _receivedCodec = "Waiting for frame";
         var oldImage = _picture.Image;
         _picture.Image = null;
         oldImage?.Dispose();
@@ -2292,6 +2312,37 @@ internal sealed class RemoteCanvas : PictureBox
     {
         SetStyle(ControlStyles.Selectable, true);
         TabStop = true;
+    }
+    internal Rectangle DisplayedImageBounds()
+    {
+        if (Image is not { } image) return Rectangle.Empty;
+        var area=ClientRectangle;
+        if (SizeMode == PictureBoxSizeMode.StretchImage) return area;
+        double factor=Math.Min((double)area.Width/image.Width,(double)area.Height/image.Height);
+        int w=(int)Math.Round(image.Width*factor),h=(int)Math.Round(image.Height*factor);
+        return new Rectangle((area.Width-w)/2,(area.Height-h)/2,w,h);
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Image is not { } image) { base.OnPaint(e); return; }
+        var bounds=DisplayedImageBounds();
+        if (bounds.Width<1 || bounds.Height<1) return;
+        // Never resample a 1:1 frame. Integer magnification preserves pixel
+        // edges; fractional zoom uses an explicit high-quality filter.
+        if (bounds.Size==image.Size)
+        {
+            e.Graphics.DrawImageUnscaled(image,bounds.Location);
+            return;
+        }
+        bool integerZoom=bounds.Width>=image.Width && bounds.Width%image.Width==0 &&
+                         bounds.Height%image.Height==0;
+        e.Graphics.InterpolationMode=integerZoom ?
+            System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor :
+            System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+        e.Graphics.PixelOffsetMode=System.Drawing.Drawing2D.PixelOffsetMode.Half;
+        using var attributes=new System.Drawing.Imaging.ImageAttributes();
+        attributes.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+        e.Graphics.DrawImage(image,bounds,0,0,image.Width,image.Height,GraphicsUnit.Pixel,attributes);
     }
     protected override bool IsInputKey(Keys keyData) => true;
 }

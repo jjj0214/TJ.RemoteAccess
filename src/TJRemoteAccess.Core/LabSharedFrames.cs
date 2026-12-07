@@ -5,7 +5,7 @@
 // building an unbounded queue. Each TLS session still encrypts independently.
 namespace TJ.RemoteAccess.Lab;
 
-internal sealed record LabSharedFrame(long Sequence, byte[] Jpeg);
+internal sealed record LabSharedFrame(long Sequence, byte[] Jpeg, LabDisplaySnapshot? Tiles = null);
 
 internal sealed class LabSharedFrameStore
 {
@@ -64,29 +64,79 @@ internal sealed class LabSharedFrameStore
             return !_desktopBlocked && _desktopGeneration == generation;
     }
 
-    internal bool TryPublishDesktopFrame(long generation, byte[] jpeg)
+    internal bool TryPublishDesktopFrame(long generation, byte[] jpeg, LabDisplaySnapshot? tiles = null)
     {
         lock (_desktopGate)
         {
             if (_desktopBlocked || generation != _desktopGeneration) return false;
-            Publish(jpeg);
+            Publish(jpeg, tiles);
             return true;
         }
     }
-    private int _quality = 65;
-    private int _framesPerSecond = 6;
-    internal int Quality => Volatile.Read(ref _quality);
-    internal int FramesPerSecond => Volatile.Read(ref _framesPerSecond);
-    internal void Configure(byte quality, byte framesPerSecond)
+    private LabDisplaySettings _settings = LabDisplaySettings.Legacy;
+    private LabDisplaySettings _effective = LabDisplaySettings.Legacy;
+    private readonly object _settingsGate = new();
+    private int _slowSamples, _fastSamples;
+    internal LabDisplaySettings Settings => Volatile.Read(ref _settings);
+    internal LabDisplaySettings EffectiveSettings => Volatile.Read(ref _effective);
+    internal int Quality => EffectiveSettings.Quality;
+    internal int FramesPerSecond => EffectiveSettings.Fps;
+    internal void Configure(byte quality, byte framesPerSecond) =>
+        Configure(new LabDisplaySettings(LabDisplayMode.Performance,quality,framesPerSecond));
+    internal void Configure(LabDisplaySettings settings)
     {
-        LabWire.CaptureSettings(quality, framesPerSecond);
-        Interlocked.Exchange(ref _quality, quality);
-        Interlocked.Exchange(ref _framesPerSecond, framesPerSecond);
+        settings.Encode();
+        lock (_settingsGate)
+        {
+            Volatile.Write(ref _settings,settings);
+            Volatile.Write(ref _effective,settings);
+            _slowSamples = _fastSamples = 0;
+        }
+    }
+
+    // Only the authenticated Controller's JPEG transport may influence the
+    // shared Balanced preset. Never silently reduce a lossless preset.
+    // This measures observed packet-write delay, not internet bandwidth or RTT.
+    internal void ObserveControllerWrite(LabDisplaySettings requested, long elapsedMs)
+    {
+        if (elapsedMs < 0) return;
+        lock (_settingsGate)
+        {
+            if (!ReferenceEquals(_settings,requested) || requested.Mode != LabDisplayMode.Balanced) return;
+            var current = _effective;
+            double interval = 1000.0 / current.Fps;
+            if (elapsedMs >= interval * 2)
+            {
+                _fastSamples = 0;
+                if (++_slowSamples < 3) return;
+                _slowSamples = 0;
+                Volatile.Write(ref _effective,current with {
+                    Quality=(byte)Math.Max(Math.Min(45,(int)requested.Quality),current.Quality-5),
+                    Fps=(byte)Math.Max(2,current.Fps-2)
+                });
+            }
+            else if (elapsedMs <= interval * 0.5)
+            {
+                _slowSamples = 0;
+                if (++_fastSamples < 8) return;
+                _fastSamples = 0;
+                Volatile.Write(ref _effective,current with {
+                    Quality=(byte)Math.Min(requested.Quality,current.Quality+5),
+                    Fps=(byte)Math.Min(requested.Fps,current.Fps+1)
+                });
+            }
+            else _slowSamples = _fastSamples = 0;
+        }
     }
 
     internal LabSharedFrame? Latest => Volatile.Read(ref _latest);
 
-    internal long Publish(byte[] jpeg)
+    internal void ClearLatest()
+    {
+        lock (_desktopGate) Volatile.Write(ref _latest,null);
+    }
+
+    internal long Publish(byte[] jpeg, LabDisplaySnapshot? tiles = null)
     {
         if (jpeg is null || jpeg.Length < 4 ||
             jpeg.Length >= LabWire.MaxFrameBytes ||
@@ -96,10 +146,11 @@ internal sealed class LabSharedFrameStore
         // pixels, so don't make three Viewers re-download and decode them.
         // Manual Refresh still explicitly resends Latest when requested.
         var prior = Volatile.Read(ref _latest);
-        if (prior is not null && jpeg.AsSpan().SequenceEqual(prior.Jpeg))
+        if (prior is not null && jpeg.AsSpan().SequenceEqual(prior.Jpeg) &&
+            (tiles is null ? prior.Tiles is null : tiles.SameTiles(prior.Tiles)))
             return prior.Sequence;
         var sequence = Interlocked.Increment(ref _sequence);
-        Volatile.Write(ref _latest, new LabSharedFrame(sequence, jpeg));
+        Volatile.Write(ref _latest, new LabSharedFrame(sequence, jpeg, tiles));
         return sequence;
     }
 }

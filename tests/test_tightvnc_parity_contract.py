@@ -20,7 +20,7 @@ class TightVncParityContracts(unittest.TestCase):
         for item in ("LabMessage.RefreshFrame", "LabWire.ValidateRefreshFrame(packet.Payload)",
                      "_sessions.Contains(session)", "lastRefreshAt >= 800",
                      "M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()",
-                     "LabMessage.JpegFrame, latest.Jpeg"):
+                     "Interlocked.Increment(ref refreshVersion)"):
             self.assertIn(item, self.server)
         self.assertIn("RequestScreenRefreshAsync()", self.viewer)
 

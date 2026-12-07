@@ -5,11 +5,12 @@ using Xunit;
 public sealed class PreviewConnectionOptionsTests
 {
     [Fact]
-    public void DefaultOptionsPreserveSixFpsSixtyFiveQualityAndNormalControl()
+    public void DefaultOptionsPreferSharpTextAndNormalControl()
     {
         var settings = new LabViewerConnectionOptions().Validate();
-        Assert.Equal(65, settings.JpegQuality);
-        Assert.Equal(6, settings.FramesPerSecond);
+        Assert.Equal(90, settings.JpegQuality);
+        Assert.Equal(8, settings.FramesPerSecond);
+        Assert.Equal(LabDisplayMode.SharpText,settings.DisplayQuality);
         Assert.False(settings.ViewOnly);
         Assert.False(settings.AutoReconnect);
         Assert.False(settings.FullScreen);

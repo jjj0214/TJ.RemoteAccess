@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+
+namespace TJ.RemoteAccess.Lab;
+
+internal static class LabDisplayImages
+{
+    internal static Bitmap Resize(Bitmap source, int width, int height)
+    {
+        var target = new Bitmap(width,height,PixelFormat.Format24bppRgb);
+        using var g = Graphics.FromImage(target);
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var attributes = new ImageAttributes();
+        attributes.SetWrapMode(WrapMode.TileFlipXY);
+        if (source.Width == width && source.Height == height)
+            g.DrawImageUnscaled(source,0,0);
+        else
+            g.DrawImage(source,new Rectangle(0,0,width,height),0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
+        return target;
+    }
+
+    internal static byte[] Jpeg(Bitmap source, int quality)
+    {
+        var codec = ImageCodecInfo.GetImageEncoders().First(e => e.MimeType == "image/jpeg");
+        // A photographic/noisy desktop must not exceed the existing packet cap.
+        for (int q = quality; q >= 25; q = Math.Max(24,q-10))
+        {
+            using var memory = new MemoryStream();
+            using var parameters = new EncoderParameters(1);
+            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,(long)q);
+            source.Save(memory,codec,parameters);
+            if (memory.Length < LabWire.MaxFrameBytes) return memory.ToArray();
+        }
+        // The compatibility JPEG is allowed to downscale; lossless tiles are not.
+        var fit = LabDisplayWire.FitSize(source.Width,source.Height,LabDisplayMode.Performance);
+        using var small = Resize(source,fit.Width,fit.Height);
+        using var output = new MemoryStream();
+        using var fallback = new EncoderParameters(1);
+        fallback.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,25L);
+        small.Save(output,codec,fallback);
+        if (output.Length >= LabWire.MaxFrameBytes) throw new InvalidDataException("Display JPEG exceeds packet limit.");
+        return output.ToArray();
+    }
+
+    internal static LabDisplaySnapshot Snapshot(Bitmap source, LabDisplaySnapshot? prior)
+    {
+        int w=source.Width,h=source.Height;
+        int count=LabDisplayWire.Count(w,h);
+        if (prior?.Width != w || prior.Height != h) prior=null;
+        var tiles=new LabDisplayTile[count];
+        // Reuse one scratch buffer for all unchanged tiles. Allocate retained
+        // RGB bytes only for changed tiles, not an entire new desktop each poll.
+        var scratch=new byte[LabDisplayWire.TileSize*LabDisplayWire.TileSize*3];
+        // One screen capture; compare exact RGB bytes rather than collision-prone
+        // hashes, then encode only changed tiles. All published arrays are immutable.
+        var data=source.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            for(int i=0;i<count;i++)
+            {
+                var r=LabDisplayWire.Bounds(w,h,i);
+                int bytesNeeded=r.Width*r.Height*3;
+                for(int y=0;y<r.Height;y++)
+                    Marshal.Copy(IntPtr.Add(data.Scan0,(r.Y+y)*data.Stride+r.X*3),scratch,y*r.Width*3,r.Width*3);
+                var old=prior?.Tiles[i];
+                if(old is not null && scratch.AsSpan(0,bytesNeeded).SequenceEqual(old.Pixels))
+                { tiles[i]=old; continue; }
+                byte[] raw=scratch.AsSpan(0,bytesNeeded).ToArray();
+                using var tile=new Bitmap(r.Width,r.Height,PixelFormat.Format24bppRgb);
+                var target=tile.LockBits(new Rectangle(0,0,r.Width,r.Height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+                try
+                {
+                    for(int y=0;y<r.Height;y++)
+                        Marshal.Copy(raw,y*r.Width*3,IntPtr.Add(target.Scan0,y*target.Stride),r.Width*3);
+                }
+                finally { tile.UnlockBits(target); }
+                using var png=new MemoryStream();
+                tile.Save(png,ImageFormat.Png);
+                byte[] bytes=png.ToArray();
+                LabDisplayWire.ValidatePng(bytes,r.Width,r.Height);
+                tiles[i]=new LabDisplayTile(raw,bytes);
+            }
+        }
+        finally { source.UnlockBits(data); }
+        return new LabDisplaySnapshot(w,h,tiles);
+    }
+
+    internal static Bitmap Apply(Bitmap? baseline, LabDisplayWire.Update update)
+    {
+        var next=update.Key ? new Bitmap(update.Width,update.Height,PixelFormat.Format24bppRgb) :
+            baseline is not null && baseline.Width==update.Width && baseline.Height==update.Height ?
+                (Bitmap)baseline.Clone() : throw new InvalidDataException("Missing decoded display baseline.");
+        try
+        {
+            using var g=Graphics.FromImage(next);
+            g.CompositingMode=CompositingMode.SourceCopy;
+            foreach(var pair in update.Tiles)
+            {
+                var r=LabDisplayWire.Bounds(update.Width,update.Height,pair.Key);
+                LabDisplayWire.ValidatePng(pair.Value,r.Width,r.Height);
+                using var stream=new MemoryStream(pair.Value,false);
+                using var tile=Image.FromStream(stream,false,true);
+                if(tile.Width!=r.Width || tile.Height!=r.Height) throw new InvalidDataException("Tile dimensions changed.");
+                g.DrawImageUnscaled(tile,r.X,r.Y);
+            }
+            return next;
+        }
+        catch { next.Dispose(); throw; }
+    }
+}

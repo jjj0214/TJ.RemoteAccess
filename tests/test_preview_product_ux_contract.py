@@ -47,7 +47,14 @@ class PreviewProductUXContracts(unittest.TestCase):
     def test_service_and_file_transfer_remain_unclaimed(self):
         server = (CORE / "LabServer.cs").read_text(encoding="utf-8-sig")
         source = (CORE / "LabProtocol.cs").read_text(encoding="utf-8-sig")
-        self.assertIn("INTERACTIVE LAB ONLY", server)
+        self.assertIn("no secure desktop/UAC support", server)
+        self.assertIn("M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()", server)
+        rfb = (CORE / "LabServerRfb.cs").read_text(encoding="utf-8-sig")
+        self.assertIn("#if TJRA_STANDALONE_PREVIEW", rfb)
+        self.assertIn("PromptInteractive(remote.Address.ToString(),decision,ct,vnc:true)", rfb)
+        self.assertIn("!IsDesktopAvailable(lease.Frames,lease.Generation)", rfb)
+        self.assertIn("CancelAfter(TimeSpan.FromMinutes(15))", rfb)
+        self.assertIn("Standard VNC is NOT encrypted", rfb)
         self.assertNotIn("FileTransferChunk", source)
         self.assertNotIn("FileTransferComplete", source)
 

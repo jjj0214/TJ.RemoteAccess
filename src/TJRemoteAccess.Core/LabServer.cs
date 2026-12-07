@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// INTERACTIVE LAB ONLY. Authenticated desktop sharing; no Windows Service or
-// secure desktop/UAC support. Never exposes legacy VNC/RFB TCP.
+// Authenticated interactive desktop sharing; no secure desktop/UAC support.
+// Standard RFB is separately gated, temporary, and standalone-preview only.
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Net;
@@ -105,7 +105,7 @@ internal static class LabServerProgram
     }
 }
 
-internal sealed class LabServerForm : Form
+internal sealed partial class LabServerForm : Form
 {
     private readonly LabServerSettings _settings;
     private readonly IPAddress _address;
@@ -212,6 +212,8 @@ internal sealed class LabServerForm : Form
         settingsRow.Controls.Add(_idAccessButton);
         settingsRow.Controls.Add(_idPasswordButton);
         settingsRow.Controls.Add(_passwordButton);
+        settingsRow.Controls.Add(_rfbButton);
+        _rfbButton.Click += (_,_) => ToggleRfb();
         settingsRow.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
         _idPasswordButton.Click+=(_,_)=>{
             try{ShowIdPasswordAccess(this);RefreshAuthenticationBadge();}
@@ -663,6 +665,12 @@ internal sealed class LabServerForm : Form
             var run = _shutdown;
             var token = run.Token;
             var frames = new LabSharedFrameStore();
+#if TJRA_STANDALONE_PREVIEW
+            _runningFrames = frames;
+#endif
+#if TJRA_STANDALONE_PREVIEW
+            frames.Configure(LabDisplaySettings.Sharp);
+#endif
             _ = Task.Run(() => CaptureFramesShared(frames, run), token);
 #if TJRA_STANDALONE_PREVIEW
             _ = Task.Run(() => MonitorDesktopAsync(frames, run), token);
@@ -829,7 +837,7 @@ internal sealed class LabServerForm : Form
         try { return await reply.Task.WaitAsync(stop).ConfigureAwait(false); }
         catch (OperationCanceledException) { return false; }
     }
-    private void PromptInteractive(string viewerPin, LabInteractiveDecision decision, CancellationToken stop)
+    private void PromptInteractive(string viewerPin, LabInteractiveDecision decision, CancellationToken stop, bool vnc = false)
     {
         if (IsDisposed || !IsHandleCreated || stop.IsCancellationRequested ||
             Interlocked.CompareExchange(ref _externalPrompt, 1, 0) != 0)
@@ -847,8 +855,11 @@ internal sealed class LabServerForm : Form
                         Height = 265, StartPosition = FormStartPosition.CenterScreen, TopMost = true,
                         MinimizeBox = false, MaximizeBox = false, AutoScaleMode = AutoScaleMode.Dpi };
                     var description = new Label { Dock = DockStyle.Fill, Padding = new Padding(16),
-                        Text = "A Viewer requests access to this computer.\nViewer SHA-256: " + viewerPin +
-                            "\n\nAllow only an expected request. A correct configured password also permits access.\nThis request expires automatically." };
+                         Text = vnc ?
+                             "A LAN VNC client requests access.\nClient IP: " + viewerPin +
+                             "\nThe temporary VNC password was checked. Screen and input are NOT encrypted. Only approve your expected phone on a trusted network." :
+                             "A Viewer requests access to this computer.\nViewer SHA-256: " + viewerPin +
+                             "\n\nAllow only an expected request. A correct configured password also permits access.\nThis request expires automatically." };
                     var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 55,
                         FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8) };
                     var reject = new Button { Text = "Reject", AutoSize = true, DialogResult = DialogResult.No };
@@ -898,6 +909,8 @@ internal sealed class LabServerForm : Form
     {
         _shutdown?.Cancel();
 #if TJRA_STANDALONE_PREVIEW
+        StopRfb();
+        _runningFrames = null;
         _directoryState = "Stopped";
         _p2pState = "Stopped";
         _lanDiscoveryState = "Stopped";
@@ -1096,7 +1109,7 @@ internal sealed class LabServerForm : Form
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                    ApplicationProtocols = LabWire.HealthProtocols(desktopStatus: true),
+                    ApplicationProtocols = LabWire.HealthProtocols(display: true),
 #else
                     ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1311,9 +1324,10 @@ internal sealed class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
                 Volatile.Write(ref desktopNotice, (Func<Task>)NotifyProtectedDesktopAsync);
 #endif
+                int refreshVersion = 0;
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
                                          passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords,
-                                         desktopGeneration, NotifyProtectedDesktopAsync);
+                                         desktopGeneration, NotifyProtectedDesktopAsync, () => Volatile.Read(ref refreshVersion));
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
@@ -1381,10 +1395,8 @@ internal sealed class LabServerForm : Form
                             if (allowed && (lastRefreshAt == 0 || now - lastRefreshAt >= 800))
                             {
                                 lastRefreshAt = now;
-                                var latest = frames.Latest;
-                                if (latest is not null)
-                                    await LabWire.WriteAsync(tls, writeMutex,
-                                        LabMessage.JpegFrame, latest.Jpeg, token);
+                                // A single frame sender owns all JPEG and tile transactions.
+                                Interlocked.Increment(ref refreshVersion);
                             }
                             continue;
                         }
@@ -1404,7 +1416,7 @@ internal sealed class LabServerForm : Form
                             continue;
                         }
                         if (packet.Type is not (LabMessage.Key or LabMessage.Pointer or
-                            LabMessage.Wheel or LabMessage.CaptureOptions))
+                            LabMessage.Wheel or LabMessage.CaptureOptions or LabMessage.DisplayOptions))
                             throw new InvalidDataException("Unexpected viewer packet.");
                         lock (_guard)
                         {
@@ -1436,6 +1448,11 @@ internal sealed class LabServerForm : Form
                             else if (packet.Type == LabMessage.CaptureOptions) {
                                 var opts = LabWire.ParseCaptureSettings(packet.Payload);
                                 frames.Configure(opts.Quality, opts.Fps);
+                            }
+                            else if (packet.Type == LabMessage.DisplayOptions) {
+                                if (tls.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                                    throw new InvalidDataException("Display options not negotiated.");
+                                frames.Configure(LabDisplaySettings.Parse(packet.Payload));
                             }
                         }
                     }
@@ -1476,6 +1493,7 @@ internal sealed class LabServerForm : Form
                 lock (_guard)
                 {
                     if (registered) _sessions.Remove(session);
+                    if (_sessions.Count == 0) frames.ClearLatest();
                     if (_controller == session)
                     {
                         // Release held inputs BEFORE another viewer can gain
@@ -1571,6 +1589,7 @@ internal sealed class LabServerForm : Form
     private async Task CaptureFramesShared(LabSharedFrameStore frames, CancellationTokenSource run)
     {
         var token = run.Token;
+        LabDisplaySettings? lastCaptureSettings = null;
         try
         {
             while (!token.IsCancellationRequested)
@@ -1596,12 +1615,13 @@ internal sealed class LabServerForm : Form
                         continue;
                     }
 #endif
-                    byte[] jpeg;
+                    var settings = frames.EffectiveSettings;
+                    (byte[] Jpeg, LabDisplaySnapshot? Tiles) captured;
 #if TJRA_STANDALONE_PREVIEW
                     try
                     {
 #endif
-                        jpeg = CaptureJpeg(_desktop, frames.Quality);
+                        captured = CaptureJpeg(_desktop, settings, lastCaptureSettings == settings ? frames.Latest : null);
 #if TJRA_STANDALONE_PREVIEW
                     }
                     catch (System.Runtime.InteropServices.ExternalException) when (
@@ -1612,8 +1632,12 @@ internal sealed class LabServerForm : Form
                     if (!IsDesktopAvailable(frames, generation))
                         continue;
 #endif
-                    if (!token.IsCancellationRequested)
-                        frames.TryPublishDesktopFrame(generation, jpeg);
+                    lock (_guard)
+                    {
+                        if (_running && _sessions.Count != 0 && ReferenceEquals(_shutdown,run) &&
+                            !token.IsCancellationRequested && frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles))
+                            lastCaptureSettings = settings;
+                    }
                 }
                 // Do not capture a private desktop when no one is connected.
                 await Task.Delay(hasViewer ? 1000 / frames.FramesPerSecond : 350, token);
@@ -1643,10 +1667,17 @@ internal sealed class LabServerForm : Form
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
                                      LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords,
-                                     long desktopGeneration, Func<Task> notifyProtectedDesktop)
+                                      long desktopGeneration, Func<Task> notifyProtectedDesktop, Func<int> refreshVersion)
     {
-        long lastSequence = 0;
-        while (!token.IsCancellationRequested)
+        long lastSequence = 0, wireSequence = 0;
+        int sentRefresh = 0;
+        LabDisplaySnapshot? baseline = null;
+        bool display = tls.NegotiatedApplicationProtocol == LabWire.DisplayProtocol;
+#if TJRA_STANDALONE_PREVIEW
+        async Task CheckFrameAuthorizationAsync()
+#else
+        Task CheckFrameAuthorizationAsync()
+#endif
         {
             if (approvedSession && sessionPasswords.Current().Enabled)
                 throw new AuthenticationException("ID password policy changed; reconnect.");
@@ -1668,44 +1699,72 @@ internal sealed class LabServerForm : Form
                 await notifyProtectedDesktop();
                 throw new AuthenticationException("Protected desktop; frame transmission denied. Reconnect after local approval.");
             }
+#else
+            return Task.CompletedTask;
 #endif
-            // A slow Viewer sends only the newest shared frame; no queue.
+        }
+        while (!token.IsCancellationRequested)
+        {
+            await CheckFrameAuthorizationAsync();
             var frame = frames.Latest;
-            if (frame is not null && frame.Sequence != lastSequence
-#if TJRA_STANDALONE_PREVIEW
-                && IsDesktopAvailable(frames, desktopGeneration)
-#endif
-                )
+            int refresh = refreshVersion();
+            bool force = refresh != sentRefresh;
+            if (frame is not null && (frame.Sequence != lastSequence || force))
             {
-                if (await LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token))
+                if (display && frame.Tiles is { } tiles)
+                {
+                    // The transaction holds one immutable snapshot. If a
+                    // newer capture arrives, it is used only after this one
+                    // completes. Control and heartbeat can interleave batches.
+                    foreach (byte[] body in LabDisplayWire.Batches(++wireSequence,tiles,force ? null : baseline))
+                    {
+                        while (true)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            await CheckFrameAuthorizationAsync();
+                            if (await LabWire.TryWriteDisplayTilesAsync(tls,writeMutex,body,token)) break;
+                            await Task.Delay(10,token);
+                        }
+                    }
+                    baseline = tiles;
                     lastSequence = frame.Sequence;
+                    sentRefresh = refresh;
+                }
+                else
+                {
+                    var requested=frames.Settings;
+                    long started=Environment.TickCount64;
+                    if (await LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token))
+                    {
+                        baseline=null;
+                        lastSequence=frame.Sequence;
+                        sentRefresh=refresh;
+                        if (role==LabRole.Controller && !token.IsCancellationRequested)
+                            frames.ObserveControllerWrite(requested,Environment.TickCount64-started);
+                    }
+                }
             }
             await Task.Delay(50, token);
         }
     }
 
-    private static byte[] CaptureJpeg(Rectangle desktop, int quality)
+    private static (byte[] Jpeg, LabDisplaySnapshot? Tiles) CaptureJpeg(Rectangle desktop,
+        LabDisplaySettings settings, LabSharedFrame? prior)
     {
-        using var bitmap = new Bitmap(desktop.Width, desktop.Height,
-                                      PixelFormat.Format24bppRgb);
+        if (desktop.Width < 1 || desktop.Height < 1 || (long)desktop.Width * desktop.Height > 32_000_000)
+            throw new InvalidDataException("Desktop exceeds bounded capture capacity.");
+        using var bitmap = new Bitmap(desktop.Width, desktop.Height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(bitmap))
             graphics.CopyFromScreen(desktop.Location, Point.Empty, desktop.Size);
-        var factor = Math.Min(1.0, Math.Min(1600.0 / desktop.Width,
-                                           900.0 / desktop.Height));
-        using var reduced = new Bitmap(
-            Math.Max(1, (int)Math.Round(desktop.Width * factor)),
-            Math.Max(1, (int)Math.Round(desktop.Height * factor)));
-        using (var graphics = Graphics.FromImage(reduced))
-        {
-            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
-            graphics.DrawImage(bitmap, 0, 0, reduced.Width, reduced.Height);
-        }
-        using var memory = new MemoryStream();
-        using var parameters = new EncoderParameters(1);
-        parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-        var jpeg = ImageCodecInfo.GetImageEncoders().First(e => e.MimeType == "image/jpeg");
-        reduced.Save(memory, jpeg, parameters);
-        return memory.ToArray();
+        var size = LabDisplayWire.FitSize(desktop.Width,desktop.Height,settings.Mode);
+        using var reduced = bitmap.Width == size.Width && bitmap.Height == size.Height ? null :
+            LabDisplayImages.Resize(bitmap,size.Width,size.Height);
+        Bitmap source = reduced ?? bitmap;
+        LabDisplaySnapshot? tiles = settings.UsesTiles ? LabDisplayImages.Snapshot(source,prior?.Tiles) : null;
+        // The legacy JPEG stays bounded. New peers receive exact PNG pixels.
+        byte[] jpeg = tiles is not null && tiles.SameTiles(prior?.Tiles) ?
+            prior!.Jpeg : LabDisplayImages.Jpeg(source,settings.Quality);
+        return (jpeg,tiles);
     }
 }
 

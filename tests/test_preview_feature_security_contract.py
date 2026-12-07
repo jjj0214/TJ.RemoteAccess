@@ -39,7 +39,7 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         opts = (SRC / 'LabConnectionOptions.cs').read_text(encoding='utf-8-sig')
         server = (SRC / 'LabServer.cs').read_text(encoding='utf-8-sig')
         for key in ('MayAutoReconnect(', 'SelectedProfile?.AuthMode == "Certificate"',
-                    'LabMessage.CaptureOptions', 'LabMessage.Wheel', '_options.ViewOnly',
+                    'CapturePacket(', 'LabMessage.Wheel', '_options.ViewOnly',
                     'SetFullScreen(', 'LabViewerTransfers'):
             self.assertIn(key, viewer)
         self.assertIn('return allowed && IsDesktopAvailable(frames, desktopGeneration)', server)
@@ -51,8 +51,8 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('requestedViewOnly', server)
         self.assertIn('LabWire.ParseWheel', server)
         self.assertIn('LabWire.ParseCaptureSettings', server)
-        self.assertIn('JpegQuality = 65', opts)
-        self.assertIn('FramesPerSecond = 6', opts)
+        self.assertIn('JpegQuality = 90', opts)
+        self.assertIn('FramesPerSecond = 8', opts)
         self.assertIn('Certificate', opts)
         self.assertNotIn('ClientCertificateThumbprint { get;', opts)
 

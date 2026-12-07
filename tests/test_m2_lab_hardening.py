@@ -48,10 +48,10 @@ class LabHardeningContracts(unittest.TestCase):
         self.assertIn("LabWire.ReadSessionAsync(stream, token)", viewer)
         self.assertIn("new PeriodicTimer(LabWire.HeartbeatInterval)", viewer)
         self.assertNotIn("_keepAlive.Tick", viewer)
-        self.assertIn("Interlocked.CompareExchange(ref _frameUpdatePending", viewer)
-        self.assertIn("Interlocked.Exchange(ref _frameUpdatePending", viewer)
+        self.assertIn("if (renderPosted) return;", viewer)
+        self.assertIn("pendingBitmap?.Dispose()", viewer)
         self.assertIn("bitmap.Dispose();", viewer)
-        self.assertIn("ReferenceEquals(_tls, stream)", viewer)
+        self.assertIn("ReferenceEquals(_tls,stream)", viewer)
 
     def test_certificate_probe_is_readonly_and_warns_before_expiry(self):
         script = (ROOT / "tools" / "Test-TJRemoteAccess-Lab.ps1").read_text(

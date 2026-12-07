@@ -28,5 +28,7 @@
     <Compile Include="LabQuickPasswordTrust.cs" />
     <Compile Include="LabAuditWriter.cs" />
     <Compile Include="LabViewer.cs" />
+    <Compile Include="LabDisplayWire.cs" />
+    <Compile Include="LabDisplayImages.cs" />
   </ItemGroup>
 </Project>

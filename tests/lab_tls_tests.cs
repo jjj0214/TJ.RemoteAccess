@@ -61,6 +61,13 @@ public sealed class LabTlsTests
     [InlineData(2,1)]
     [InlineData(1,2)]
     [InlineData(2,2)]
+    [InlineData(3,0)]
+    [InlineData(0,3)]
+    [InlineData(3,1)]
+    [InlineData(1,3)]
+    [InlineData(3,2)]
+    [InlineData(2,3)]
+    [InlineData(3,3)]
     public async Task MutualTlsOverLoopbackAndFirstProtocolExchange(int serverHealth,int viewerHealth)
     {
         using var serverRsa = RSA.Create(2048);
@@ -83,7 +90,7 @@ public sealed class LabTlsTests
             await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
                 ServerCertificate = serverCertificate,
                 ClientCertificateRequired = true,
-                ApplicationProtocols = serverHealth > 0 ? LabWire.HealthProtocols(serverHealth == 2) : null,
+                ApplicationProtocols = serverHealth > 0 ? LabWire.HealthProtocols(serverHealth >= 2,serverHealth == 3) : null,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                 RemoteCertificateValidationCallback = (_, cert, _, _) =>
@@ -93,7 +100,8 @@ public sealed class LabTlsTests
             Assert.True(ssl.IsEncrypted);
             Assert.True(ssl.IsMutuallyAuthenticated);
             Assert.Equal(serverHealth > 0 && viewerHealth > 0, LabWire.HasHeartbeat(ssl.NegotiatedApplicationProtocol));
-            Assert.Equal(serverHealth == 2 && viewerHealth == 2, ssl.NegotiatedApplicationProtocol == LabWire.DesktopStatusProtocol);
+            Assert.Equal(serverHealth >= 2 && viewerHealth >= 2, LabWire.HasDesktopStatus(ssl.NegotiatedApplicationProtocol));
+            Assert.Equal(serverHealth == 3 && viewerHealth == 3, ssl.NegotiatedApplicationProtocol == LabWire.DisplayProtocol);
             var hello = await LabWire.ReadAsync(ssl, token);
             Assert.Equal(LabMessage.Hello, hello.Type);
             Assert.Equal(new byte[] { LabWire.Version }, hello.Payload);
@@ -112,7 +120,7 @@ public sealed class LabTlsTests
         await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
             TargetHost = "localhost",
             ClientCertificates = new X509CertificateCollection { clientCertificate },
-            ApplicationProtocols = viewerHealth > 0 ? LabWire.HealthProtocols(viewerHealth == 2) : null,
+            ApplicationProtocols = viewerHealth > 0 ? LabWire.HealthProtocols(viewerHealth >= 2,viewerHealth == 3) : null,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             RemoteCertificateValidationCallback = (_, cert, _, _) =>
@@ -129,14 +137,15 @@ public sealed class LabTlsTests
         Assert.True(stream.IsEncrypted);
         Assert.True(stream.IsMutuallyAuthenticated);
         Assert.Equal(serverHealth > 0 && viewerHealth > 0, LabWire.HasHeartbeat(stream.NegotiatedApplicationProtocol));
-        Assert.Equal(serverHealth == 2 && viewerHealth == 2, stream.NegotiatedApplicationProtocol == LabWire.DesktopStatusProtocol);
+        Assert.Equal(serverHealth >= 2 && viewerHealth >= 2, LabWire.HasDesktopStatus(stream.NegotiatedApplicationProtocol));
+        Assert.Equal(serverHealth == 3 && viewerHealth == 3, stream.NegotiatedApplicationProtocol == LabWire.DisplayProtocol);
         using var send = new SemaphoreSlim(1);
         await LabWire.WriteAsync(stream, send, LabMessage.Hello,
             new byte[] { LabWire.Version }, token);
         var welcome = await LabWire.ReadAsync(stream, token);
         Assert.Equal(LabMessage.Welcome, welcome.Type);
         Assert.Equal(LabRole.Controller, LabWire.ParseWelcome(welcome.Payload).Role);
-        if (serverHealth == 2 && viewerHealth == 2)
+        if (serverHealth >= 2 && viewerHealth >= 2)
         {
             var status = await LabWire.ReadSessionAsync(stream, token);
             Assert.Equal(LabMessage.Status, status.Type);

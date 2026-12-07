@@ -46,6 +46,10 @@
     <Compile Include="lab_client_roster_tests.cs" />
     <Compile Include="lab_client_tls_authorization_tests.cs" />
     <Compile Include="lab_shared_frames_tests.cs" />
+    <Compile Include="lab_display_wire_tests.cs" />
+    <Compile Include="lab_portable_viewer_tests.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabPortableViewer.cs" />
+    <Compile Include="lab_rfb_protocol_tests.cs" />
     <Compile Include="lab_password_mode_tests.cs" />
     <Compile Include="lab_interactive_auth_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabInteractiveAuth.cs" />
@@ -73,6 +77,8 @@
     <Compile Include="lab_audit_tests.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabPasswordAccess.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabSharedFrames.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabDisplayWire.cs" />
+    <Compile Include="..\src\TJRemoteAccess.Core\LabRfbProtocol.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabServerClients.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabClientPairing.cs" />
     <Compile Include="..\src\TJRemoteAccess.Core\LabProtocol.cs" />
