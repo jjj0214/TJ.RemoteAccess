@@ -29,6 +29,7 @@ internal sealed record LabServerLaunchOptions(bool AllowLan, bool AutoStart)
         // Installer/Desktop shortcuts and direct Server.exe launch are LAN-ready.
         // The certificate pin, password opt-in and authorization still apply.
         lan = true;
+        start = true; // Starting the installed Server application starts its listener.
 #endif
         return new(lan, start);
     }

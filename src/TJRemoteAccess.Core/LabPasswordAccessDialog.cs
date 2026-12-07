@@ -40,7 +40,7 @@ internal static class LabPasswordAccessDialog
         Row("New password", password, 0);
         Row("Confirm password", again, 1);
         Row("Password access", new Label {
-            Text = settingsNow.Enabled ? (idOnly ? "Required (no approval popup)" : "Enabled") : (idOnly ? "Not set (local approval)" : "Disabled"),
+            Text = settingsNow.Enabled ? (idOnly ? "Enabled (password or local approval)" : "Enabled") : (idOnly ? "Not set (local approval)" : "Disabled"),
             AutoSize = true, Anchor = AnchorStyles.Left
         }, 2);
         Row("Password privileges", controller, 3);
@@ -48,7 +48,7 @@ internal static class LabPasswordAccessDialog
         var info = new Label {
             Dock = DockStyle.Fill,AutoSize=true,ForeColor=DesktopUi.Muted,Padding=new Padding(3,8,3,10),
 #if TJRA_STANDALONE_PREVIEW
-            Text = idOnly ? "Set 6..128 printable characters. ID connections require this password without local approval.\n" +
+            Text = idOnly ? "Set 6..128 printable characters. Current ID Viewers can connect with this password or local approval.\n" +
                    "Disable password to require local approval instead. This does not enable the separate IP password port.\n" +
                    "Viewer can explicitly save it for this verified Server. Changing the policy disconnects existing viewers." :
                    $"Password TLS port: {settings.Port + 1} (certificate port: {settings.Port}).\n" +
@@ -107,14 +107,14 @@ internal static class LabPasswordAccessDialog
                     throw new InvalidDataException("Passwords do not match.");
                 if (!LabPasswordAccess.ValidPassword(password.Text))
                     throw new InvalidDataException("Password must be 6..128 printable characters (max 256 UTF-8 bytes).");
-                if (idOnly && MessageBox.Show(form, "Require this ID password without local approval? Active sessions will be disconnected if Server is running. The separate IP password is unchanged.",
+                if (idOnly && MessageBox.Show(form, "Enable this ID password as an alternative to local approval? Active sessions will be disconnected if Server is running. The separate IP password is unchanged.",
                     "Set ID password", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                 access.Configure(password.Text, controller.Checked);
 #if TJRA_STANDALONE_PREVIEW
                 MessageBox.Show(form,
                     "Password verifier saved; plaintext password was NOT stored.\n" +
                     "Active Server will restart TLS listeners and disconnect existing sessions.\n" +
-                    (idOnly ? "Viewer: connect by Server ID using this password. No approval popup." :
+                    (idOnly ? "Viewer: connect by Server ID using this password or local approval." :
                     "Viewer: Connect (ID or IP)... using IP on port " + (settings.Port + 1) + "."),
                     "Password access configured");
 #else

@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.18-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.19-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -49,7 +49,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.18-preview compact offline installer:**
+- **0.5.19-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -110,6 +110,13 @@ for concrete implementation blockers. The static audit never approves deployment
   bounded consent for file transfer, explicit folder-only preapproval,
   and lower-latency frame scheduling with on-demand compatibility JPEG.
   See docs/AUTO_ENROLLMENT_FILE_TRANSFER_PREVIEW_KO.md.
+  0.5.19 fixes mixed-DPI PNG tile reconstruction with direct RGB pixel copies,
+  and uses explicit pixel rectangles for the Viewer canvas.
+  Current ID Server/Viewer peers negotiate password or local approval in parallel;
+  only a verified password result can save a newly entered password on this path.
+  Older peers retain the original authentication exchange.
+  Launching the installed Server starts its listener; normal launches stay visible.
+  Existing passwords, permissions and Windows sign-in startup policy are retained.
 - Directory Manager **0.5.14-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key

@@ -74,7 +74,7 @@ internal static class LabServerProgram
             if (!LabCertificates.ValidatePinned(cert, LabCertificates.Hash(cert),
                                                 LabCertificates.ServerEku))
                 throw new InvalidDataException("Configured local server certificate invalid.");
-            using var form = new LabServerForm(settings, ip, cert, launch.AutoStart);
+            using var form = new LabServerForm(settings, ip, cert, launch.AutoStart, args.Contains("--auto-start",StringComparer.Ordinal));
 #if TJRA_STANDALONE_PREVIEW
             if (openEvent is not null)
             {
@@ -168,7 +168,7 @@ internal sealed partial class LabServerForm : Form
 
     internal LabServerForm(LabServerSettings settings, IPAddress address,
                            X509Certificate2 serverCert,
-                           bool autoStart = false)
+                           bool autoStart = false, bool startInTray = false)
     {
         _settings = settings;
 #if TJRA_STANDALONE_PREVIEW
@@ -315,9 +315,9 @@ internal sealed partial class LabServerForm : Form
             Shown += (_, _) => {
                 StartServer();
 #if TJRA_STANDALONE_PREVIEW
-                // Auto-started servers are deliberately visible in the tray;
-                // the session stays active without a taskbar window.
-                if (_listener is not null)
+                // Normal app launches stay visible for status/settings.
+                // Explicit supervised or --auto-start launches retain tray behavior.
+                if (startInTray && _listener is not null)
                     BeginInvoke(new Action(() => HideToTray(showHint: false)));
 #endif
             };
@@ -422,7 +422,7 @@ internal sealed partial class LabServerForm : Form
         try
         {
             var policy=_idPasswordAccess.Current();
-            _authBadge.Text=policy.Enabled?"ID password required / "+(policy.CanControl?"Control":"View only"):"ID approval required";
+            _authBadge.Text=policy.Enabled?"ID password or local approval / password: "+(policy.CanControl?"Control":"View only"):"ID approval required";
             _authBadge.ForeColor=policy.Enabled?DesktopUi.Good:DesktopUi.Muted;
         }
         catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -435,7 +435,7 @@ internal sealed partial class LabServerForm : Form
     private string IdPasswordStatus()
     {
         var policy=_idPasswordAccess.Current();
-        return policy.Enabled ? "Required / " + (policy.CanControl ? "Control" : "View only") : "Not set / local approval";
+        return policy.Enabled ? "Password or approval / password: " + (policy.CanControl ? "Control" : "View only") : "Not set / local approval";
     }
 
     private void ShowIdPasswordAccess(IWin32Window owner)
@@ -445,7 +445,7 @@ internal sealed partial class LabServerForm : Form
         var current = _idPasswordAccess.Current();
         if (LabPasswordAccess.NeedsListenerRestart(previous, current))
         {
-            Log(current.Enabled ? "ID password required (no local approval prompt)." : "ID password disabled; local approval required.");
+            Log(current.Enabled ? "ID password enabled; current Viewers may also request local approval." : "ID password disabled; local approval required.");
             if (_listener is not null)
             {
                 Log("ID authentication policy changed; restarting listeners and revoking current sessions.");
@@ -888,7 +888,7 @@ internal sealed partial class LabServerForm : Form
             {
                 try
                 {
-                    if (IsDisposed || stop.IsCancellationRequested ||
+                    if (IsDisposed || stop.IsCancellationRequested || decision.Completion.IsCompleted ||
                         !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
                     { decision.TryLocal(null); return; }
                     using var prompt = new Form { Text = "Incoming remote connection", Width = 650,
@@ -922,7 +922,8 @@ internal sealed partial class LabServerForm : Form
                         !TJ.RemoteAccess.M3.M3InteractiveDesktopGuard.IsNormalInteractiveDesktop())
                         { decision.TryLocal(null); prompt.Close(); } };
                     timer.Start();
-                    prompt.ShowDialog(this);
+                    if(Visible && WindowState!=FormWindowState.Minimized) prompt.ShowDialog(this);
+                    else prompt.ShowDialog();
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
                 { decision.TryLocal(null); }
@@ -1150,7 +1151,7 @@ internal sealed partial class LabServerForm : Form
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                    ApplicationProtocols = LabWire.HealthProtocols(display: true),
+                    ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveMode),
 #else
                     ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1176,13 +1177,17 @@ internal sealed partial class LabServerForm : Form
                 string passwordVerifier = "";
                 bool mayControl;
                 bool approvedSession = false;
+                LabPasswordSettings? approvalPolicy = null;
                 LabPacket? authenticatedHello = null;
                 if (interactiveMode)
                 {
 #if TJRA_STANDALONE_PREVIEW
-                    bool requirePassword = sessionPasswords.Current().Enabled;
+                    approvalPolicy = sessionPasswords.Current();
+                    bool dual = LabWire.HasDualAdmission(tls.NegotiatedApplicationProtocol);
+                    // Preserve password-only compatibility with older Viewers.
+                    bool requirePassword = approvalPolicy.Enabled && !dual;
                     var admission = await LabInteractiveAuth.AuthenticateServerAsync(tls,
-                        requirePassword && _passwordLimiter.MayAttempt(rateKey),
+                        approvalPolicy.Enabled && _passwordLimiter.MayAttempt(rateKey),
                         (decision, ct) => PromptInteractive(clientPin, decision, ct), candidate => {
                             if (!_passwordLimiter.MayAttempt(rateKey)) return null;
                             if (!sessionPasswords.TryAuthenticate(candidate, out var access))
@@ -1190,7 +1195,7 @@ internal sealed partial class LabServerForm : Form
                             _passwordLimiter.Succeeded(rateKey);
                             return new LabInteractiveGrant(access.CanControl ? LabRole.Controller : LabRole.ViewOnly,
                                 access.VerifierBase64);
-                        }, token, passwordRequired: requirePassword);
+                        }, token, passwordRequired: requirePassword, reportMethod: dual);
                     authenticatedHello = admission.Hello;
                     approvedSession = admission.Grant.PasswordVerifier is null;
                     passwordMode = !approvedSession;
@@ -1249,7 +1254,7 @@ internal sealed partial class LabServerForm : Form
                     throw new InvalidDataException("Unsupported viewer protocol.");
                 bool requestedViewOnly = hello.Payload.Length == 2;
 
-                if (approvedSession && sessionPasswords.Current().Enabled)
+                if (approvedSession && LabPasswordAccess.NeedsListenerRestart(approvalPolicy!,sessionPasswords.Current()))
                     throw new AuthenticationException("ID password policy changed; reconnect.");
                 if (passwordMode)
                 {
@@ -1317,7 +1322,7 @@ internal sealed partial class LabServerForm : Form
 #if TJRA_STANDALONE_PREVIEW
                     if (!IsDesktopAvailable(frames,desktopGeneration)) return false;
 #endif
-                    if (approvedSession) return !sessionPasswords.Current().Enabled;
+                    if (approvedSession) return !LabPasswordAccess.NeedsListenerRestart(approvalPolicy!,sessionPasswords.Current());
                     if (passwordMode) return sessionPasswords.IsSessionAuthorized(passwordVerifier,true);
                     var rights = _clientRoster.GetAuthorized(clientPin);
                     return rights is not null && rights.CanControl;
@@ -1362,7 +1367,7 @@ internal sealed partial class LabServerForm : Form
 #endif
                 int refreshVersion = 0;
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
-                                         passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords,
+                                         passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords, approvalPolicy,
                                          desktopGeneration, NotifyProtectedDesktopAsync, () => Volatile.Read(ref refreshVersion));
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
@@ -1410,7 +1415,7 @@ internal sealed partial class LabServerForm : Form
                         if (!IsDesktopAvailable(frames, desktopGeneration))
                             throw new AuthenticationException("Protected desktop transition; fresh authorization required.");
 #endif
-                        if (approvedSession && sessionPasswords.Current().Enabled)
+                        if (approvedSession && LabPasswordAccess.NeedsListenerRestart(approvalPolicy!,sessionPasswords.Current()))
                             throw new AuthenticationException("ID password policy changed; reconnect.");
                         if (passwordMode)
                         {
@@ -1521,7 +1526,7 @@ internal sealed partial class LabServerForm : Form
                                 frames.Configure(opts.Quality, opts.Fps);
                             }
                             else if (packet.Type == LabMessage.DisplayOptions) {
-                                if (tls.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                                if (!LabWire.HasDisplay(tls.NegotiatedApplicationProtocol))
                                     throw new InvalidDataException("Display options not negotiated.");
                                 frames.Configure(LabDisplaySettings.Parse(packet.Payload));
                             }
@@ -1741,20 +1746,20 @@ internal sealed partial class LabServerForm : Form
                                    LabSharedFrameStore frames,
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
-                                     LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords,
+                                     LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords, LabPasswordSettings? approvalPolicy,
                                       long desktopGeneration, Func<Task> notifyProtectedDesktop, Func<int> refreshVersion)
     {
         long lastSequence = 0, wireSequence = 0;
         int sentRefresh = 0;
         LabDisplaySnapshot? baseline = null;
-        bool display = tls.NegotiatedApplicationProtocol == LabWire.DisplayProtocol;
+        bool display = LabWire.HasDisplay(tls.NegotiatedApplicationProtocol);
 #if TJRA_STANDALONE_PREVIEW
         async Task CheckFrameAuthorizationAsync()
 #else
         Task CheckFrameAuthorizationAsync()
 #endif
         {
-            if (approvedSession && sessionPasswords.Current().Enabled)
+            if (approvedSession && LabPasswordAccess.NeedsListenerRestart(approvalPolicy!,sessionPasswords.Current()))
                 throw new AuthenticationException("ID password policy changed; reconnect.");
             if (passwordMode)
             {

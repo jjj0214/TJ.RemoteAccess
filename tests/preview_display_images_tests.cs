@@ -39,6 +39,51 @@ public sealed class PreviewDisplayImagesTests
         Assert.Equal(image.GetPixel(256,256).ToArgb(),patched.GetPixel(256,256).ToArgb());
     }
 
+    [Theory]
+    [InlineData(144,96)]
+    [InlineData(96,144)]
+    [InlineData(192,120)]
+    public void ExactPixelCopyIgnoresImageAndDestinationDpi(int sourceDpi,int destinationDpi)
+    {
+        using var tile=new Bitmap(256,256,PixelFormat.Format24bppRgb);
+        tile.SetResolution(sourceDpi,sourceDpi);
+        using(var g=Graphics.FromImage(tile)) g.Clear(Color.White);
+        tile.SetPixel(255,255,Color.Red);
+        using var canvas=new Bitmap(520,520,PixelFormat.Format24bppRgb);
+        canvas.SetResolution(destinationDpi,destinationDpi);
+        using(var g=Graphics.FromImage(canvas))
+        {
+            g.Clear(Color.Black);
+            LabDisplayImages.DrawExactPixels(g,tile,new Rectangle(256,256,256,256));
+        }
+        Assert.Equal(Color.White.ToArgb(),canvas.GetPixel(256,256).ToArgb());
+        Assert.Equal(Color.White.ToArgb(),canvas.GetPixel(511,510).ToArgb());
+        Assert.Equal(Color.Red.ToArgb(),canvas.GetPixel(511,511).ToArgb());
+        Assert.Equal(Color.Black.ToArgb(),canvas.GetPixel(512,511).ToArgb());
+        Assert.Equal(Color.Black.ToArgb(),canvas.GetPixel(255,256).ToArgb());
+    }
+
+    [Fact]
+    public void MixedDpiPngTilesCoverEveryPixelOfOddSizedFrame()
+    {
+        const int w=519,h=301;
+        var tiles=new Dictionary<int,byte[]>();
+        for(int i=0;i<LabDisplayWire.Count(w,h);i++)
+        {
+            var r=LabDisplayWire.Bounds(w,h,i);
+            using var tile=new Bitmap(r.Width,r.Height,PixelFormat.Format24bppRgb);
+            tile.SetResolution(i%2==0?144:96,i%2==0?144:96);
+            using(var g=Graphics.FromImage(tile))g.Clear(Color.White);
+            using var png=new MemoryStream();
+            tile.Save(png,ImageFormat.Png);
+            tiles.Add(i,png.ToArray());
+        }
+        using var full=LabDisplayImages.Apply(null,new LabDisplayWire.Update(w,h,true,tiles));
+        for(int y=0;y<h;y++)
+            for(int x=0;x<w;x++)
+                Assert.Equal(Color.White.ToArgb(),full.GetPixel(x,y).ToArgb());
+    }
+
     [Fact]
     public void NativeJpegRetainsFullHdDimensionsAndPacketBound()
     {

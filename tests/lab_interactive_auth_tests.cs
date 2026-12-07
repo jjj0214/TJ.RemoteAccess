@@ -90,7 +90,7 @@ public sealed class LabInteractiveAuthTests
         internal Task<LabInteractiveAdmission> Admission { get; private set; } = null!;
         private Harness(TcpClient viewer, TcpClient server) { _viewer = viewer; _server = server; }
         internal static async Task<Harness> Create(bool passwordAvailable = true, TimeSpan? timeout = null,
-            Func<string, LabInteractiveGrant?>? verify = null, bool passwordRequired = false)
+            Func<string, LabInteractiveGrant?>? verify = null, bool passwordRequired = false, bool reportMethod = false)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -104,15 +104,15 @@ public sealed class LabInteractiveAuthTests
                     ct.Register(() => h.PromptClosed.TrySetResult());
                 },
                 verify ?? (pw => pw == "123456" ? new LabInteractiveGrant(LabRole.Controller, "test-verifier") : null),
-                h._stop.Token, timeout, passwordRequired);
+                h._stop.Token, timeout, passwordRequired, reportMethod);
             return h;
         }
-        internal async Task Start(bool passwordAvailable = true)
+        internal async Task Start(bool passwordAvailable = true, bool reportMethod = false)
         {
             await Send(LabMessage.InteractiveStart, []);
             var challenge = await Read();
             Assert.Equal(LabMessage.InteractiveChallenge, challenge.Type);
-            Assert.Equal(new byte[] { passwordAvailable ? (byte)1 : (byte)0 }, challenge.Payload);
+            Assert.Equal(reportMethod ? new byte[] { passwordAvailable ? (byte)1 : (byte)0, 1 } : new byte[] { passwordAvailable ? (byte)1 : (byte)0 }, challenge.Payload);
         }
         internal Task Send(LabMessage kind, byte[] bytes) =>
             LabWire.WriteAsync(_viewer.GetStream(), _write, kind, bytes, _stop.Token);
@@ -173,6 +173,45 @@ public sealed class LabInteractiveAuthTests
         }
         Assert.Null(h.Approval);
         await Assert.ThrowsAsync<AuthenticationException>(async()=>await h.Admission);
+    }
+
+    [Fact]
+    public async Task DualAdmissionReportsPasswordAndClosesApprovalPrompt()
+    {
+        await using var h=await Harness.Create(reportMethod:true);
+        await h.Start(reportMethod:true);
+        Assert.NotNull(h.Approval);
+        await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("123456"));
+        await h.Result(LabInteractiveAuth.AcceptPassword);
+        await h.PromptClosed.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Equal("test-verifier",(await h.Finish()).Grant.PasswordVerifier);
+        Assert.False(h.Approval.TryLocal(LabRole.ViewOnly));
+    }
+
+    [Fact]
+    public async Task DualAdmissionDistinguishesLocalApprovalFromLatePassword()
+    {
+        await using var h=await Harness.Create(reportMethod:true);
+        await h.Start(reportMethod:true);
+        await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("wrong1"));
+        await h.Result(LabInteractiveAuth.Retry);
+        Assert.True(h.Approval.TryLocal(LabRole.ViewOnly));
+        await h.Result(LabInteractiveAuth.AcceptLocal);
+        await h.Send(LabMessage.PasswordLogin,LabWire.PasswordLogin("123456"));
+        var admission=await h.Finish();
+        Assert.Null(admission.Grant.PasswordVerifier);
+        Assert.Equal(LabRole.ViewOnly,admission.Grant.Role);
+    }
+
+    [Fact]
+    public async Task DualAdmissionWithNoPasswordStillRequiresApproval()
+    {
+        await using var h=await Harness.Create(passwordAvailable:false,reportMethod:true);
+        await h.Start(passwordAvailable:false,reportMethod:true);
+        Assert.False(h.Admission.IsCompleted);
+        Assert.True(h.Approval.TryLocal(LabRole.Controller));
+        await h.Result(LabInteractiveAuth.AcceptLocal);
+        Assert.Equal(LabRole.Controller,(await h.Finish()).Grant.Role);
     }
 
     [Fact]

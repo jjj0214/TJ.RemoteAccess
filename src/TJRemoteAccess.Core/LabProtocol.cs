@@ -142,11 +142,18 @@ internal static class LabWire
     internal static readonly System.Net.Security.SslApplicationProtocol HealthProtocol = new("tjra-health/1");
     internal static readonly System.Net.Security.SslApplicationProtocol DesktopStatusProtocol = new("tjra-health/2");
     internal static readonly System.Net.Security.SslApplicationProtocol DisplayProtocol = new("tjra-health/3");
-    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false) =>
+    // Version 4 is negotiated only by ID peers that understand distinct
+    // password/local acceptance. It retains the complete v3 display wire.
+    internal static readonly System.Net.Security.SslApplicationProtocol DualAdmissionProtocol = new("tjra-health/4");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false, bool dualAdmission = false) =>
+        display && dualAdmission ? [DualAdmissionProtocol, DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         display ? [DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         desktopStatus ? [DesktopStatusProtocol, HealthProtocol] : [HealthProtocol];
+    internal static bool HasDualAdmission(System.Net.Security.SslApplicationProtocol protocol) => protocol == DualAdmissionProtocol;
+    internal static bool HasDisplay(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == DisplayProtocol || HasDualAdmission(protocol);
     internal static bool HasDesktopStatus(System.Net.Security.SslApplicationProtocol protocol) =>
-        protocol == DesktopStatusProtocol || protocol == DisplayProtocol;
+        protocol == DesktopStatusProtocol || HasDisplay(protocol);
     internal static bool HasHeartbeat(System.Net.Security.SslApplicationProtocol protocol) =>
         protocol == HealthProtocol || HasDesktopStatus(protocol);
 

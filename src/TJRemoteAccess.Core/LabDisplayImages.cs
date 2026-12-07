@@ -8,18 +8,63 @@ namespace TJ.RemoteAccess.Lab;
 
 internal static class LabDisplayImages
 {
+    // DrawImageUnscaled uses physical image resolution (DPI). For screen
+    // pixels, both source and destination rectangles must be explicit pixels.
+    internal static void DrawExactPixels(Graphics g,Image source,Rectangle destination)
+    {
+        if(destination.Width!=source.Width || destination.Height!=source.Height)
+            throw new ArgumentException("Exact pixel copy requires equal dimensions.");
+        var state=g.Save();
+        try
+        {
+            g.PageUnit=GraphicsUnit.Pixel;
+            g.PageScale=1;
+            g.InterpolationMode=InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode=PixelOffsetMode.Half;
+            using var attributes=new ImageAttributes();
+            attributes.SetWrapMode(WrapMode.TileFlipXY);
+            g.DrawImage(source,destination,0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
+        }
+        finally { g.Restore(state); }
+    }
+
+    // PNG decoding yields RGB bytes; use LockBits for reconstruction so GDI+
+    // cannot apply physical-DPI scaling, interpolation or color rounding.
+    private static void CopyRgb24(Bitmap source,BitmapData destination,int x,int y,byte[] row)
+    {
+        int bytes=checked(source.Width*3);
+        var data=source.LockBits(new Rectangle(0,0,source.Width,source.Height),ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            for(int r=0;r<source.Height;r++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0,r*data.Stride),row,0,bytes);
+                Marshal.Copy(row,0,IntPtr.Add(destination.Scan0,(y+r)*destination.Stride+x*3),bytes);
+            }
+        }
+        finally { source.UnlockBits(data); }
+    }
+
     internal static Bitmap Resize(Bitmap source, int width, int height)
     {
         var target = new Bitmap(width,height,PixelFormat.Format24bppRgb);
+        if (source.Width==width && source.Height==height)
+        {
+            try
+            {
+                var data=target.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+                try { CopyRgb24(source,data,0,0,new byte[width*3]); }
+                finally { target.UnlockBits(data); }
+                return target;
+            }
+            catch { target.Dispose(); throw; }
+        }
         using var g = Graphics.FromImage(target);
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         using var attributes = new ImageAttributes();
         attributes.SetWrapMode(WrapMode.TileFlipXY);
-        if (source.Width == width && source.Height == height)
-            g.DrawImageUnscaled(source,0,0);
-        else
-            g.DrawImage(source,new Rectangle(0,0,width,height),0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
+        g.DrawImage(source,new Rectangle(0,0,width,height),0,0,source.Width,source.Height,GraphicsUnit.Pixel,attributes);
         return target;
     }
 
@@ -113,22 +158,29 @@ internal static class LabDisplayImages
 
     internal static Bitmap Apply(Bitmap? baseline, LabDisplayWire.Update update)
     {
+        int tileCount=LabDisplayWire.Count(update.Width,update.Height);
+        if(update.Tiles.Count==0 || (update.Key && update.Tiles.Count!=tileCount))
+            throw new InvalidDataException("Incomplete display update.");
         var next=update.Key ? new Bitmap(update.Width,update.Height,PixelFormat.Format24bppRgb) :
             baseline is not null && baseline.Width==update.Width && baseline.Height==update.Height ?
                 (Bitmap)baseline.Clone() : throw new InvalidDataException("Missing decoded display baseline.");
         try
         {
-            using var g=Graphics.FromImage(next);
-            g.CompositingMode=CompositingMode.SourceCopy;
-            foreach(var pair in update.Tiles)
+            var data=next.LockBits(new Rectangle(0,0,next.Width,next.Height),ImageLockMode.ReadWrite,PixelFormat.Format24bppRgb);
+            try
             {
-                var r=LabDisplayWire.Bounds(update.Width,update.Height,pair.Key);
-                LabDisplayWire.ValidatePng(pair.Value,r.Width,r.Height);
-                using var stream=new MemoryStream(pair.Value,false);
-                using var tile=Image.FromStream(stream,false,true);
-                if(tile.Width!=r.Width || tile.Height!=r.Height) throw new InvalidDataException("Tile dimensions changed.");
-                g.DrawImageUnscaled(tile,r.X,r.Y);
+                var row=new byte[LabDisplayWire.TileSize*3];
+                foreach(var pair in update.Tiles)
+                {
+                    var r=LabDisplayWire.Bounds(update.Width,update.Height,pair.Key);
+                    LabDisplayWire.ValidatePng(pair.Value,r.Width,r.Height);
+                    using var stream=new MemoryStream(pair.Value,false);
+                    using var tile=new Bitmap(stream);
+                    if(tile.Width!=r.Width || tile.Height!=r.Height) throw new InvalidDataException("Tile dimensions changed.");
+                    CopyRgb24(tile,data,r.X,r.Y,row);
+                }
             }
+            finally { next.UnlockBits(data); }
             return next;
         }
         catch { next.Dispose(); throw; }

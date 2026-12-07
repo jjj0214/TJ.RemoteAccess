@@ -161,7 +161,7 @@ internal static class LabIdDialogs
             "Advertised IP may be set to the exact private Server IPv4 for automatic ID routing; this publishes that address to the Directory. " +
             "No firewall changes are automatic. " +
             "External P2P needs an HTTPS directory and an approved STUN server. " +
-            "ID password set: password required, no local approval popup. Not set: local approval required. " +
+            "ID password set: current Viewers can authenticate with password or local approval. Not set: local approval required. " +
             "ID password changes are saved separately and may restart the active Server. Direct-IP password TLS is independent. " +
             "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
             "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
@@ -280,7 +280,7 @@ internal static class LabIdDialogs
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
             "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
-            "to the approved network/directory. ID authentication requires the configured ID password, or local approval if no ID password is set. TLS remains mandatory.",
+            "to the approved network/directory. ID authentication requires the configured ID password or explicit local approval. TLS remains mandatory.",
             "Enable ID discovery", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         LabCertificates.WriteSettings(ServerSettingsPath,

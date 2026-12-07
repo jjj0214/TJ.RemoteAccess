@@ -1635,7 +1635,7 @@ private LabViewerProfile? SelectedProfile =>
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                ApplicationProtocols = LabWire.HealthProtocols(display: true),
+                ApplicationProtocols = LabWire.HealthProtocols(display: true, dualAdmission: interactiveIdentity is not null),
 #else
                 ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1800,10 +1800,15 @@ private LabViewerProfile? SelectedProfile =>
         await LabWire.WriteAsync(tls, _outgoingMutex, LabMessage.InteractiveStart,
             ReadOnlyMemory<byte>.Empty, ct);
         var challenge = await LabWire.ReadAsync(tls, ct, LabWire.MaxControlPacketBytes).WaitAsync(ct);
-        if (challenge.Type != LabMessage.InteractiveChallenge || challenge.Payload.Length != 1 ||
-            challenge.Payload[0] > 1)
+        bool dual=LabWire.HasDualAdmission(tls.NegotiatedApplicationProtocol);
+        if (challenge.Type != LabMessage.InteractiveChallenge || challenge.Payload.Length != (dual?2:1) ||
+            challenge.Payload[0] > 1 || (dual && challenge.Payload[1]>1))
             throw new AuthenticationException("Invalid interactive authentication challenge.");
         bool passwordAvailable = challenge.Payload[0] == 1;
+        bool approvalAvailable = dual ? challenge.Payload[1]==1 : !passwordAvailable;
+        string ApprovalStatus() => approvalAvailable ?
+            "Approval request sent to Server. You can wait for local approval." :
+            "This Server does not advertise simultaneous local approval.";
 
         async Task<byte> ReadResult()
         {
@@ -1832,7 +1837,9 @@ private LabViewerProfile? SelectedProfile =>
                 byte result=await ReadResult();
                 switch(result)
                 {
-                    case LabInteractiveAuth.Accept:
+                    case LabInteractiveAuth.Accept when !dual:
+                    case LabInteractiveAuth.AcceptPassword when dual:
+                    case LabInteractiveAuth.AcceptLocal when dual && approvalAvailable:
                         return null;
                     case LabInteractiveAuth.Retry:
                         ForgetRejectedPassword(saved);
@@ -1850,8 +1857,8 @@ private LabViewerProfile? SelectedProfile =>
             }
         }
 
-        using var dialog = new Form { Text = passwordAvailable ? "Server ID password" : "Waiting for Server approval",
-            Width = 680, Height = 340, MinimumSize=new Size(550,300),
+        using var dialog = new Form { Text = "Connect by Server ID - Authentication",
+            Width = 680, Height = 420, MinimumSize=new Size(550,340),
             StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi,
             AutoScaleDimensions = new SizeF(96,96), MinimizeBox = false, MaximizeBox = false };
         DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
@@ -1859,20 +1866,22 @@ private LabViewerProfile? SelectedProfile =>
             WrapContents = false, Padding = new Padding(15), AutoScroll = true };
         var status = new Label { AutoSize = true, MaximumSize = new Size(590, 0),
             Text = (automaticStatus ?? (passwordAvailable ?
-                "Enter the configured Server ID password. Older Servers may also allow local approval." :
-                "Waiting for local approval, or Server password access is temporarily unavailable.")) +
+                "Enter the Server ID password to connect without local interaction." :
+                "Password access is unavailable.")) +
                 "\nServer SHA-256: " + target.Pin };
+        var approval = new Label { AutoSize=true, MaximumSize=new Size(590,0),
+            Text=ApprovalStatus() };
         var input = new TextBox { Width = 420, UseSystemPasswordChar = true, MaxLength = 128,
             Visible = passwordAvailable };
         var remember = new CheckBox { Text="Remember entered password after successful connection (Windows user)",
             AutoSize=true,Checked=false,Visible=passwordAvailable };
         var note=new Label{AutoSize=true,MaximumSize=new Size(590,0),Visible=passwordAvailable,
             Text="Saved passwords can be used by anyone signed into this Windows account."};
-        var submit = new Button { Text = "Authenticate", AutoSize = true, Visible = passwordAvailable };
+        var submit = new Button { Text = "Connect with password", AutoSize = true, Visible = passwordAvailable };
         var cancel = new Button { Text = "Cancel", AutoSize = true };
         DesktopUi.Action(submit,true);DesktopUi.Action(cancel);
-        DesktopUi.Wrap(status,content,55);DesktopUi.Wrap(note,content,55);
-        content.Controls.Add(status);content.Controls.Add(input);content.Controls.Add(remember);
+        DesktopUi.Wrap(status,content,55);DesktopUi.Wrap(note,content,55);DesktopUi.Wrap(approval,content,55);
+        content.Controls.Add(approval);content.Controls.Add(status);content.Controls.Add(input);content.Controls.Add(remember);
         content.Controls.Add(note);content.Controls.Add(submit);content.Controls.Add(cancel);
         dialog.Controls.Add(content);
         dialog.AcceptButton = submit; dialog.CancelButton = cancel;
@@ -1895,7 +1904,7 @@ private LabViewerProfile? SelectedProfile =>
         dialog.FormClosed += (_, _) => {
             if (!completed) { _manualDisconnect = true; deadline.Cancel(); }
         };
-        _status.Text = passwordAvailable ? "Waiting for ID password authentication..." : "Waiting for Server approval...";
+        _status.Text = passwordAvailable && approvalAvailable ? "Waiting for password or Server approval..." : passwordAvailable ? "Waiting for ID password authentication..." : "Waiting for Server approval...";
         dialog.Show(this);
         try
         {
@@ -1904,18 +1913,22 @@ private LabViewerProfile? SelectedProfile =>
                 byte result=await ReadResult();
                 switch (result)
                 {
-                    case LabInteractiveAuth.Accept:
+                    case LabInteractiveAuth.Accept when !dual:
+                    case LabInteractiveAuth.AcceptPassword when dual:
+                    case LabInteractiveAuth.AcceptLocal when dual && approvalAvailable:
                         completed = true;
                         dialog.Close();
                         await send.WaitAsync(ct);
                         authorized = true;
-                        return rememberCandidate;
+                        // A local approval may win while a password is in flight.
+                        // Persist only the password the Server actually verified.
+                        return dual && result==LabInteractiveAuth.AcceptLocal ? null : rememberCandidate;
                     case LabInteractiveAuth.Reject:
                         throw new AuthenticationException("Server rejected the request or password attempts were limited.");
                     case LabInteractiveAuth.Retry when passwordAvailable:
                         await send.WaitAsync(ct);
                         rememberCandidate=null;
-                        status.Text = "Incorrect password. Enter the current Server password.";
+                        status.Text = "Incorrect password. Enter the current Server password. " + ApprovalStatus();
                         input.Enabled = submit.Enabled = remember.Enabled = true;
                         input.Focus();
                         break;
@@ -1924,7 +1937,7 @@ private LabViewerProfile? SelectedProfile =>
                         rememberCandidate=null;
                         passwordAvailable = false;
                         input.Enabled = submit.Enabled = remember.Enabled = false;
-                        status.Text = "Password attempts limited. Local approval is possible only if allowed by the Server.";
+                        status.Text = "Password attempts limited. " + ApprovalStatus();
                         break;
                     default:
                         throw new AuthenticationException("Invalid interactive authentication state.");
@@ -2035,7 +2048,7 @@ private LabViewerProfile? SelectedProfile =>
                 }
                 if (packet.Type == LabMessage.DisplayTiles)
                 {
-                    if (stream.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                    if (!LabWire.HasDisplay(stream.NegotiatedApplicationProtocol))
                         throw new InvalidDataException("Display tiles not negotiated.");
                     var update = receiver.Accept(packet.Payload);
                     if (update is null) continue;
@@ -2391,7 +2404,7 @@ internal sealed class RemoteCanvas : PictureBox
         // edges; fractional zoom uses an explicit high-quality filter.
         if (bounds.Size==image.Size)
         {
-            e.Graphics.DrawImageUnscaled(image,bounds.Location);
+            LabDisplayImages.DrawExactPixels(e.Graphics,image,bounds);
             return;
         }
         bool integerZoom=bounds.Width>=image.Width && bounds.Width%image.Width==0 &&

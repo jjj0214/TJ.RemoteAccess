@@ -23,7 +23,7 @@ internal sealed record LabViewerConnectionOptions(
 
     internal LabDisplaySettings Capture => new(DisplayQuality,checked((byte)JpegQuality),checked((byte)FramesPerSecond));
     internal (LabMessage Type, byte[] Payload) CapturePacket(System.Net.Security.SslApplicationProtocol protocol) =>
-        protocol == LabWire.DisplayProtocol ? (LabMessage.DisplayOptions,Capture.Encode()) :
+        LabWire.HasDisplay(protocol) ? (LabMessage.DisplayOptions,Capture.Encode()) :
             (LabMessage.CaptureOptions,LabWire.CaptureSettings(Capture.Quality,Capture.Fps));
 
     // Original TightVNC Viewer supports swapping only the two primary mouse buttons.

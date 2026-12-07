@@ -42,11 +42,11 @@ public sealed class PreviewIsolationTests
     }
 
     [Fact]
-    public void InstalledPreviewServerAcceptsLanByDefaultWithoutChangingAuthentication()
+    public void InstalledPreviewServerStartsAutomaticallyWithoutChangingAuthentication()
     {
         var manual = LabServerLaunchOptions.Parse(Array.Empty<string>());
         Assert.True(manual.AllowLan);
-        Assert.False(manual.AutoStart);
+        Assert.True(manual.AutoStart);
         var auto = LabServerLaunchOptions.Parse(new[] { "--auto-start" });
         Assert.True(auto.AllowLan);
         Assert.True(auto.AutoStart);

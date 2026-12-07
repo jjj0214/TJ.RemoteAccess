@@ -20,14 +20,14 @@ internal sealed class LabInteractiveDecision
 
 internal static class LabInteractiveAuth
 {
-    internal const byte Reject = 0, Accept = 1, Retry = 2, PasswordUnavailable = 3;
+    internal const byte Reject = 0, Accept = 1, Retry = 2, PasswordUnavailable = 3, AcceptPassword = 4, AcceptLocal = 5;
     internal static readonly TimeSpan Deadline = TimeSpan.FromSeconds(60);
 
     internal static async Task<LabInteractiveAdmission> AuthenticateServerAsync(
         Stream tls, bool passwordAvailable,
         Action<LabInteractiveDecision, CancellationToken> prompt,
         Func<string, LabInteractiveGrant?> verifyPassword,
-        CancellationToken stop, TimeSpan? timeout = null, bool passwordRequired = false)
+        CancellationToken stop, TimeSpan? timeout = null, bool passwordRequired = false, bool reportMethod = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(timeout ?? Deadline);
@@ -48,7 +48,8 @@ internal static class LabInteractiveAuth
             // so previous Viewers can still authenticate.
             if (!passwordRequired) prompt(decision, promptStop.Token);
             await LabWire.WriteAsync(tls, writer, LabMessage.InteractiveChallenge,
-                new byte[] { passwordAvailable ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
+                reportMethod ? new byte[] { passwordAvailable ? (byte)1 : (byte)0, passwordRequired ? (byte)0 : (byte)1 } :
+                    new byte[] { passwordAvailable ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
             if (passwordRequired && !passwordAvailable)
             {
                 await Result(Reject).ConfigureAwait(false);
@@ -93,7 +94,7 @@ internal static class LabInteractiveAuth
                 throw new System.Security.Authentication.AuthenticationException("Server rejected the request.");
             }
 
-            await Result(Accept).ConfigureAwait(false);
+            await Result(reportMethod ? (grant.PasswordVerifier is null ? AcceptLocal : AcceptPassword) : Accept).ConfigureAwait(false);
             // The Viewer closes its prompt and serializes its final Hello after
             // any in-flight password write. Never start a second concurrent read.
             // Ignore at most one late password (the last UI submission).
