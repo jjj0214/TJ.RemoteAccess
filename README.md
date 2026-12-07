@@ -110,7 +110,7 @@ for concrete implementation blockers. The static audit never approves deployment
   bounded consent for file transfer, explicit folder-only preapproval,
   and lower-latency frame scheduling with on-demand compatibility JPEG.
   See docs/AUTO_ENROLLMENT_FILE_TRANSFER_PREVIEW_KO.md.
-- Directory Manager **0.5.13-preview**: Windows x64 .NET 10 LTS single EXE
+- Directory Manager **0.5.14-preview**: Windows x64 .NET 10 LTS single EXE
   and ordinary self-contained folder distributions. Existing trusted OpenSSH
   host/key, pipe-safe diagnostics, bounded read-only retries, optional key
   path preferences, revision comparison, verified GitHub Actions artifacts,
@@ -131,6 +131,10 @@ for concrete implementation blockers. The static audit never approves deployment
   verified Actions ZIP, EXE and corresponding source. No automatic installation.
   Existing GitHub CLI login is used for direct downloads; browser ZIP verification
   is available without GitHub CLI.
+  0.5.14 makes Download available even without GitHub CLI, opens the exact
+  reviewed Actions page for browser downloads, and explains how to verify
+  the original ZIP or use Update & Restart. No arbitrary executable search,
+  credential storage, or bypass of package verification.
   0.5.6-preview adds local-admin-issued one-time Server enrollment, durable
   enrollment state, Server registration/Binding diagnostics and a compact
   ID-only Viewer dialog. Existing static pins and consent/password remain.

@@ -219,14 +219,19 @@ internal sealed class ManagerForm : Form
         });
         Add(packageActions, "Open download page", () => {
             var a = Artifact();
-            Process.Start(new ProcessStartInfo("https://github.com/" + ManagerCore.Repository + "/actions/runs/" + a.Run) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(TJ.RemoteAccess.Updates.DesktopUpdateCatalog.ActionsUrl(a.Run)) { UseShellExecute = true });
             return Task.CompletedTask;
         });
-        Add(packageActions, "Download (GitHub CLI)", async () => {
+        Add(packageActions, "Download package...", async () => {
             var a = Artifact();
             // Use the existing GitHub CLI account, never prompt for/store a token.
-            string gh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GitHub CLI", "gh.exe");
-            if (!File.Exists(gh)) throw new FileNotFoundException("Optional GitHub CLI not installed at its standard path. Use Open download page and Choose ZIP instead.");
+            string gh = TJ.RemoteAccess.Updates.DesktopUpdateCatalog.GitHubCli;
+            if (!TJ.RemoteAccess.Updates.DesktopUpdateCatalog.HasGitHubCli)
+            {
+                Process.Start(new ProcessStartInfo(TJ.RemoteAccess.Updates.DesktopUpdateCatalog.ActionsUrl(a.Run)) { UseShellExecute = true });
+                output.Text = Describe(a) + "\r\nGitHub CLI is unavailable. Download the original tjra-id-directory-linux artifact ZIP in your signed-in browser, then click Choose ZIP.";
+                return;
+            }
             ClearZip();
             string dir = Directory.CreateTempSubdirectory("TJRA-manager-").FullName;
             ownedDownload = dir;
@@ -483,12 +488,15 @@ internal sealed class ManagerForm : Form
         {
             bool allowed=name switch {
                 "Open download page" or "Choose ZIP" => hasArtifact,
-                "Download (GitHub CLI)" => hasArtifact&&File.Exists(TJ.RemoteAccess.Updates.DesktopUpdateCatalog.GitHubCli),
+                "Download package..." => hasArtifact,
                 "Update Directory..." => hasKey&&hasArtifact&&verified,
                 "Open SSH terminal..." or "Check status" or "Registered Servers" or "Issue code" or "Revoke registration" or "Recent logs" or "Restart Directory..." or "Rollback Directory..." =>hasKey,
                 _=>true
             };
             button.Enabled=allowed;
+            if(name=="Download package...")
+                button.Text=TJ.RemoteAccess.Updates.DesktopUpdateCatalog.DownloadButtonLabel(
+                    TJ.RemoteAccess.Updates.DesktopUpdateCatalog.HasGitHubCli);
         }
     }
 

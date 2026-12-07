@@ -23,7 +23,7 @@ internal static class ManagerCore
     {
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = 1024 * 1024 };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.13");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.14");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return http;
     }

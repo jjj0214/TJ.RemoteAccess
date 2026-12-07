@@ -112,6 +112,21 @@ internal static class DesktopUpdateCatalog
         if (a.Version<=installed) throw new InvalidDataException("Only a newer preview version may be staged. No downgrade or same-version replacement.");
     }
     internal static string GitHubCli => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GitHub CLI","gh.exe");
+    // GitHub CLI is optional. Keep using the trusted standard install path;
+    // do not execute an arbitrary gh.exe found in the working directory or PATH.
+    internal static bool HasGitHubCli => File.Exists(GitHubCli);
+    internal static string DownloadButtonLabel(bool cliAvailable) =>
+        cliAvailable ? "Download & verify (GitHub CLI)" : "Download in browser...";
+    internal static bool CanDownload(bool busy,Version? candidate,Version installed,bool distribution) =>
+        !busy && candidate is not null && (distribution || candidate>installed);
+    internal static string DownloadHelp(bool cliAvailable) => cliAvailable ?
+        "Download & verify uses your existing GitHub CLI login. If it fails, use Open Actions and verify the original ZIP. No automatic sign-in." :
+        "GitHub CLI is not installed at its supported path. Download in browser is available: sign in to GitHub, download the original artifact ZIP, then select it for verification or Update & Restart.";
+    internal static string ActionsUrl(long run)
+    {
+        if (run<=0) throw new InvalidDataException("Invalid Actions run ID.");
+        return "https://github.com/"+Repository+"/actions/runs/"+run.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
     internal static Task<StagedDesktopUpdate> DownloadAsync(DesktopUpdate a,Version installed,CancellationToken stop)
     {
         RequireNewer(a,installed);

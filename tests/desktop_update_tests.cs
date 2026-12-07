@@ -60,6 +60,23 @@ public sealed class DesktopUpdateTests
         Assert.Throws<InvalidDataException>(()=>DesktopUpdateCatalog.RequireNewer(a,new Version(0,5,13)));
     }
 
+    [Fact]
+    public void DownloadAvailabilityDoesNotRequireAnInstalledCli()
+    {
+        Assert.True(DesktopUpdateCatalog.CanDownload(false,NewVersion,CurrentVersion,false));
+        Assert.False(DesktopUpdateCatalog.CanDownload(true,NewVersion,CurrentVersion,false));
+        Assert.False(DesktopUpdateCatalog.CanDownload(false,null,CurrentVersion,false));
+        Assert.False(DesktopUpdateCatalog.CanDownload(false,CurrentVersion,CurrentVersion,false));
+        Assert.True(DesktopUpdateCatalog.CanDownload(false,CurrentVersion,CurrentVersion,true));
+        Assert.Equal("Download in browser...",DesktopUpdateCatalog.DownloadButtonLabel(false));
+        Assert.Contains("GitHub CLI",DesktopUpdateCatalog.DownloadButtonLabel(true));
+        Assert.Contains("Update & Restart",DesktopUpdateCatalog.DownloadHelp(false));
+        Assert.Contains("Open Actions",DesktopUpdateCatalog.DownloadHelp(true));
+        Assert.Equal("https://github.com/"+DesktopUpdateCatalog.Repository+"/actions/runs/1234",
+            DesktopUpdateCatalog.ActionsUrl(1234));
+        Assert.Throws<InvalidDataException>(()=>DesktopUpdateCatalog.ActionsUrl(0));
+    }
+
     private static (string Path,DesktopUpdate Artifact,string Payload) ZipFixture(string folder,
         DesktopUpdateKind kind=DesktopUpdateKind.Product,bool wrongInnerHash=false,bool wrongRevision=false,
         string? extraEntry=null,bool duplicate=false,bool sidecarMismatch=false,bool wrongSourceHash=false)

@@ -133,8 +133,9 @@ internal static class DesktopUpdateDialog
             channel.Enabled=check.Enabled=auto.Enabled=!busy;
             browser.Enabled=!busy && candidate is not null;
             bool newer=!busy && candidate is not null && candidate.Version>current;
-            bool canDownload=!busy && candidate is not null && (downloadOnly || newer);
-            download.Enabled=canDownload && File.Exists(DesktopUpdateCatalog.GitHubCli);
+            bool canDownload=DesktopUpdateCatalog.CanDownload(busy,candidate?.Version,current,downloadOnly);
+            download.Enabled=canDownload;
+            download.Text=DesktopUpdateCatalog.DownloadButtonLabel(DesktopUpdateCatalog.HasGitHubCli);
             verify.Enabled=canDownload;
             open.Enabled=!busy && staged is not null;
             restart.Enabled=newer && restartManager is not null && candidate!.Version>=new Version(0,5,11);
@@ -177,8 +178,8 @@ internal static class DesktopUpdateDialog
                 candidate=found;
                 status.Text=(downloadOnly?"COMPACT INSTALLER AVAILABLE":found.Version>current?"NEWER PREVIEW AVAILABLE":found.Version==current?"SAME VERSION":"SELECTED CHANNEL IS OLDER")+
                     "\r\nVersion: "+found.PreviewVersion+"\r\nSource: "+found.Revision+"\r\nRun: "+found.Run+
-                    "\r\nArtifact: "+found.Name+"\r\nZIP SHA-256: "+found.Digest+
-                    "\r\n\r\nNo automatic install. Download original Actions ZIP, or use your existing GitHub CLI login.";
+                     "\r\nArtifact: "+found.Name+"\r\nZIP SHA-256: "+found.Digest+
+                     "\r\n\r\n"+DesktopUpdateCatalog.DownloadHelp(DesktopUpdateCatalog.HasGitHubCli);
             });
         }
         async Task Stage(bool fromCli)
@@ -226,13 +227,25 @@ internal static class DesktopUpdateDialog
             var a=candidate;
             if(a is null||restartManager is null||a.Version<=current||a.Version<new Version(0,5,11))return;
             string? path=null;
-            bool cli=File.Exists(DesktopUpdateCatalog.GitHubCli);
+            bool cli=DesktopUpdateCatalog.HasGitHubCli;
             if(cli)
             {
                 var choice=MessageBox.Show(form,"Download this exact artifact using your existing GitHub CLI login?\r\nYes: download\r\nNo: select original ZIP\r\nCancel: leave unchanged",
                     "Update Manager app",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2);
                 if(choice==DialogResult.Cancel)return;
                 cli=choice==DialogResult.Yes;
+            }
+            if(!cli)
+            {
+                var choice=MessageBox.Show(form,"Use an already downloaded original Actions ZIP?\r\n\r\nYes: select ZIP\r\nNo: open the exact download page\r\nCancel: leave unchanged",
+                    "Update Manager from ZIP",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button1);
+                if(choice==DialogResult.Cancel)return;
+                if(choice==DialogResult.No)
+                {
+                    OpenTarget(DesktopUpdateCatalog.ActionsUrl(a.Run));
+                    status.AppendText("\r\nDownload "+a.Name+" from Artifacts, then click Update & Restart again and select the original ZIP.");
+                    return;
+                }
             }
             if(!cli)
             {
@@ -261,9 +274,18 @@ internal static class DesktopUpdateDialog
             catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
             { status.AppendText("\r\nCould not open target: "+e.Message); }
         }
-        browser.Click+=(_,_)=>{if(candidate is not null)OpenTarget(
-            "https://github.com/"+DesktopUpdateCatalog.Repository+"/actions/runs/"+candidate.Run);};
-        download.Click+=async (_,_)=>await Stage(true);
+        browser.Click+=(_,_)=>{if(candidate is not null)OpenTarget(DesktopUpdateCatalog.ActionsUrl(candidate.Run));};
+        download.Click+=async (_,_)=>{
+            var a=candidate;
+            if(a is null || !DesktopUpdateCatalog.CanDownload(busy,a.Version,current,downloadOnly))return;
+            if(DesktopUpdateCatalog.HasGitHubCli)await Stage(true);
+            else
+            {
+                OpenTarget(DesktopUpdateCatalog.ActionsUrl(a.Run));
+                status.AppendText("\r\nDownload "+a.Name+" from Artifacts. Keep the ZIP unopened, then select "+
+                    (restartManager is not null?"Update & Restart...":"Verify downloaded ZIP...")+".");
+            }
+        };
         verify.Click+=async (_,_)=>await Stage(false);
         open.Click+=(_,_)=>{if(staged is not null && Directory.Exists(staged.Folder))
             OpenTarget(staged.Folder);};
