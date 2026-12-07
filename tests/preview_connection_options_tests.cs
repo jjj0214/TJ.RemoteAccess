@@ -5,15 +5,40 @@ using Xunit;
 public sealed class PreviewConnectionOptionsTests
 {
     [Fact]
-    public void DefaultOptionsPreferSharpTextAndNormalControl()
+    public void DefaultOptionsPreferStableFullFrameAndNormalControl()
     {
         var settings = new LabViewerConnectionOptions().Validate();
-        Assert.Equal(90, settings.JpegQuality);
-        Assert.Equal(12, settings.FramesPerSecond);
-        Assert.Equal(LabDisplayMode.SharpText,settings.DisplayQuality);
+        Assert.Equal(85, settings.JpegQuality);
+        Assert.Equal(15, settings.FramesPerSecond);
+        Assert.Equal(LabDisplaySettings.Stable,settings.Capture);
+        Assert.False(settings.Capture.UsesTiles);
         Assert.False(settings.ViewOnly);
         Assert.False(settings.AutoReconnect);
         Assert.False(settings.FullScreen);
+    }
+
+    [Theory]
+    [InlineData(2,1)]
+    [InlineData(3,1)]
+    [InlineData(1,1)]
+    [InlineData(0,0)]
+    public void LegacyDisplayPreferencesMigrateWithoutChangingOtherSettings(int oldMode,int expectedMode)
+    {
+        var prior = new LabViewerConnectionOptions(ViewOnly:true, FullScreen:true, JpegQuality:77,
+            FramesPerSecond:9, SwapMouseButtons:true, AutoReconnectId:true, DisplayQuality:(LabDisplayMode)oldMode);
+        var loaded = LabViewerConnectionOptions.ParseSaved(System.Text.Json.JsonSerializer.Serialize(prior));
+        Assert.Equal(prior with { DisplayQuality=(LabDisplayMode)expectedMode, DisplayPolicyRevision=1 },loaded);
+    }
+
+    [Fact]
+    public void ExplicitExperimentalSelectionAfterMigrationIsRetained()
+    {
+        var prior = new LabViewerConnectionOptions(DisplayQuality:LabDisplayMode.Lossless,DisplayPolicyRevision:1);
+        Assert.Equal(prior,LabViewerConnectionOptions.ParseSaved(System.Text.Json.JsonSerializer.Serialize(prior)));
+        var legacy = LabViewerConnectionOptions.ParseSaved("{\"DisplayQuality\":2,\"JpegQuality\":90,\"FramesPerSecond\":12}");
+        Assert.Equal(LabDisplayMode.Balanced,legacy.DisplayQuality);
+        Assert.Equal(90,legacy.JpegQuality);
+        Assert.Equal(12,legacy.FramesPerSecond);
     }
 
     [Theory]

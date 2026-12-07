@@ -110,4 +110,118 @@ public sealed class PreviewDisplayImagesTests
         Assert.Equal(expected,actual);
         Assert.Equal((519,301),LabDisplayWire.JpegSize(actual));
     }
+
+    [Theory]
+    [InlineData(1920,1080,144)]
+    [InlineData(1919,1079,192)]
+    public void HighEntropyDesktopAcrossMultipleBatchesAndSkippedCapturesPreservesEveryPixel(int width,int height,int dpi)
+    {
+        using var source=new Bitmap(width,height,PixelFormat.Format24bppRgb);
+        source.SetResolution(dpi,dpi);
+        var data=source.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            var random=new Random(123456);
+            var row=new byte[width*3];
+            for(int y=0;y<height;y++)
+            {
+                random.NextBytes(row);
+                System.Runtime.InteropServices.Marshal.Copy(row,0,IntPtr.Add(data.Scan0,y*data.Stride),row.Length);
+            }
+        }
+        finally { source.UnlockBits(data); }
+        var initial=LabDisplayImages.Snapshot(source,null);
+        var receiver=new LabDisplayWire.Receiver();
+        var packets=LabDisplayWire.Batches(1,initial,null).ToArray();
+        Assert.True(packets.Length>1);
+        LabDisplayWire.Update? update=null;
+        for(int i=0;i<packets.Length;i++)
+        {
+            update=receiver.Accept(packets[i]);
+            if(i<packets.Length-1) Assert.Null(update);
+        }
+        using var decoded=LabDisplayImages.Apply(null,update!);
+        using(var rendered=(Bitmap)decoded.Clone()) AssertRgbEqual(source,rendered);
+
+        // A slow session can skip intermediate captures, but its baseline
+        // remains the last completely transmitted image, not the latest capture.
+        using(var g=Graphics.FromImage(source)) g.FillRectangle(Brushes.Black,256,256,256,256);
+        var skipped=LabDisplayImages.Snapshot(source,initial);
+        using(var g=Graphics.FromImage(source)) g.FillRectangle(Brushes.White,width-100,height-100,100,100);
+        var current=LabDisplayImages.Snapshot(source,skipped);
+        update=null;
+        foreach(var packet in LabDisplayWire.Batches(2,current,initial))
+            update=receiver.Accept(packet);
+        Assert.NotNull(update);
+        Assert.False(update!.Key);
+        using var patched=LabDisplayImages.Apply(decoded,update);
+        using(var rendered=(Bitmap)patched.Clone()) AssertRgbEqual(source,rendered);
+
+        // Explicit refresh must replace every tile even with no new capture.
+        update=null;
+        foreach(var packet in LabDisplayWire.Batches(3,current,null))
+            update=receiver.Accept(packet);
+        Assert.True(update!.Key);
+        using var refreshed=LabDisplayImages.Apply(patched,update);
+        AssertRgbEqual(source,refreshed);
+    }
+
+    [Theory]
+    [InlineData(1920,1080,1280,720)]
+    [InlineData(1280,720,1920,1080)]
+    [InlineData(1600,900,1365,767)]
+    public void ResolutionChangeRetiresOldFrameAndReplacesEveryPixel(int oldW,int oldH,int newW,int newH)
+    {
+        using var oldImage=new Bitmap(oldW,oldH,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(oldImage))g.Clear(Color.Red);
+        using var newImage=new Bitmap(newW,newH,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(newImage))g.Clear(Color.White);
+        var store=new LabSharedFrameStore();
+        long generation=store.DesktopGeneration,oldEpoch=store.CaptureEpoch;
+        var first=LabDisplayImages.Snapshot(oldImage,null);
+        Assert.True(store.TryPublishCapture(generation,oldEpoch,null,first,()=>LabDisplayImages.JpegFromSnapshot(first,85)));
+        var receiver=new LabDisplayWire.Receiver();
+        LabDisplayWire.Update? update=null;
+        foreach(var packet in LabDisplayWire.Batches(1,first,null))update=receiver.Accept(packet);
+        using var oldDecoded=LabDisplayImages.Apply(null,update!);
+        store.ClearLatest();
+        Assert.False(store.TryPublishCapture(generation,oldEpoch,null,first,()=>LabDisplayImages.JpegFromSnapshot(first,85)));
+        Assert.Null(store.Latest);
+        var next=LabDisplayImages.Snapshot(newImage,null);
+        Assert.True(store.TryPublishCapture(generation,store.CaptureEpoch,null,next,()=>LabDisplayImages.JpegFromSnapshot(next,85)));
+        update=null;
+        foreach(var packet in LabDisplayWire.Batches(2,next,first))update=receiver.Accept(packet);
+        Assert.True(update!.Key);
+        using var replaced=LabDisplayImages.Apply(oldDecoded,update);
+        AssertRgbEqual(newImage,replaced);
+        Assert.Equal((newW,newH),LabDisplayWire.JpegSize(store.Latest!.Jpeg));
+        using var jpegStream=new MemoryStream(store.Latest.Jpeg);
+        using var jpeg=Image.FromStream(jpegStream);
+        Assert.Equal(new Size(newW,newH),jpeg.Size);
+    }
+
+
+    private static void AssertRgbEqual(Bitmap expected,Bitmap actual)
+    {
+        Assert.Equal(expected.Size,actual.Size);
+        var bounds=new Rectangle(0,0,expected.Width,expected.Height);
+        var a=expected.LockBits(bounds,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            var b=actual.LockBits(bounds,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+            try
+            {
+                var ar=new byte[expected.Width*3];
+                var br=new byte[expected.Width*3];
+                for(int y=0;y<expected.Height;y++)
+                {
+                    System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(a.Scan0,y*a.Stride),ar,0,ar.Length);
+                    System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(b.Scan0,y*b.Stride),br,0,br.Length);
+                    Assert.True(ar.AsSpan().SequenceEqual(br),"RGB mismatch on row "+y);
+                }
+            }
+            finally { actual.UnlockBits(b); }
+        }
+        finally { expected.UnlockBits(a); }
+    }
 }

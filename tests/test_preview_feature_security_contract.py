@@ -63,8 +63,10 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('requestedViewOnly', server)
         self.assertIn('LabWire.ParseWheel', server)
         self.assertIn('LabWire.ParseCaptureSettings', server)
-        self.assertIn('JpegQuality = 90', opts)
-        self.assertIn('FramesPerSecond = 12', opts)
+        self.assertIn('JpegQuality = 85', opts)
+        self.assertIn('FramesPerSecond = 15', opts)
+        self.assertIn('DisplayQuality = LabDisplayMode.Balanced', opts)
+        self.assertIn('frames.Configure(LabDisplaySettings.Stable)', server)
         self.assertIn('Certificate', opts)
         self.assertNotIn('ClientCertificateThumbprint { get;', opts)
 

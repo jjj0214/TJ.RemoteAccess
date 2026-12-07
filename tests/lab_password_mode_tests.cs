@@ -102,6 +102,25 @@ public sealed class LabPasswordModeTests : IDisposable
         Assert.Throws<InvalidDataException>(()=>LabPasswordAccess.CreateIdPolicy(ip).Current());
     }
 
+    [Fact]
+    public void SamePasswordOnBothRoutesUsesSeparateSaltAndKeepsIndependentPrivileges()
+    {
+        var ip=Store;
+        var id=LabPasswordAccess.CreateIdPolicy(ip);
+        id.Configure(Secret,true);
+        ip.Configure(Secret,false);
+        Assert.True(id.TryAuthenticate(Secret,out var idPolicy));
+        Assert.True(ip.TryAuthenticate(Secret,out var ipPolicy));
+        Assert.True(idPolicy.CanControl);
+        Assert.False(ipPolicy.CanControl);
+        Assert.NotEqual(idPolicy.SaltBase64,ipPolicy.SaltBase64);
+        Assert.NotEqual(idPolicy.VerifierBase64,ipPolicy.VerifierBase64);
+        id.Disable();
+        Assert.False(id.Verify(Secret));
+        Assert.True(ip.Verify(Secret));
+    }
+
+
     [Theory]
     [InlineData("")]
     [InlineData("tiny")]

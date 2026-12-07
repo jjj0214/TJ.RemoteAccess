@@ -9,8 +9,8 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabViewerConnectionOptions(
     bool ViewOnly = false, bool FullScreen = false, bool AutoReconnect = false,
-    int JpegQuality = 90, int FramesPerSecond = 12, bool SwapMouseButtons = false, bool AutoReconnectId = false,
-    LabDisplayMode DisplayQuality = LabDisplayMode.SharpText)
+    int JpegQuality = 85, int FramesPerSecond = 15, bool SwapMouseButtons = false, bool AutoReconnectId = false,
+    LabDisplayMode DisplayQuality = LabDisplayMode.Balanced, int DisplayPolicyRevision = 0)
 {
     internal static string SettingsFile =>
         Path.Combine(LabCertificates.ConfigDirectory, "viewer-connection-options.json");
@@ -43,12 +43,21 @@ internal sealed record LabViewerConnectionOptions(
         if (!File.Exists(SettingsFile)) return new();
         try
         {
-            return (JsonSerializer.Deserialize<LabViewerConnectionOptions>(
-                File.ReadAllText(SettingsFile)) ?? new()).Validate();
+            return ParseSaved(File.ReadAllText(SettingsFile));
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or
             IOException or UnauthorizedAccessException or OverflowException)
         { return new(); }
+    }
+
+    // Earlier releases selected experimental PNG tiles by default. Migrate only
+    // old display preferences; a later explicit selection is retained on Save.
+    internal static LabViewerConnectionOptions ParseSaved(string json)
+    {
+        var saved = (JsonSerializer.Deserialize<LabViewerConnectionOptions>(json) ?? new()).Validate();
+        if (saved.DisplayPolicyRevision != 0) return saved;
+        return saved with { DisplayQuality = saved.Capture.UsesTiles ? LabDisplayMode.Balanced : saved.DisplayQuality,
+                            DisplayPolicyRevision = 1 };
     }
 
     internal void Save()
@@ -56,7 +65,7 @@ internal sealed record LabViewerConnectionOptions(
         Validate();
         Directory.CreateDirectory(LabCertificates.ConfigDirectory);
         string staging = SettingsFile + ".tmp";
-        File.WriteAllText(staging, JsonSerializer.Serialize(this,
+        File.WriteAllText(staging, JsonSerializer.Serialize(this with { DisplayPolicyRevision = 1 },
             new JsonSerializerOptions { WriteIndented = true }));
         File.Move(staging, SettingsFile, overwrite: true);
     }
@@ -104,8 +113,8 @@ internal static class LabViewerConnectionOptionsDialog
             DecimalPlaces = 0, Width = 80
         };
         var mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width=330 };
-        mode.Items.AddRange(new object[] { "Performance - reduced JPEG (20 FPS)", "Balanced - native JPEG (15 FPS)",
-            "Sharp Text - native lossless tiles (12 FPS)", "Lossless - native lossless tiles (6 FPS)" });
+        mode.Items.AddRange(new object[] { "Performance - reduced JPEG (20 FPS)", "Balanced - native JPEG (recommended)",
+            "Sharp Text - PNG tiles (experimental)", "Lossless - PNG tiles (experimental)" });
         mode.SelectedIndex=(int)current.DisplayQuality;
 #if !TJRA_STANDALONE_PREVIEW
         mode.Enabled=false;
@@ -127,7 +136,7 @@ internal static class LabViewerConnectionOptionsDialog
         AddRow(7, "Mouse", swapMouse);
         var message = new Label {
             Dock = DockStyle.Fill,
-            Text = "Sharp Text and Lossless use native-size PNG tiles with a compatible Server (bounded to 9 MP). " +
+            Text = "Balanced is recommended for stable full-frame display. PNG tile presets are experimental; switch to Balanced if grid artifacts appear. " +
                    "JPEG is the fallback for older peers. Capture settings are shared and applied only by the Controller. View-only requires reconnect. " +
                    "ID retry reauthenticates with approval or an explicitly saved password. No retry after authentication denial. " +
                    "Passwords are not stored in Connection Options. " +

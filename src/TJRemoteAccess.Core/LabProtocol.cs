@@ -24,6 +24,7 @@ internal enum LabDisplayMode : byte { Performance = 0, Balanced = 1, SharpText =
 internal sealed record LabDisplaySettings(LabDisplayMode Mode, byte Quality, byte Fps)
 {
     internal static LabDisplaySettings Legacy => new(LabDisplayMode.Performance,65,6);
+    internal static LabDisplaySettings Stable => new(LabDisplayMode.Balanced,85,15);
     internal static LabDisplaySettings Sharp => new(LabDisplayMode.SharpText,90,12);
     internal bool UsesTiles => Mode is LabDisplayMode.SharpText or LabDisplayMode.Lossless;
     internal byte[] Encode()
@@ -66,6 +67,22 @@ internal sealed class LabSessionHealth
     }
     private string? ended;
     private int uiPending;
+    private long displayBytes, decodedFrames, presentedFrames, coalescedFrames, decodeMicroseconds;
+    internal void DisplayPacket(int bytes) => Interlocked.Add(ref displayBytes,bytes);
+    internal void DisplayDecoded(long microseconds)
+    {
+        Interlocked.Add(ref decodeMicroseconds,Math.Max(0,microseconds));
+        Interlocked.Increment(ref decodedFrames);
+    }
+    internal void DisplayPresented() => Interlocked.Increment(ref presentedFrames);
+    internal void DisplayCoalesced() => Interlocked.Increment(ref coalescedFrames);
+    internal string DescribeDisplay()
+    {
+        long decoded=Interlocked.Read(ref decodedFrames), presented=Interlocked.Read(ref presentedFrames);
+        double seconds=Math.Max(0.001,(clock()-started)/1000.0);
+        double decodeMs=decoded==0?0:Interlocked.Read(ref decodeMicroseconds)/1000.0/decoded;
+        return FormattableString.Invariant($"Display: {decoded} decoded, {presented} presented, {Interlocked.Read(ref coalescedFrames)} UI replacements; {presented/seconds:F1} presented updates/s (includes idle), mean decode {decodeMs:F1} ms, {Interlocked.Read(ref displayBytes)/1048576.0:F2} MiB image payload");
+    }
     internal long RttMs => Interlocked.Read(ref rtt);
     internal bool TryQueueUi() => Interlocked.CompareExchange(ref uiPending,1,0)==0;
     internal void UiDone() => Interlocked.Exchange(ref uiPending,0);

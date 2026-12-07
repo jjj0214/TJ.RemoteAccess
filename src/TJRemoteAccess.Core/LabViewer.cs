@@ -163,6 +163,7 @@ internal sealed class LabViewerForm : Form
 #else
         Text = "TJ.RemoteAccess Lab Viewer - TEST ONLY";
 #endif
+        DoubleBuffered = true;
         DesktopUi.FormStyle(this);
         DesktopUi.FitWorkArea(this);
         MinimumSize = new Size(720, 440);
@@ -281,7 +282,8 @@ internal sealed class LabViewerForm : Form
                     // Preserve remote image area. Overflow scrolls only the
                     // toolbar and all actions remain available in menus.
                     int cap=Math.Max(toolbar.Font.Height*3,
-                        layout.ClientSize.Height-statusHeight-DesktopUi.Px(this,180)-(MainMenuStrip?.Height??28));
+                        Math.Min(layout.ClientSize.Height*35/100,
+                            layout.ClientSize.Height-statusHeight-DesktopUi.Px(this,180)-(MainMenuStrip?.Height??28)));
                     toolbarHeight = Math.Min(desired, cap);
                 }
                 if (layout.RowStyles[1].Height != toolbarHeight)
@@ -408,6 +410,7 @@ internal sealed class LabViewerForm : Form
             LabIdDialogs.CopyText(this, "TJ.RemoteAccess Viewer v" + LabWire.RunningVersion +
                 " diagnostics (review before sharing)" + Environment.NewLine + _status.Text +
                 Environment.NewLine + (_health?.Describe() ?? "") + Environment.NewLine +
+                (_health?.DescribeDisplay() ?? "") + Environment.NewLine +
                 _lastSessionDiagnostics + Environment.NewLine + _idDiagnostics));
 #endif
         session.DropDownItems.Add("&Refresh screen", null, async (_, _) => await RequestScreenRefreshAsync());
@@ -445,6 +448,10 @@ internal sealed class LabViewerForm : Form
         view.DropDownItems.Add(toolbarItem);
         view.DropDownItems.Add("&Fit to window", null, (_, _) => _displayMode.SelectedIndex = 0);
         view.DropDownItems.Add("&Actual size (100%)", null, (_, _) => _displayMode.SelectedIndex = 7);
+#if TJRA_STANDALONE_PREVIEW
+        view.DropDownItems.Add("Use Balanced display (recommended)",null,async (_,_)=>
+            await ApplyConnectionOptionsAsync(_options with { DisplayQuality=LabDisplayMode.Balanced,JpegQuality=85,FramesPerSecond=15 }));
+#endif
         view.DropDownItems.Add("&Full screen", null, (_, _) => SetFullScreen(!_fullScreen));
         view.DropDownItems.Add("&Pause / Resume", null, async (_, _) => { if(_connected)await ToggleDisplayPauseAsync(); });
         view.DropDownItems.Add("Save snapshot...",null,(_,_)=>{if(_connected)SaveSnapshot();});
@@ -658,11 +665,12 @@ internal sealed class LabViewerForm : Form
             "Access: " + profile.AuthMode + " / " + _role,
             "TLS: " + _tls.SslProtocol,
             "Server SHA-256 pin: " + profile.ServerSha256,
-            "Desktop: " + _desktopWidth + " x " + _desktopHeight,
+            "Desktop at connect: " + _desktopWidth + " x " + _desktopHeight,
             "Received image: " + (_picture.Image is { } frame ? frame.Width + " x " + frame.Height : "not available"),
             "Received encoding: " + _receivedCodec,
             "Requested display preset: " + _options.DisplayQuality,
-            "Frames rendered: " + _frameCount,
+            "Frames presented: " + _frameCount,
+            _health?.DescribeDisplay() ?? "Display metrics unavailable",
             "Session started (UTC): " + _connectedAt.ToString("u"),
             "Preferred JPEG quality: " + _options.JpegQuality,
             "Preferred FPS: " + _options.FramesPerSecond,
@@ -715,6 +723,11 @@ internal sealed class LabViewerForm : Form
     {
         var next = LabViewerConnectionOptionsDialog.Prompt(this, _options);
         if (next is null) return;
+        await ApplyConnectionOptionsAsync(next);
+    }
+
+    private async Task ApplyConnectionOptionsAsync(LabViewerConnectionOptions next)
+    {
         var previous = _options;
         try { next.Save(); _options = next; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
@@ -989,7 +1002,7 @@ private LabViewerProfile? SelectedProfile =>
         _detailsButton.Visible=_connected;
         _sessionIdentity.Text=_connected ? "Server: "+(_activeProfile?.Name??"") : "";
         _sessionRole.Text=_connected ? (_displayPaused?"Display paused":CanControl?"Controller":"View only") : "";
-        _sessionRoute.Text=_connected?_connectionRoute+" | "+_desktopWidth+" x "+_desktopHeight:"";
+        _sessionRoute.Text=_connected?_connectionRoute+(_picture.Image is { } frame ? " | "+frame.Width+" x "+frame.Height+" "+_receivedCodec : " | Waiting for frame"):"";
         if(!_connected)
         {
             _linkHealth.Text=_connecting?"Connecting...":_reconnectTimer.Enabled?"Reconnect scheduled":"Disconnected";
@@ -1307,7 +1320,7 @@ private LabViewerProfile? SelectedProfile =>
                     // negotiating a new interactive connection or sending passwords.
                     var verified = MessageBox.Show(this,
                         "First connection using short ID " + LabShortId.Display(request.ShortId) +
-                        ".\n\nVerify this SHA-256 fingerprint against Server ID > Copy SHA-256 on the remote PC:\n\n" +
+                        ".\n\nVerify this SHA-256 fingerprint against ID connection settings > Advanced > Copy SHA-256 on the remote PC:\n\n" +
                         endpoint.Pin + "\n\nDirectory: " + request.Directory +
                         "\n\nDo not continue unless the identity matches. Trust this Server?",
                         "Verify new short Server ID", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
@@ -1975,7 +1988,7 @@ private LabViewerProfile? SelectedProfile =>
             lock (renderGate)
             {
                 if (retired || IsDisposed) { bitmap.Dispose(); return; }
-                pendingBitmap?.Dispose();
+                if (pendingBitmap is not null) { pendingBitmap.Dispose(); health.DisplayCoalesced(); }
                 pendingBitmap = bitmap;
                 pendingCodec = codec;
                 if (renderPosted) return;
@@ -1999,9 +2012,16 @@ private LabViewerProfile? SelectedProfile =>
                     bool changed=oldImage is null || oldImage.Size!=next.Size || _receivedCodec!=encoding;
                     _picture.Image=next;
                     _receivedCodec=encoding;
-                    if (changed) ApplyDisplayScale();
+                    if (changed)
+                    {
+                        // Refit against the received image, not the connect-time metadata.
+                        ApplyDisplayScale();
+                        _picture.Invalidate();
+                        _sessionRoute.Text=_connectionRoute+" | "+next.Width+" x "+next.Height+" "+encoding;
+                    }
                     oldImage?.Dispose();
                     _frameCount++;
+                    health.DisplayPresented();
                     if (changed || _frameCount%30==0)
                     {
                         _status.Text=$"Connected ({_role}) | {next.Width}x{next.Height} {encoding} | {_connectionRoute} | {health.State}";
@@ -2050,26 +2070,34 @@ private LabViewerProfile? SelectedProfile =>
                 {
                     if (!LabWire.HasDisplay(stream.NegotiatedApplicationProtocol))
                         throw new InvalidDataException("Display tiles not negotiated.");
+                    health.DisplayPacket(packet.Payload.Length);
                     var update = receiver.Accept(packet.Payload);
                     if (update is null) continue;
+                    long decodeStarted=System.Diagnostics.Stopwatch.GetTimestamp();
                     Bitmap decoded = LabDisplayImages.Apply(tileBaseline,update);
                     tileBaseline?.Dispose(); tileBaseline=decoded;
                     // Paused displays still consume all deltas. Resume asks
                     // for a fresh keyframe even if the screen is static.
-                    if (!_displayPaused) QueueFrame((Bitmap)decoded.Clone(),"PNG lossless");
+                    Bitmap? ready = _displayPaused ? null : (Bitmap)decoded.Clone();
+                    health.DisplayDecoded((long)(System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds*1000));
+                    if (ready is not null) QueueFrame(ready,"PNG lossless");
                     continue;
                 }
                 if (packet.Type != LabMessage.JpegFrame)
                     throw new InvalidDataException("Unexpected server packet.");
                 receiver.Reset();
                 tileBaseline?.Dispose(); tileBaseline=null;
+                health.DisplayPacket(packet.Payload.Length);
                 if (_displayPaused) continue;
+                long jpegStarted=System.Diagnostics.Stopwatch.GetTimestamp();
                 var size=LabDisplayWire.JpegSize(packet.Payload);
                 using var memory = new MemoryStream(packet.Payload, writable: false);
                 using var image = Image.FromStream(memory);
                 if (image.Width!=size.Width || image.Height!=size.Height)
                     throw new InvalidDataException("Remote JPEG dimensions exceed lab limits.");
-                QueueFrame(new Bitmap(image),"JPEG");
+                var jpegBitmap=new Bitmap(image);
+                health.DisplayDecoded((long)(System.Diagnostics.Stopwatch.GetElapsedTime(jpegStarted).TotalMilliseconds*1000));
+                QueueFrame(jpegBitmap,"JPEG");
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException
@@ -2327,7 +2355,7 @@ private LabViewerProfile? SelectedProfile =>
         {
             endedHealth.EndOnce(_manualDisconnect ? "Local disconnect" : "Session closed");
             _lastSessionDiagnostics = "Disconnected: " + endedHealth.Ended + Environment.NewLine +
-                "Route=" + _connectionRoute + "; " + endedHealth.Describe();
+                "Route=" + _connectionRoute + "; " + endedHealth.Describe() + Environment.NewLine + endedHealth.DescribeDisplay();
 #if TJRA_STANDALONE_PREVIEW
             if (endedTransport is LabP2pPipe pipe)
             {
@@ -2383,7 +2411,8 @@ internal sealed class RemoteCanvas : PictureBox
 {
     internal RemoteCanvas()
     {
-        SetStyle(ControlStyles.Selectable, true);
+        SetStyle(ControlStyles.Selectable | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         TabStop = true;
     }
     internal Rectangle DisplayedImageBounds()

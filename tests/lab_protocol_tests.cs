@@ -7,6 +7,25 @@ using Xunit;
 
 public sealed class LabProtocolTests
 {
+    [Fact]
+    public void DisplayMetricsSeparatesDecodePresentationCoalescingAndIdle()
+    {
+        long now=1000;
+        var session=new LabSessionHealth(true,()=>now);
+        session.DisplayPacket(1048576);
+        session.DisplayDecoded(2000);
+        session.DisplayDecoded(6000);
+        session.DisplayCoalesced();
+        session.DisplayPresented();
+        now=3000;
+        string report=session.DescribeDisplay();
+        Assert.Contains("2 decoded, 1 presented, 1 UI replacements",report);
+        Assert.Contains("0.5 presented updates/s (includes idle)",report);
+        Assert.Contains("mean decode 4.0 ms",report);
+        Assert.Contains("1.00 MiB image payload",report);
+    }
+
+
     [Theory]
     [InlineData(1)]
     [InlineData(0)]

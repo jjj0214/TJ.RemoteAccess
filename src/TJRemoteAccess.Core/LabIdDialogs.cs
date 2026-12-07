@@ -92,13 +92,12 @@ internal static class LabIdDialogs
         picture.Image=null;
     }
 
-    internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate,
-        Func<string> idPasswordStatus, Action<IWin32Window> configureIdPassword)
+    internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate)
     {
         string pin = LabCertificates.Hash(certificate);
         var existing = LoadServer();
-        using var dialog = NewDialog("Server ID access (direct TLS)");
-        dialog.Height = 690;
+        using var dialog = NewDialog("Server ID access - connection settings");
+        dialog.Height = 540;
         DesktopUi.FormStyle(dialog);DesktopUi.FitWorkArea(dialog);
         var enabled = new CheckBox { Text = "HTTPS directory",
             Checked = existing.Enabled, AutoSize = true };
@@ -132,41 +131,39 @@ internal static class LabIdDialogs
             PlaceholderText = "Optional reachable LAN/public IP" };
         var routedNetworks = new TextBox { Text = existing.RoutedNetworks, Dock = DockStyle.Fill,
             PlaceholderText = "Optional: 192.168.110.0/24 or exact viewer IP/32" };
-        var passwordPanel = DesktopUi.Actions();
-        var passwordStatus = new Label { AutoSize = true, Padding = new Padding(0,7,12,0) };
-        var setPassword = new Button { Text = "Set / change ID password...", AutoSize = true };
-        void RefreshPasswordStatus()
-        {
-            passwordStatus.Text = idPasswordStatus();
-        }
-        RefreshPasswordStatus();
-        passwordPanel.Controls.Add(passwordStatus);
-        passwordPanel.Controls.Add(setPassword);
-        setPassword.Click += (_,_) => {
-            try { configureIdPassword(dialog); RefreshPasswordStatus(); }
-            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
-            { MessageBox.Show(dialog,ex.Message,"ID password settings",MessageBoxButtons.OK,MessageBoxIcon.Warning); }
-        };
+        var advanced = new CheckBox { Text = "Show advanced network / identity settings", AutoSize = true };
         var table = NewTable(8);
-        Row(table, "Full Server identity", idBar, 0);
-        Row(table, "ID password", passwordPanel, 1);
-        Row(table, "Connection routes", modes, 2);
-        Row(table, "HTTPS directory", directory, 3);
-        Row(table, "Advertised IP", address, 4);
-        Row(table, "Approved STUN", stun, 5);
-        Row(table, "Local ID access", lanInteractive, 6);
+        Row(table, "Connection routes", modes, 0);
+        Row(table, "Local ID access", lanInteractive, 1);
+        Row(table, "Advanced", advanced, 2);
+        Row(table, "Full Server identity", idBar, 3);
+        Row(table, "HTTPS directory", directory, 4);
+        Row(table, "Advertised IP", address, 5);
+        Row(table, "Approved STUN", stun, 6);
         Row(table, "Allowed routed CIDRs", routedNetworks, 7);
-        AddNote(table, "LAN approval access is opt-in: requires LAN discovery, Directory, same-subnet discovery ticket and TLS. " +
-            "TCP uses the Server port + 2; UDP discovery uses 15546. Routed access is optional: enter only approved private source CIDRs. " +
-            "Advertised IP may be set to the exact private Server IPv4 for automatic ID routing; this publishes that address to the Directory. " +
-            "No firewall changes are automatic. " +
-            "External P2P needs an HTTPS directory and an approved STUN server. " +
-            "ID password set: current Viewers can authenticate with password or local approval. Not set: local approval required. " +
-            "ID password changes are saved separately and may restart the active Server. Direct-IP password TLS is independent. " +
-            "Screen and files travel directly; TURN and relay are prohibited. Some NAT/firewall combinations cannot connect. " +
-            "No firewall rules or router mappings are changed. Copy SHA-256 for directory enrollment. " +
-            "Stop/start Server after saving.");
-        var enroll = new Button { Text = "Enroll server...", AutoSize = true };
+        AddNote(table, "Server ID is registered automatically on Start Server with a compatible Directory. " +
+            "Use the main Server window to copy the ID and set passwords. " +
+            "LAN ID access is optional and requires verified TLS. Screen and files travel directly; no relay. " +
+            "Advanced: change only approved Directory/STUN endpoints and private routed CIDRs. " +
+            "No automatic firewall changes. Stop/start Server after saving changed settings.");
+        var enroll = new Button { Text = "Manual enrollment...", AutoSize = true };
+        void UpdateAdvanced()
+        {
+            table.SuspendLayout();
+            try
+            {
+                foreach (Control control in table.Controls)
+                {
+                    int row = table.GetRow(control);
+                    if (row >= 3 && row <= 7) control.Visible = advanced.Checked;
+                }
+                // Keep the explicit manual path for custom or older directories,
+                // but remove it from the automatic-registration workflow.
+                enroll.Visible = advanced.Checked;
+            }
+            finally { table.ResumeLayout(true); }
+        }
+        advanced.CheckedChanged += (_,_) => UpdateAdvanced();
         bool enrolling = false;
         dialog.FormClosing += (_, e) => { if (enrolling) e.Cancel = true; };
         enroll.Click += async (_, _) =>
@@ -201,7 +198,7 @@ internal static class LabIdDialogs
             finally
             {
                 enrolling = false;
-                if (!dialog.IsDisposed) { table.Enabled = true; enroll.Text = "Enroll server..."; }
+                if (!dialog.IsDisposed) { table.Enabled = true; enroll.Text = "Manual enrollment..."; }
             }
         };
         var check = new Button { Text = "Check connection", AutoSize = true };
@@ -249,6 +246,7 @@ internal static class LabIdDialogs
                 "Server connection check", MessageBoxButtons.OK, MessageBoxIcon.Information);
         };
         AddButtons(dialog, table, "Save", enroll, check);
+        UpdateAdvanced();
         if (dialog.ShowDialog(owner) != DialogResult.OK) return;
         var url = directory.Text.Trim();
         var host = address.Text.Trim();
@@ -278,7 +276,10 @@ internal static class LabIdDialogs
             "Local approval or the configured password is still required. The existing paired and password listeners are unchanged.",
             "Enable local ID approval access", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
             MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        if ((enabled.Checked || lan.Checked) && MessageBox.Show(owner,
+        bool routesChanged = enabled.Checked != existing.Enabled || lan.Checked != existing.LanEnabled ||
+            p2p.Checked != existing.P2pEnabled || url != existing.DirectoryUrl ||
+            host != existing.AdvertisedAddress || stun.Text.Trim() != existing.StunServer;
+        if (routesChanged && (enabled.Checked || lan.Checked) && MessageBox.Show(owner,
             "Enable the selected ID discovery modes? They disclose public identity and endpoint metadata " +
             "to the approved network/directory. ID authentication requires the configured ID password or explicit local approval. TLS remains mandatory.",
             "Enable ID discovery", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,

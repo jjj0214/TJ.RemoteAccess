@@ -115,6 +115,8 @@ internal sealed partial class LabServerForm
     private async Task RunRfbLeaseAsync(RfbLease lease)
     {
         var token=lease.Stop.Token;
+        // Standard RFB 3.x here has a fixed ServerInit size. Reconnect on a topology change.
+        var admittedDesktop=CurrentDesktop;
         using var cancelListener=token.Register(()=>{try{lease.Listener.Stop();}catch(SocketException){}});
         async Task ObserveDesktop()
         {
@@ -124,7 +126,7 @@ internal sealed partial class LabServerForm
                 while(!token.IsCancellationRequested)
                 {
                     await Task.WhenAny(invalidated,Task.Delay(1000,token)).ConfigureAwait(false);
-                    if(invalidated.IsCompleted||!lease.Frames.Settings.UsesTiles||
+                    if(invalidated.IsCompleted||CurrentDesktop!=admittedDesktop||!lease.Frames.Settings.UsesTiles||
                        !LabLanDiscovery.GetSubnets(lease.Subnet.Local).Any(x=>x.Contains(lease.Peer)))
                     { if(!token.IsCancellationRequested)lease.Stop.Cancel();break; }
                 }
@@ -159,7 +161,7 @@ internal sealed partial class LabServerForm
                     lock(_guard)
                     {
                         if(!_running||!ReferenceEquals(_runningFrames,lease.Frames)||
-                           !_sessions.Contains(session)||!lease.Frames.Settings.UsesTiles||
+                           !_sessions.Contains(session)||CurrentDesktop!=admittedDesktop||!lease.Frames.Settings.UsesTiles||
                            !IsDesktopAvailable(lease.Frames,lease.Generation))
                             throw new AuthenticationException("VNC session is no longer authorized.");
                     }
@@ -201,7 +203,8 @@ internal sealed partial class LabServerForm
                                 EnsureAuthorized();
                                 if(_controller!=session)return;
                                 byte native=(byte)((buttons&1)|((buttons&2)<<1)|((buttons&4)>>1));
-                                LabNativeInput.ApplyPointer(_desktop,x,y,native,ref _pressedMouse);
+                                if(lease.Frames.Latest is null || _capturedDesktop!=admittedDesktop)return;
+                                LabNativeInput.ApplyPointer(admittedDesktop,x,y,native,ref _pressedMouse);
                                 byte wheel=(byte)(buttons&24);
                                 if((wheel&8)!=0&&(previousWheel&8)==0)LabNativeInput.ApplyWheel(120);
                                 if((wheel&16)!=0&&(previousWheel&16)==0)LabNativeInput.ApplyWheel(-120);

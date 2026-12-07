@@ -521,7 +521,7 @@ internal sealed class LabIdDirectoryClient : IDisposable
                 InvalidDataException or CryptographicException or OperationCanceledException or ArgumentException)
             {
                 Report(ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden }
-                    ? "ID registration denied: Server not enrolled. Open Server ID and use Enroll server."
+                    ? "ID registration denied: check Directory auto-enrollment. For legacy Directory use ID connection settings > Advanced > Manual enrollment."
                     : "ID directory unavailable; direct IP remains available. " + ex.GetType().Name);
             }
             try { await Task.Delay(TimeSpan.FromSeconds(LabIdDirectory.HeartbeatSeconds), stop)

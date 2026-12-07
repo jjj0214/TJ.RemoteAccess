@@ -118,13 +118,15 @@ internal sealed partial class LabServerForm : Form
     private readonly LabPasswordAttemptLimiter _passwordLimiter = new();
     private readonly LabAuditWriter _audit = new();
     private readonly RichTextBox _events = new() { ReadOnly = true, Dock = DockStyle.Fill };
+    private readonly System.Windows.Forms.Timer _logFlushTimer = new() { Interval = 120 };
+    private readonly System.Text.StringBuilder _pendingLog = new();
     private readonly Label _runningBadge=DesktopUi.Heading("Stopped",true);
     private readonly Label _viewersBadge=DesktopUi.Heading("Viewers 0 / 3");
     private readonly Label _controllerBadge=DesktopUi.Heading("Controller: none");
     private readonly Label _listenBadge=DesktopUi.Heading("");
     private readonly CheckBox _followLog=new(){Text="Follow latest",Checked=true,AutoSize=true};
 #if TJRA_STANDALONE_PREVIEW
-    private readonly TextBox _serverIdField=new(){ReadOnly=true,Width=330};
+    private readonly TextBox _serverIdField=new(){ReadOnly=true,Width=390,Font=new Font("Segoe UI",14f,FontStyle.Bold)};
     private readonly Label _serverIdCaption=DesktopUi.Heading("Server ID");
     private readonly Button _qrServerId=new(){Text="QR",AutoSize=true,Enabled=false};
     private readonly Label _authBadge=DesktopUi.Heading("ID password: not checked");
@@ -137,7 +139,7 @@ internal sealed partial class LabServerForm : Form
     private readonly Button _stopButton = new() { Text = "Stop", Enabled = false };
     private readonly Button _clientsButton = new() { Text = "Access & transfers", AutoSize = true };
 #if TJRA_STANDALONE_PREVIEW
-    private readonly Button _idAccessButton = new() { Text = "Server ID...", AutoSize = true };
+    private readonly Button _idAccessButton = new() { Text = "ID connection settings...", AutoSize = true };
     private readonly Button _copyServerId = new() { Text = "Copy ID", AutoSize = true };
     private readonly Button _copyDiagnostics = new() { Text = "Copy diagnostics", AutoSize = true };
     private readonly Button _passwordButton = new() { Text = "IP password...", AutoSize = true };
@@ -164,7 +166,10 @@ internal sealed partial class LabServerForm : Form
     private TcpListener? _listener;
     private TcpListener? _passwordListener;
     private CancellationTokenSource? _shutdown;
-    private readonly Rectangle _desktop;
+    // Read the current virtual desktop rather than caching startup geometry.
+    private static Rectangle CurrentDesktop => SystemInformation.VirtualScreen;
+    // Protected by _guard; only published capture geometry can accept pointer input.
+    private Rectangle _capturedDesktop;
 
     internal LabServerForm(LabServerSettings settings, IPAddress address,
                            X509Certificate2 serverCert,
@@ -178,7 +183,7 @@ internal sealed partial class LabServerForm : Form
         _serverCert = serverCert;
         _clientRoster = new LabServerClientRoster(legacyPin: settings.AllowedClientSha256);
         _clientRoster.Load();
-        _desktop = SystemInformation.VirtualScreen;
+        DoubleBuffered = true;
 #if TJRA_STANDALONE_PREVIEW
         Text = "TJ.RemoteAccess Server v" + LabWire.RunningVersion + "-preview (interactive desktop only)";
 #else
@@ -195,6 +200,7 @@ internal sealed partial class LabServerForm : Form
         state.BackColor=DesktopUi.Panel;
         state.Controls.AddRange(new Control[]{_runningBadge,_viewersBadge,_controllerBadge,_listenBadge});
         var identity=DesktopUi.Actions();
+        identity.BackColor=DesktopUi.Panel;
 #if TJRA_STANDALONE_PREVIEW
         RefreshCachedShortId();
         _serverIdField.AccessibleName="Server ID";
@@ -202,7 +208,7 @@ internal sealed partial class LabServerForm : Form
         identity.Controls.Add(_serverIdField);
         identity.Controls.Add(_copyServerId);
         identity.Controls.Add(_qrServerId);
-        identity.Controls.Add(_authBadge);
+        // Access status sits with the settings buttons, separate from the copyable ID.
 #endif
         var settingsRow=DesktopUi.Actions();
         settingsRow.Controls.Add(DesktopUi.Heading("Access settings"));
@@ -215,6 +221,7 @@ internal sealed partial class LabServerForm : Form
         settingsRow.Controls.Add(_idAccessButton);
         settingsRow.Controls.Add(_idPasswordButton);
         settingsRow.Controls.Add(_passwordButton);
+        settingsRow.Controls.Add(_authBadge);
         settingsRow.Controls.Add(_rfbButton);
         _rfbButton.Click += (_,_) => ToggleRfb();
         settingsRow.Controls.Add(TJ.RemoteAccess.Updates.DesktopUpdateDialog.CreateButton(this,TJ.RemoteAccess.Updates.DesktopUpdateKind.Product));
@@ -223,9 +230,12 @@ internal sealed partial class LabServerForm : Form
             catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
             {MessageBox.Show(this,e.Message,"ID password",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
         };
-        _copyDiagnostics.Click += (_, _) => LabIdDialogs.CopyText(this,
-            "TJ.RemoteAccess Server v" + LabWire.RunningVersion + " diagnostics (review before sharing)" + Environment.NewLine +
-            _summary.Text + Environment.NewLine + _events.Text);
+        _copyDiagnostics.Click += (_, _) => {
+            FlushLogUi(); UpdateSummary();
+            LabIdDialogs.CopyText(this,
+                "TJ.RemoteAccess Server v" + LabWire.RunningVersion + " diagnostics (review before sharing)" + Environment.NewLine +
+                _summary.Text + Environment.NewLine + _events.Text);
+        };
         // IP password remains independent from ID admission.
         _copyServerId.Click += (_, _) =>
             LabIdDialogs.CopyText(this, _serverIdField.Text);
@@ -233,7 +243,7 @@ internal sealed partial class LabServerForm : Form
         _passwordButton.Click += (_, _) => ShowPasswordAccess();
         _idAccessButton.Click += (_, _) => {
             try {
-                LabIdDialogs.ConfigureServer(this, _serverCert, IdPasswordStatus, ShowIdPasswordAccess);
+                LabIdDialogs.ConfigureServer(this, _serverCert);
                 RefreshAuthenticationBadge();
                 if (!_running) RefreshCachedShortId();
                 Log("ID access settings checked. Stop/start Server to apply changes.");
@@ -310,6 +320,8 @@ internal sealed partial class LabServerForm : Form
 #endif
         SystemEvents.SessionSwitch += OnWindowsSessionSwitch;
         FormClosed += (_, _) => SystemEvents.SessionSwitch -= OnWindowsSessionSwitch;
+        _logFlushTimer.Tick += (_, _) => FlushLogUi();
+        FormClosed += (_, _) => { _logFlushTimer.Stop(); _logFlushTimer.Dispose(); };
         FormClosed += (_, _) => _ = _audit.DisposeAsync();
         if (autoStart)
             Shown += (_, _) => {
@@ -398,21 +410,9 @@ internal sealed partial class LabServerForm : Form
     private void ShowPasswordAccess()
     {
 #if TJRA_STANDALONE_PREVIEW
-        // Apply opt-in/password rotation without requiring the operator to
-        // hunt through the tray. Existing sessions are invalidated by a
-        // full stop/rebind; the TLS/password listeners never disagree.
-        var previous = _passwordAccess.Current();
-#endif
+        ShowProductPasswordAccess(this, idOnly: false);
+#else
         LabPasswordAccessDialog.Show(this, _passwordAccess, _settings, _serverCert);
-#if TJRA_STANDALONE_PREVIEW
-        var current = _passwordAccess.Current();
-        if (_listener is not null &&
-            LabPasswordAccess.NeedsListenerRestart(previous, current))
-        {
-            Log("Password access changed; restarting TLS listeners and disconnecting viewers.");
-            StopServer();
-            StartServer();
-        }
 #endif
     }
 
@@ -422,7 +422,10 @@ internal sealed partial class LabServerForm : Form
         try
         {
             var policy=_idPasswordAccess.Current();
-            _authBadge.Text=policy.Enabled?"ID password or local approval / password: "+(policy.CanControl?"Control":"View only"):"ID approval required";
+            var ipPolicy=_passwordAccess.Current();
+            string idState=policy.Enabled?"ID: password / approval ("+(policy.CanControl?"Control":"View only")+")":"ID: local approval";
+            string ipState=ipPolicy.Enabled?"IP: password ("+(ipPolicy.CanControl?"Control":"View only")+")":"IP: password off";
+            _authBadge.Text=idState+" | "+ipState;
             _authBadge.ForeColor=policy.Enabled?DesktopUi.Good:DesktopUi.Muted;
         }
         catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -438,20 +441,30 @@ internal sealed partial class LabServerForm : Form
         return policy.Enabled ? "Password or approval / password: " + (policy.CanControl ? "Control" : "View only") : "Not set / local approval";
     }
 
-    private void ShowIdPasswordAccess(IWin32Window owner)
+    private void ShowIdPasswordAccess(IWin32Window owner) =>
+        ShowProductPasswordAccess(owner, idOnly: true);
+
+    private void ShowProductPasswordAccess(IWin32Window owner,bool idOnly)
     {
-        var previous = _idPasswordAccess.Current();
-        LabPasswordAccessDialog.Show(owner, _idPasswordAccess, _settings, _serverCert, idOnly: true);
-        var current = _idPasswordAccess.Current();
-        if (LabPasswordAccess.NeedsListenerRestart(previous, current))
+        var beforeIp = _passwordAccess.Current();
+        LabPasswordSettings? beforeId = null;
+        try { beforeId = _idPasswordAccess.Current(); }
+        catch(InvalidDataException) when(!idOnly) { /* Invalid ID policy stays blocked. */ }
+        LabPasswordAccessDialog.Show(owner, idOnly ? _idPasswordAccess : _passwordAccess,
+            _settings, _serverCert, idOnly,
+            idOnly ? _passwordAccess : beforeId is null ? null : _idPasswordAccess);
+        bool changed = LabPasswordAccess.NeedsListenerRestart(beforeIp, _passwordAccess.Current());
+        if(beforeId is not null)
         {
-            Log(current.Enabled ? "ID password enabled; current Viewers may also request local approval." : "ID password disabled; local approval required.");
-            if (_listener is not null)
-            {
-                Log("ID authentication policy changed; restarting listeners and revoking current sessions.");
-                StopServer();
-                StartServer();
-            }
+            try { changed |= LabPasswordAccess.NeedsListenerRestart(beforeId, _idPasswordAccess.Current()); }
+            catch(InvalidDataException) { changed = true; }
+        }
+        RefreshAuthenticationBadge();
+        if (changed && _listener is not null)
+        {
+            Log("Password access changed; restarting TLS listeners and disconnecting viewers.");
+            StopServer();
+            StartServer();
         }
     }
 
@@ -557,17 +570,19 @@ internal sealed partial class LabServerForm : Form
             _viewersBadge.Text="Viewers "+_sessions.Count+" / 3";
             _controllerBadge.Text="Controller: "+(_controller is null?"none":"active");
             _listenBadge.Text=_address+":"+_settings.Port;
-            _summary.Text = $"Bind {_address}:{_settings.Port}  |  " +
+            var desktop = CurrentDesktop;
+            string summary = $"Bind {_address}:{_settings.Port}  |  " +
                 $"Viewers {_sessions.Count}/3  |  " +
                 $"Controller {(_controller is null ? "none" : "1")}  |  " +
-                $"Desktop {_desktop.Width} x {_desktop.Height}";
+                $"Desktop {desktop.Width} x {desktop.Height}";
 #if TJRA_STANDALONE_PREVIEW
-            _summary.Text += Environment.NewLine + "Server ID: " +
+            summary += Environment.NewLine + "Server ID: " +
                 LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))) +
                 Environment.NewLine + "Directory: " + _directoryState +
                 Environment.NewLine + "External P2P: " + _p2pState +
                 Environment.NewLine + "LAN: " + _lanDiscoveryState + " | Approval: " + _lanApprovalState;
 #endif
+            if (_summary.Text != summary) _summary.Text = summary;
 #if TJRA_STANDALONE_PREVIEW
             _tray?.Update(new ServerTraySnapshot(_running && _listener is not null,
                                                   _sessions.Count,
@@ -593,8 +608,18 @@ internal sealed partial class LabServerForm : Form
     private void LogUi(string value,DateTime timestamp)
     {
         if (IsDisposed) return;
+        _pendingLog.Append($"[{timestamp:HH:mm:ss}] {value}{Environment.NewLine}");
+        if (_pendingLog.Length > 45000) _pendingLog.Remove(0,_pendingLog.Length-25000);
+        if (!_logFlushTimer.Enabled) _logFlushTimer.Start();
+    }
+
+    private void FlushLogUi()
+    {
+        _logFlushTimer.Stop();
+        if (IsDisposed || _pendingLog.Length == 0) return;
         int selection=_events.SelectionStart, length=_events.SelectionLength;
-        _events.AppendText($"[{timestamp:HH:mm:ss}] {value}{Environment.NewLine}");
+        _events.AppendText(_pendingLog.ToString());
+        _pendingLog.Clear();
         if (_events.TextLength > 45000)
         {
             int removed=_events.TextLength-25000;
@@ -695,6 +720,7 @@ internal sealed partial class LabServerForm : Form
             }
             lock (_guard)
             {
+                _capturedDesktop = Rectangle.Empty;
                 _running = true;
             }
             _start.Enabled = false;
@@ -708,7 +734,7 @@ internal sealed partial class LabServerForm : Form
             _runningFrames = frames;
 #endif
 #if TJRA_STANDALONE_PREVIEW
-            frames.Configure(LabDisplaySettings.Sharp);
+            frames.Configure(LabDisplaySettings.Stable);
 #endif
             _ = Task.Run(() => CaptureFramesShared(frames, run), token);
 #if TJRA_STANDALONE_PREVIEW
@@ -1303,9 +1329,10 @@ internal sealed partial class LabServerForm : Form
                     "Session=" + session.ToString("N")[..8] + "; route=" + route + "; " + (health.Negotiated ? "heartbeat/RTT enabled" : "legacy heartbeat"));
                 stage = "welcome";
                 using var writeMutex = new SemaphoreSlim(1, 1);
+                var desktop = CurrentDesktop;
                 await LabWire.WriteAsync(tls, writeMutex, LabMessage.Welcome,
-                    LabWire.Welcome(new LabWelcome(role, _desktop.Width, _desktop.Height,
-                                                   _desktop.Left, _desktop.Top)), token);
+                    LabWire.Welcome(new LabWelcome(role, desktop.Width, desktop.Height,
+                                                   desktop.Left, desktop.Top)), token);
 
                 // The Server owner chooses the share root and permissions locally.
                 // A root change revokes access for existing sessions.
@@ -1514,7 +1541,10 @@ internal sealed partial class LabServerForm : Form
                             }
                             else if (packet.Type == LabMessage.Pointer) {
                                 var pointer = LabWire.ParsePointer(packet.Payload);
-                                LabNativeInput.ApplyPointer(_desktop,
+                                var pointerDesktop = CurrentDesktop;
+                                // During a mode switch the last image is not safe for clicks.
+                                if (frames.Latest is null || _capturedDesktop != pointerDesktop) continue;
+                                LabNativeInput.ApplyPointer(pointerDesktop,
                                     pointer.X, pointer.Y, pointer.Buttons,
                                     ref _pressedMouse);
                             }
@@ -1668,6 +1698,7 @@ internal sealed partial class LabServerForm : Form
     {
         var token = run.Token;
         LabDisplaySettings? lastCaptureSettings = null;
+        int consecutiveCaptureFailures = 0;
         try
         {
             while (!token.IsCancellationRequested)
@@ -1686,6 +1717,29 @@ internal sealed partial class LabServerForm : Form
 #endif
                 if (hasViewer)
                 {
+                    var desktop = CurrentDesktop;
+                    if (desktop.Width < 1 || desktop.Height < 1)
+                    {
+                        await Task.Delay(100, token);
+                        continue;
+                    }
+                    bool geometryChanged = false;
+                    lock (_guard)
+                    {
+                        if (!ReferenceEquals(_shutdown,run) || !_running) return;
+                        if (_capturedDesktop != desktop && !_capturedDesktop.IsEmpty)
+                        {
+#if TJRA_STANDALONE_PREVIEW
+                            if (IsDesktopAvailable(frames,frames.DesktopGeneration))
+#endif
+                                LabNativeInput.ReleaseAll(_pressedKeys,ref _pressedMouse);
+                            frames.ClearLatest();
+                            _capturedDesktop = Rectangle.Empty;
+                            lastCaptureSettings = null;
+                            geometryChanged = true;
+                        }
+                    }
+                    if (geometryChanged) Log($"Display geometry changed: {desktop.Width} x {desktop.Height}; refreshing frame.");
                     long generation = frames.DesktopGeneration;
                     long epoch=frames.CaptureEpoch;
 #if TJRA_STANDALONE_PREVIEW
@@ -1697,26 +1751,56 @@ internal sealed partial class LabServerForm : Form
 #endif
                     var settings = frames.EffectiveSettings;
                     (byte[]? Jpeg, LabDisplaySnapshot? Tiles, Func<byte[]>? JpegFactory) captured;
-#if TJRA_STANDALONE_PREVIEW
                     try
                     {
-#endif
-                        captured = CaptureJpeg(_desktop, settings, lastCaptureSettings == settings ? frames.Latest : null);
-#if TJRA_STANDALONE_PREVIEW
+                        captured = CaptureJpeg(desktop, settings, lastCaptureSettings == settings ? frames.Latest : null);
                     }
-                    catch (System.Runtime.InteropServices.ExternalException) when (
-                        !IsDesktopAvailable(frames, generation))
+                    catch (System.Runtime.InteropServices.ExternalException)
                     {
+#if TJRA_STANDALONE_PREVIEW
+                        if (!IsDesktopAvailable(frames, generation))
+                        {
+                            await Task.Delay(100, token);
+                            continue;
+                        }
+#endif
+                        // A display driver may briefly reject BitBlt or image allocation
+                        // during a resolution change, even after the metrics have settled.
+                        // Retry only a bounded number of times on the normal desktop.
+                        if (++consecutiveCaptureFailures > 20) throw;
+                        lock (_guard)
+                        {
+                            if (!ReferenceEquals(_shutdown,run) || !_running) return;
+                            if (_capturedDesktop != Rectangle.Empty)
+                            {
+#if TJRA_STANDALONE_PREVIEW
+                                if (IsDesktopAvailable(frames,generation))
+#endif
+                                    LabNativeInput.ReleaseAll(_pressedKeys,ref _pressedMouse);
+                                frames.ClearLatest();
+                                _capturedDesktop = Rectangle.Empty;
+                                lastCaptureSettings = null;
+                            }
+                        }
+                        if (consecutiveCaptureFailures == 1) Log("Display capture temporarily unavailable; retrying.");
+                        await Task.Delay(100,token);
                         continue;
                     }
+#if TJRA_STANDALONE_PREVIEW
                     if (!IsDesktopAvailable(frames, generation))
                         continue;
 #endif
+                    // Discard captures spanning a mode switch; publish only the new geometry.
+                    if (CurrentDesktop != desktop) { await Task.Delay(25,token); continue; }
+                    consecutiveCaptureFailures = 0;
                     lock (_guard)
                     {
                         if (_running && _sessions.Count != 0 && ReferenceEquals(_shutdown,run) &&
                             !token.IsCancellationRequested && frames.TryPublishCapture(generation,epoch,captured.Jpeg,captured.Tiles,captured.JpegFactory))
+                        {
+                            _capturedDesktop = desktop;
                             lastCaptureSettings = settings;
+                        }
                     }
                 }
                 // Do not capture a private desktop when no one is connected.
