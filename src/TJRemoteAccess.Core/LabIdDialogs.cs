@@ -18,7 +18,7 @@ internal static class LabIdDialogs
 
     internal static LabIdAccessSettings LoadServer()
     {
-        if (!File.Exists(ServerSettingsPath)) return new(DirectoryUrl: DefaultDirectory, StunServer: DefaultStun);
+        if (!File.Exists(ServerSettingsPath)) return new(Enabled: true, DirectoryUrl: DefaultDirectory, LanEnabled: true, P2pEnabled: true, StunServer: DefaultStun);
         var settings = LabCertificates.LoadSettings<LabIdAccessSettings>(ServerSettingsPath);
         if (settings.Enabled)
         {

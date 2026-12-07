@@ -1986,7 +1986,7 @@ private LabViewerProfile? SelectedProfile =>
                     bool changed=oldImage is null || oldImage.Size!=next.Size || _receivedCodec!=encoding;
                     _picture.Image=next;
                     _receivedCodec=encoding;
-                    ApplyDisplayScale();
+                    if (changed) ApplyDisplayScale();
                     oldImage?.Dispose();
                     _frameCount++;
                     if (changed || _frameCount%30==0)
@@ -2204,14 +2204,19 @@ private LabViewerProfile? SelectedProfile =>
         }
     }
 
-    private async Task SendAsync(LabMessage type, ReadOnlyMemory<byte> payload)
+    private async Task SendAsync(LabMessage type, ReadOnlyMemory<byte> payload, bool latestPointerMove=false)
     {
         var tls = _tls;
         var token = _stop?.Token ?? CancellationToken.None;
         if (!_connected || tls is null || token.IsCancellationRequested) return;
         var writer = _outgoingMutex;
         var health = _health;
-        try { await LabWire.WriteAsync(tls, writer, type, payload, token); }
+        try
+        {
+            if(latestPointerMove && type==LabMessage.Pointer)
+                await LabWire.TryWritePointerMoveAsync(tls,writer,payload,token);
+            else await LabWire.WriteAsync(tls,writer,type,payload,token);
+        }
         catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
                                    or ObjectDisposedException or InvalidOperationException)
         {
@@ -2250,7 +2255,7 @@ private LabViewerProfile? SelectedProfile =>
     {
         if (!CanControl || _picture.Image is null) return;
         long now = Environment.TickCount64;
-        if (!force && now - _lastMoveAt < 33) return; // capped ~30 input/s
+        if (!force && now - _lastMoveAt < 16) return; // capped ~60 motion events/s
         _lastMoveAt = now;
         var rectangle = _picture.DisplayedImageBounds();
         float displayedWidth=rectangle.Width, displayedHeight=rectangle.Height;
@@ -2273,7 +2278,7 @@ private LabViewerProfile? SelectedProfile =>
         if ((Control.MouseButtons & MouseButtons.Middle) != 0) buttons |= 4;
         buttons = _options.MapMouseButtons(buttons);
         await SendAsync(LabMessage.Pointer, LabWire.Pointer(normalizedX,
-                                                           normalizedY, buttons));
+                                                           normalizedY, buttons), latestPointerMove: !force && buttons==0);
     }
 
     private void Disconnect()

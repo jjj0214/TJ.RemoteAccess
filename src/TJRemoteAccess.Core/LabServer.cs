@@ -1306,19 +1306,24 @@ internal sealed partial class LabServerForm : Form
                 // A root change revokes access for existing sessions.
                 var sharePolicy = new LabRemoteFileAccessPolicy(_settings);
                 var shareStore = new LabRemoteFileStore(sharePolicy.Root);
-                // Only the active controller may request an on-device approved file transfer.
-                using var transfers = new LabServerTransferSession(this, tls, writeMutex,
-                    peer,
-                    () => {
-                        bool allowed;
-                        lock (_guard)
-                            allowed = _running && _controller == session && _sessions.Contains(session);
+                // Recheck the complete session authorization for delayed file work,
+                // not only the Controller slot. No old desktop or revoked credential survives.
+                bool FileAuthorized()
+                {
+                    bool allowed;
+                    lock (_guard)
+                        allowed = _running && _controller == session && _sessions.Contains(session) && !token.IsCancellationRequested;
+                    if (!allowed) return false;
 #if TJRA_STANDALONE_PREVIEW
-                        return allowed && IsDesktopAvailable(frames, desktopGeneration);
-#else
-                        return allowed;
+                    if (!IsDesktopAvailable(frames,desktopGeneration)) return false;
 #endif
-                    }, Log, failure => {
+                    if (approvedSession) return !sessionPasswords.Current().Enabled;
+                    if (passwordMode) return sessionPasswords.IsSessionAuthorized(passwordVerifier,true);
+                    var rights = _clientRoster.GetAuthorized(clientPin);
+                    return rights is not null && rights.CanControl;
+                }
+                using var transfers = new LabServerTransferSession(this, tls, writeMutex,
+                    peer, FileAuthorized, Log, failure => {
                         // A failed asynchronous sender must tear down this TLS
                         // session; otherwise the Viewer would wait forever for
                         // FileComplete and retain an unfinished temporary file.
@@ -1340,17 +1345,7 @@ internal sealed partial class LabServerForm : Form
 #endif
                     });
                 var fileBrowser = new LabServerRemoteFiles(this, tls, writeMutex,
-                    peer,
-                    () => {
-                        bool permitted;
-                        lock (_guard) permitted = _running && _controller == session &&
-                            _sessions.Contains(session) && !token.IsCancellationRequested;
-#if TJRA_STANDALONE_PREVIEW
-                        return permitted && IsDesktopAvailable(frames, desktopGeneration);
-#else
-                        return permitted;
-#endif
-                    }, shareStore, sharePolicy);
+                    peer, FileAuthorized, shareStore, sharePolicy);
                 transfers.SetRemoteFiles(fileBrowser);
                 // One best-effort notification shared by the send and receive paths.
                 // A transition never keeps an unauthorized session alive for diagnostics.
@@ -1382,6 +1377,26 @@ internal sealed partial class LabServerForm : Form
                 }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
                 long lastRefreshAt = 0; // per-viewer refresh throttling
+                Task pendingFile = Task.CompletedTask;
+                // Approval, folder enumeration and initial file hashing must not
+                // occupy the receive loop. File messages remain strictly serial.
+                // Do not queue unbounded requests from a misbehaving Viewer.
+                void BeginFileOperation(LabPacket packet)
+                {
+                    pendingFile = Task.Run(async () =>
+                    {
+                        if (packet.Type == LabMessage.FileManagerRequest)
+                            await fileBrowser.HandleAsync(packet,token);
+                        else await transfers.HandleAsync(packet,token);
+                    },token);
+                    _ = pendingFile.ContinueWith(task =>
+                    {
+                        var ex=task.Exception?.GetBaseException();
+                        Log("File operation failed: "+ex?.GetType().Name);
+                        try { lifetime.Cancel(); } catch(ObjectDisposedException) {}
+                        transport.Dispose();
+                    },CancellationToken.None,TaskContinuationOptions.OnlyOnFaulted,TaskScheduler.Default);
+                }
                 try
                 {
                     while (!token.IsCancellationRequested)
@@ -1441,18 +1456,33 @@ internal sealed partial class LabServerForm : Form
                             }
                             continue;
                         }
-                        if (packet.Type == LabMessage.FileManagerRequest)
+                        if (packet.Type == LabMessage.FileManagerRequest || LabServerTransferSession.IsFileMessage(packet.Type))
                         {
-                            await fileBrowser.HandleAsync(packet, token);
+                            // A normal client waits for its reply/offer before the
+                            // next file message. Join any prior operation before
+                            // touching the transfer state machine.
+                            await pendingFile;
+                            if (packet.Type is LabMessage.FileManagerRequest or LabMessage.FileOffer or LabMessage.FileRequest)
+                            {
+                                // Release held keys/buttons while a physical
+                                // owner approval may be displayed. Heartbeats
+                                // and frames continue, but remote input cannot
+                                // approve the pending operation.
+                                lock (_guard)
+                                    if (_controller == session)
+                                        LabNativeInput.ReleaseAll(_pressedKeys,ref _pressedMouse);
+                                BeginFileOperation(packet);
+                            }
+                            else await transfers.HandleAsync(packet,token);
                             continue;
                         }
-                        if (LabServerTransferSession.IsFileMessage(packet.Type))
-                        {
-                            await transfers.HandleAsync(packet, token);
+                        if (!pendingFile.IsCompleted &&
+                            packet.Type is (LabMessage.Key or LabMessage.Pointer or LabMessage.Wheel))
                             continue;
-                        }
                         if (LabServerClipboardSession.IsClipboardMessage(packet.Type))
                         {
+                            if (!pendingFile.IsCompleted)
+                                throw new InvalidDataException("Concurrent clipboard and file approvals are not supported.");
                             await clipboard.HandleAsync(packet, token);
                             continue;
                         }
@@ -1508,6 +1538,8 @@ internal sealed partial class LabServerForm : Form
                 finally
                 {
                     lifetime.Cancel();
+                    try { await pendingFile; }
+                    catch (Exception) { /* canceled or failed file operation; session closes */ }
                     try { await capture; }
                     catch (Exception) { /* capture cancellation or socket closure */ }
                 }
@@ -1635,6 +1667,7 @@ internal sealed partial class LabServerForm : Form
         {
             while (!token.IsCancellationRequested)
             {
+                long cycleStarted=Environment.TickCount64;
                 bool hasViewer;
                 lock (_guard) { hasViewer = _running && _sessions.Count != 0; }
 #if TJRA_STANDALONE_PREVIEW
@@ -1649,6 +1682,7 @@ internal sealed partial class LabServerForm : Form
                 if (hasViewer)
                 {
                     long generation = frames.DesktopGeneration;
+                    long epoch=frames.CaptureEpoch;
 #if TJRA_STANDALONE_PREVIEW
                     if (!IsDesktopAvailable(frames, generation))
                     {
@@ -1657,7 +1691,7 @@ internal sealed partial class LabServerForm : Form
                     }
 #endif
                     var settings = frames.EffectiveSettings;
-                    (byte[] Jpeg, LabDisplaySnapshot? Tiles) captured;
+                    (byte[]? Jpeg, LabDisplaySnapshot? Tiles, Func<byte[]>? JpegFactory) captured;
 #if TJRA_STANDALONE_PREVIEW
                     try
                     {
@@ -1676,12 +1710,12 @@ internal sealed partial class LabServerForm : Form
                     lock (_guard)
                     {
                         if (_running && _sessions.Count != 0 && ReferenceEquals(_shutdown,run) &&
-                            !token.IsCancellationRequested && frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles))
+                            !token.IsCancellationRequested && frames.TryPublishCapture(generation,epoch,captured.Jpeg,captured.Tiles,captured.JpegFactory))
                             lastCaptureSettings = settings;
                     }
                 }
                 // Do not capture a private desktop when no one is connected.
-                await Task.Delay(hasViewer ? 1000 / frames.FramesPerSecond : 350, token);
+                await Task.Delay(hasViewer ? LabSharedFrameStore.CaptureDelayMilliseconds(frames.FramesPerSecond,Environment.TickCount64-cycleStarted) : 100, token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -1775,6 +1809,9 @@ internal sealed partial class LabServerForm : Form
                 {
                     var requested=frames.Settings;
                     long started=Environment.TickCount64;
+                    // JPEG is lazy in lossless mode. Recheck authorization after encoding.
+                    _ = frame.Jpeg;
+                    await CheckFrameAuthorizationAsync();
                     if (await LabWire.TryWriteLatestFrameAsync(tls, writeMutex, frame.Jpeg, token))
                     {
                         baseline=null;
@@ -1785,11 +1822,14 @@ internal sealed partial class LabServerForm : Form
                     }
                 }
             }
-            await Task.Delay(50, token);
+            // A busy writer is retried without replaying obsolete frames.
+            if (frame is not null && (frame.Sequence!=lastSequence || force && refresh!=sentRefresh))
+                await Task.Delay(10,token);
+            else await frames.WaitForFrameChangeAsync(frame,TimeSpan.FromMilliseconds(50),token);
         }
     }
 
-    private static (byte[] Jpeg, LabDisplaySnapshot? Tiles) CaptureJpeg(Rectangle desktop,
+    private static (byte[]? Jpeg, LabDisplaySnapshot? Tiles, Func<byte[]>? JpegFactory) CaptureJpeg(Rectangle desktop,
         LabDisplaySettings settings, LabSharedFrame? prior)
     {
         if (desktop.Width < 1 || desktop.Height < 1 || (long)desktop.Width * desktop.Height > 32_000_000)
@@ -1802,10 +1842,10 @@ internal sealed partial class LabServerForm : Form
             LabDisplayImages.Resize(bitmap,size.Width,size.Height);
         Bitmap source = reduced ?? bitmap;
         LabDisplaySnapshot? tiles = settings.UsesTiles ? LabDisplayImages.Snapshot(source,prior?.Tiles) : null;
-        // The legacy JPEG stays bounded. New peers receive exact PNG pixels.
-        byte[] jpeg = tiles is not null && tiles.SameTiles(prior?.Tiles) ?
-            prior!.Jpeg : LabDisplayImages.Jpeg(source,settings.Quality);
-        return (jpeg,tiles);
+        // No full-screen JPEG compression on the native PNG capture path.
+        if (tiles is not null)
+            return (null,tiles,()=>LabDisplayImages.JpegFromSnapshot(tiles,settings.Quality));
+        return (LabDisplayImages.Jpeg(source,settings.Quality),null,null);
     }
 }
 

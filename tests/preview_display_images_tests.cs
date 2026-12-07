@@ -50,4 +50,19 @@ public sealed class PreviewDisplayImagesTests
         using var decoded=Image.FromStream(stream);
         Assert.Equal(image.Size,decoded.Size);
     }
+    [Fact]
+    public void LazyCompatibilityJpegUsesImmutableSnapshotAfterCaptureDisposed()
+    {
+        LabDisplaySnapshot snapshot;
+        byte[] expected;
+        using(var image=new Bitmap(519,301,PixelFormat.Format24bppRgb))
+        {
+            using(var g=Graphics.FromImage(image)){g.Clear(Color.Navy);g.FillRectangle(Brushes.Yellow,256,11,240,250);}
+            expected=LabDisplayImages.Jpeg(image,85);
+            snapshot=LabDisplayImages.Snapshot(image,null);
+        }
+        byte[] actual=LabDisplayImages.JpegFromSnapshot(snapshot,85);
+        Assert.Equal(expected,actual);
+        Assert.Equal((519,301),LabDisplayWire.JpegSize(actual));
+    }
 }

@@ -25,7 +25,10 @@ class LabSharedCaptureWiringTests(unittest.TestCase):
     def test_only_one_server_capture_loop_owns_copy_from_screen(self):
         source = (CORE / "LabServer.cs").read_text(encoding="utf-8")
         self.assertIn("CaptureFramesShared(frames, run)", source)
-        self.assertIn("frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles)", source)
+        self.assertIn("frames.TryPublishCapture(generation,epoch,captured.Jpeg,captured.Tiles,captured.JpegFactory)", source)
+        self.assertIn("frames.WaitForFrameChangeAsync(frame", source)
+        self.assertIn("CaptureDelayMilliseconds", source)
+        self.assertIn("JpegFromSnapshot(tiles,settings.Quality)", source)
         self.assertIn("SendFrames(tls, writeMutex, frames,", source)
         self.assertIn("var frame = frames.Latest", source)
         self.assertIn("frame.Sequence != lastSequence", source)

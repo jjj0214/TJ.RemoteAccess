@@ -103,4 +103,73 @@ public sealed class DirectoryManagerTests
             Assert.False(ManagerCore.BranchAllowed("pull/123/head"));
         } finally { File.Delete(p); }
     }
+
+    [Theory]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true}",null,"NOT_REPORTED")]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true,\"shortIds\":false}",false,"DISABLED")]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true,\"shortIds\":true}",true,"ENABLED")]
+    public void ShortIdHealthRemainsCompatibleWithOldDirectory(string json,bool? expected,string label)
+    {
+        using var doc=JsonDocument.Parse(json);
+        var result=ManagerCore.ParseHealth(doc.RootElement);
+        Assert.Equal(expected,result);
+        Assert.Equal(label,ManagerCore.ShortIdStatus(result));
+    }
+
+    [Theory]
+    [InlineData("",null)]
+    [InlineData(",\"autoEnrollment\":false",false)]
+    [InlineData(",\"autoEnrollment\":true",true)]
+    public void AutoEnrollmentHealthPreservesOlderDirectoryCompatibility(string suffix,bool? expected)
+    {
+        using var doc=JsonDocument.Parse("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true,\"shortIds\":true"+suffix+"}");
+        var health=ManagerCore.ParseDirectoryHealth(doc.RootElement);
+        Assert.True(health.ShortIds);
+        Assert.Equal(expected,health.AutoEnrollment);
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"ready\",\"relay\":true,\"enrollment\":true,\"shortIds\":true}")]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":false,\"shortIds\":true}")]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true,\"shortIds\":\"true\"}")]
+    [InlineData("{\"status\":\"ready\",\"relay\":false,\"enrollment\":true,\"shortIds\":true,\"autoEnrollment\":\"true\"}")]
+    public void InvalidHealthDoesNotClaimShortIdsReady(string json)
+    {
+        using var doc=JsonDocument.Parse(json);
+        Assert.Throws<InvalidDataException>(()=>ManagerCore.ParseHealth(doc.RootElement));
+    }
+
+    [Fact]
+    public void InteractiveSshUsesFixedTargetAndSeparatePublicKeyArguments()
+    {
+        string folder=Path.Combine(Path.GetTempPath(),"TJRA key & space "+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string key=Path.Combine(folder,"existing key.pem");
+        File.WriteAllText(key,"fixture only");
+        try
+        {
+            var args=ManagerCore.InteractiveSshArguments(key);
+            Assert.Equal("-i",args[0]);
+            Assert.Equal(Path.GetFullPath(key),args[1]);
+            Assert.Contains("BatchMode=no",args);
+            Assert.DoesNotContain("BatchMode=yes",args);
+            Assert.Contains("StrictHostKeyChecking=yes",args);
+            Assert.Contains("IdentitiesOnly=yes",args);
+            Assert.Contains("PreferredAuthentications=publickey",args);
+            Assert.Contains("PasswordAuthentication=no",args);
+            Assert.Contains("KbdInteractiveAuthentication=no",args);
+            Assert.Contains("ForwardAgent=no",args);
+            Assert.Contains("ClearAllForwardings=yes",args);
+            Assert.Contains("PermitLocalCommand=no",args);
+            Assert.Contains("ProxyCommand=none",args);
+            Assert.Contains("ProxyJump=none",args);
+            Assert.Equal("-tt",args[^2]);
+            Assert.Equal(ManagerCore.SshTarget,args[^1]);
+            Assert.DoesNotContain("-T",args);
+            Assert.DoesNotContain("-n",args);
+            Assert.Contains("BatchMode=yes",ManagerCore.SshOptions(key));
+            Assert.Throws<FileNotFoundException>(()=>ManagerCore.InteractiveSshArguments(key+".missing"));
+        }
+        finally { Directory.Delete(folder,true); }
+    }
 }

@@ -9,7 +9,7 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed record LabViewerConnectionOptions(
     bool ViewOnly = false, bool FullScreen = false, bool AutoReconnect = false,
-    int JpegQuality = 90, int FramesPerSecond = 8, bool SwapMouseButtons = false, bool AutoReconnectId = false,
+    int JpegQuality = 90, int FramesPerSecond = 12, bool SwapMouseButtons = false, bool AutoReconnectId = false,
     LabDisplayMode DisplayQuality = LabDisplayMode.SharpText)
 {
     internal static string SettingsFile =>
@@ -104,15 +104,15 @@ internal static class LabViewerConnectionOptionsDialog
             DecimalPlaces = 0, Width = 80
         };
         var mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width=330 };
-        mode.Items.AddRange(new object[] { "Performance - reduced JPEG", "Balanced - native JPEG",
-            "Sharp Text - native lossless tiles", "Lossless - native lossless tiles" });
+        mode.Items.AddRange(new object[] { "Performance - reduced JPEG (20 FPS)", "Balanced - native JPEG (15 FPS)",
+            "Sharp Text - native lossless tiles (12 FPS)", "Lossless - native lossless tiles (6 FPS)" });
         mode.SelectedIndex=(int)current.DisplayQuality;
 #if !TJRA_STANDALONE_PREVIEW
         mode.Enabled=false;
 #endif
         mode.SelectedIndexChanged += (_,_) =>
         {
-            (int q,int rate) = mode.SelectedIndex switch { 0 => (65,15), 1 => (85,10), 2 => (90,8), _ => (90,6) };
+            (int q,int rate) = mode.SelectedIndex switch { 0 => (65,20), 1 => (85,15), 2 => (90,12), _ => (90,6) };
             quality.Value=q; fps.Value=rate;
         };
         var swapMouse = new CheckBox { Text = "Swap left / right mouse buttons", AutoSize = true,

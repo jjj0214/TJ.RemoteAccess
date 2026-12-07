@@ -9,7 +9,7 @@ public sealed class PreviewConnectionOptionsTests
     {
         var settings = new LabViewerConnectionOptions().Validate();
         Assert.Equal(90, settings.JpegQuality);
-        Assert.Equal(8, settings.FramesPerSecond);
+        Assert.Equal(12, settings.FramesPerSecond);
         Assert.Equal(LabDisplayMode.SharpText,settings.DisplayQuality);
         Assert.False(settings.ViewOnly);
         Assert.False(settings.AutoReconnect);

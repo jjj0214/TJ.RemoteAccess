@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Local administrator CLI issues/revokes codes; HTTPS can only redeem them.
+// Administrator codes and optional signed-lease self-registration.
 // The service and CLI use the same exclusive lock and atomic state replacement.
 using System.Diagnostics;
 using System.Security.Cryptography;
@@ -9,11 +9,11 @@ namespace TJ.RemoteAccess.Lab;
 
 internal sealed class LabEnrollmentStore
 {
-    internal const int MaxPins = 1000, MaxCodes = 128;
+    internal const int MaxPins = 1000, MaxCodes = 128, MaxRevokedPins = 4000;
     private const int MaxBytes = 512 * 1024;
     private readonly string _path;
     private sealed record CodeEntry(string Hash, long ExpiresUnix, string? RedeemedPin = null);
-    private sealed record State(int Version, List<string> Pins, List<CodeEntry> Codes);
+    private sealed record State(int Version, List<string> Pins, List<CodeEntry> Codes, List<string>? RevokedPins = null);
 
     internal LabEnrollmentStore(string path)
     {
@@ -36,7 +36,9 @@ internal sealed class LabEnrollmentStore
             s.Pins.Any(p => !IsHex64(p)) || s.Pins.Distinct().Count() != s.Pins.Count ||
             s.Codes.Any(c => c is null || !IsHex64(c.Hash) || c.ExpiresUnix <= 0 ||
                 c.RedeemedPin is not null && (!IsHex64(c.RedeemedPin) || !s.Pins.Contains(c.RedeemedPin))) ||
-            s.Codes.Select(c => c.Hash).Distinct().Count() != s.Codes.Count)
+            s.Codes.Select(c => c.Hash).Distinct().Count() != s.Codes.Count ||
+            (s.RevokedPins is { } revoked && (revoked.Count > MaxRevokedPins || revoked.Any(p => !IsHex64(p)) ||
+                revoked.Distinct().Count() != revoked.Count || revoked.Any(s.Pins.Contains))))
             throw new InvalidDataException("Invalid enrollment state.");
         return s;
     }
@@ -115,6 +117,22 @@ internal sealed class LabEnrollmentStore
         Write(s, overwrite: true);
         return code;
     }
+    // Only a verified, fresh, non-withdrawal signed lease may authorize
+    // automatic enrollment. The private key never leaves the Server.
+    internal bool TryAutoEnroll(LabIdLease lease, DateTimeOffset now)
+    {
+        if (lease.Offline) return false;
+        var endpoint = LabIdDirectory.Verify(lease,now);
+        using var gate = Lock();
+        var s = Read();
+        if (s.Pins.Contains(endpoint.Pin)) return true;
+        if (s.RevokedPins?.Contains(endpoint.Pin) == true) return false;
+        if (s.Pins.Count >= MaxPins) throw new InvalidOperationException("Enrollment capacity reached.");
+        s.Pins.Add(endpoint.Pin);
+        Write(s,overwrite:true);
+        return true;
+    }
+
 
     internal bool Redeem(LabEnrollmentRequest proof, DateTimeOffset now)
     {
@@ -133,6 +151,8 @@ internal sealed class LabEnrollmentStore
             if (s.Pins.Count >= MaxPins) throw new InvalidOperationException("Enrollment capacity reached.");
             s.Pins.Add(pin);
         }
+        // A fresh administrator-issued code may explicitly restore a revoked identity.
+        s.RevokedPins?.Remove(pin);
         s.Codes[index] = entry with { RedeemedPin = pin };
         Write(s, overwrite: true);
         return true;
@@ -145,6 +165,13 @@ internal sealed class LabEnrollmentStore
         var s = Read();
         Prune(s, now.ToUnixTimeSeconds());
         if (!s.Pins.Remove(pin)) return false;
+        var revoked = s.RevokedPins ?? [];
+        if (!revoked.Contains(pin))
+        {
+            if (revoked.Count >= MaxRevokedPins) throw new InvalidOperationException("Revocation capacity reached.");
+            revoked.Add(pin);
+        }
+        s = s with { RevokedPins = revoked };
         // Consumed codes for revoked pins cannot be replayed.
         s.Codes.RemoveAll(c => c.RedeemedPin == pin);
         Write(s, overwrite: true);

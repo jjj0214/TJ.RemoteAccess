@@ -83,7 +83,7 @@ internal sealed class LabServerClientAccessForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         layout.Controls.Add(new Label {
             Text = "Server Owner only: sharing a folder permits authenticated Controllers to " +
-                "list and operate on its contents, subject to each on-device approval. " +
+                "list and operate on its contents, subject to local approval or explicitly preapproved folder access. " +
                 "Choose only a folder intentionally shared; a drive root is forbidden.",
             Dock = DockStyle.Fill, AutoSize = false, ForeColor = Color.FromArgb(116, 56, 31)
         }, 0, 0);
@@ -138,6 +138,8 @@ internal sealed class LabServerClientAccessForm : Form
             _settings.AllowRemoteFileDownload);
         var changeCheck = Toggle("Allow create / rename / delete / copy (individual approval)",
             _settings.AllowRemoteFileChanges);
+        var preapproveCheck = Toggle("Preapprove browse / upload / download in the selected folder (no repeated prompt)",
+            _settings.PreapproveSharedFileTransfers);
         layout.Controls.Add(options, 0, 2);
         layout.Controls.Add(rootBar, 0, 3);
         var buttons = new FlowLayoutPanel {
@@ -157,10 +159,13 @@ internal sealed class LabServerClientAccessForm : Form
         try
         {
             LabRemoteFileAccessPolicy.ValidateRoot(newRoot);
+            if (preapproveCheck.Checked && string.IsNullOrWhiteSpace(newRoot))
+                throw new InvalidDataException("Choose an explicit shared folder before preapproving transfers.");
             if (MessageBox.Show(this,
                 "Change this Server's shared folder or permissions?\n\n" +
                 "Existing sessions using an old share root will be denied new file actions. " +
-                "Viewers must reconnect to use the new root.",
+                "Viewers must reconnect to use the new root. " +
+                (preapproveCheck.Checked ? "\n\nAuthenticated Controllers may list, send and receive files in this folder without repeated approval. File changes still require approval." : ""),
                 "Confirm local Server file access",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
@@ -175,7 +180,8 @@ internal sealed class LabServerClientAccessForm : Form
                 AllowRemoteFileBrowse = browseCheck.Checked,
                 AllowRemoteFileUpload = uploadCheck.Checked,
                 AllowRemoteFileDownload = downloadCheck.Checked,
-                AllowRemoteFileChanges = changeCheck.Checked
+                AllowRemoteFileChanges = changeCheck.Checked,
+                PreapproveSharedFileTransfers = preapproveCheck.Checked
             };
             LabCertificates.WriteSettings(LabCertificates.ServerFile, updated);
             _settings.RemoteFileRoot = updated.RemoteFileRoot;
@@ -183,6 +189,7 @@ internal sealed class LabServerClientAccessForm : Form
             _settings.AllowRemoteFileUpload = updated.AllowRemoteFileUpload;
             _settings.AllowRemoteFileDownload = updated.AllowRemoteFileDownload;
             _settings.AllowRemoteFileChanges = updated.AllowRemoteFileChanges;
+            _settings.PreapproveSharedFileTransfers = updated.PreapproveSharedFileTransfers;
             MessageBox.Show(this, "Saved. Reconnect Viewers to use the new file share policy.",
                 "TJ.RemoteAccess", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }

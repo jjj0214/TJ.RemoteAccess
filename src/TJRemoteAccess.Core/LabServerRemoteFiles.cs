@@ -25,7 +25,7 @@ internal sealed class LabServerRemoteFiles
         _files = files; _policy = policy;
     }
 
-    internal bool BrowserApproved => _browserApproved && _isController() && _policy.Browse;
+    internal bool BrowserApproved => (_browserApproved || _policy.Preapproved) && _isController() && _policy.Browse;
 
     internal async Task HandleAsync(LabPacket packet, CancellationToken stop)
     {
@@ -39,7 +39,7 @@ internal sealed class LabServerRemoteFiles
                 Array.Empty<LabRemoteFileItem>(), "Server file access policy denies this operation."), stop);
             return;
         }
-        bool permitted = _browserApproved;
+        bool permitted = BrowserApproved;
         if (!permitted)
         {
             permitted = await ConsentAsync("Share this Server folder with the authenticated Viewer?\n\n" +
@@ -50,7 +50,7 @@ internal sealed class LabServerRemoteFiles
             (command.Action != "List" && !_policy.Changes))
         {
             await ReplyAsync(new(command.Id, false, command.Path,
-                Array.Empty<LabRemoteFileItem>(), "Server user declined file browsing."), stop);
+                Array.Empty<LabRemoteFileItem>(), "Server file browsing was denied, expired, or revoked. Check the Server's Remote file share settings."), stop);
             return;
         }
         if (command.Action != "List")
@@ -67,10 +67,11 @@ internal sealed class LabServerRemoteFiles
             permitted = await ConsentAsync(actionDescription +
                 "\n\nApprove this ONE remote file operation?", stop);
         }
-        if (!permitted || !_isController())
+        if (!permitted || !_isController() || !_policy.Browse ||
+            (command.Action != "List" && !_policy.Changes))
         {
             await ReplyAsync(new(command.Id, false, command.Path,
-                Array.Empty<LabRemoteFileItem>(), "Server user declined the requested action."), stop);
+                Array.Empty<LabRemoteFileItem>(), "Server file action was denied, expired, or revoked."), stop);
             return;
         }
         LabRemoteFileReply result;
@@ -100,6 +101,7 @@ internal sealed class LabServerRemoteFiles
     internal async Task<bool> ApproveSelectedDownloadAsync(string relative, CancellationToken stop)
     {
         if (!BrowserApproved) return false;
+        if (_policy.Preapproved && _policy.Download) return true;
         bool ok = await ConsentAsync(
             "The remote Viewer requests a copy of this file from the approved Received folder:\n\n" +
             Display(relative) + "\n\nApprove this ONE download?", stop);
@@ -113,34 +115,7 @@ internal sealed class LabServerRemoteFiles
         LabWire.WriteAsync(_tls, _sendLock, LabMessage.FileManagerReply,
             LabRemoteFileWire.EncodeReply(result), stop);
 
-    private async Task<bool> ConsentAsync(string question, CancellationToken stop)
-    {
-        if (_owner.IsDisposed || !_owner.IsHandleCreated || !_isController()) return false;
-        var completion = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        try
-        {
-            _owner.BeginInvoke(new Action(() =>
-            {
-                try
-                {
-                    if (_owner.IsDisposed || !_isController())
-                    { completion.TrySetResult(false); return; }
-                    var answer = MessageBox.Show(_owner,
-                        "Viewer: " + _viewer + "\n\n" + question,
-                        "TJ.RemoteAccess - Transfer Files",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Warning,
-                        MessageBoxDefaultButton.Button2);
-                    completion.TrySetResult(answer == DialogResult.Yes &&
-                        _isController() && !stop.IsCancellationRequested);
-                }
-                catch (Exception ex) { completion.TrySetException(ex); }
-            }));
-            return await completion.Task.WaitAsync(TimeSpan.FromMinutes(2), stop);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or
-            ObjectDisposedException or TimeoutException or OperationCanceledException)
-        { return false; }
-    }
+    private Task<bool> ConsentAsync(string question, CancellationToken stop) =>
+        LabTransferConsent.RequestApprovalAsync(_owner, "Viewer: " + _viewer + "\n\n" + question,
+            "TJ.RemoteAccess - Transfer Files", _isController, stop);
 }

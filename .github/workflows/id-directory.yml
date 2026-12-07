@@ -41,7 +41,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/directory-test-results/directory-net10.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 63 -or [int]$counts.passed -ne [int]$counts.total) { throw '.NET 10 Directory suite did not execute and pass all expected tests.' }
+          if ([int]$counts.total -lt 64 -or [int]$counts.passed -ne [int]$counts.total) { throw '.NET 10 Directory suite did not execute and pass all expected tests.' }
       - name: Publish Linux x64 and arm64 directory from isolated restores
         if: runner.os == 'Linux'
         shell: pwsh

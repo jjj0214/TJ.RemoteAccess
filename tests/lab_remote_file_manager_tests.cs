@@ -185,6 +185,13 @@ public sealed class RemoteFileManagerTests
             Assert.True(policy.Upload);
             Assert.False(policy.Download);
             Assert.False(policy.Changes);
+            Assert.False(policy.Preapproved);
+            settings.PreapproveSharedFileTransfers = true;
+            Assert.True(policy.Preapproved);
+            Assert.False(policy.Download);
+            Assert.False(policy.Changes);
+            settings.PreapproveSharedFileTransfers = false;
+            Assert.False(policy.Preapproved);
             settings.AllowRemoteFileBrowse = false;
             Assert.False(policy.Browse);
             settings.RemoteFileRoot = Path.Combine(root, "other");

@@ -46,6 +46,28 @@ internal static class LabDisplayImages
         return output.ToArray();
     }
 
+    // The published RGB tile arrays are immutable and independent of the
+    // disposed capture bitmap. Older viewers can request one shared JPEG.
+    internal static byte[] JpegFromSnapshot(LabDisplaySnapshot snapshot,int quality)
+    {
+        using var bitmap=new Bitmap(snapshot.Width,snapshot.Height,PixelFormat.Format24bppRgb);
+        var data=bitmap.LockBits(new Rectangle(0,0,bitmap.Width,bitmap.Height),ImageLockMode.WriteOnly,PixelFormat.Format24bppRgb);
+        try
+        {
+            for(int i=0;i<snapshot.Tiles.Length;i++)
+            {
+                var bounds=LabDisplayWire.Bounds(snapshot.Width,snapshot.Height,i);
+                var pixels=snapshot.Tiles[i].Pixels;
+                int rowBytes=bounds.Width*3;
+                if(pixels.Length!=rowBytes*bounds.Height)throw new InvalidDataException("Invalid capture tile pixels.");
+                for(int y=0;y<bounds.Height;y++)
+                    Marshal.Copy(pixels,y*rowBytes,IntPtr.Add(data.Scan0,(bounds.Y+y)*data.Stride+bounds.X*3),rowBytes);
+            }
+        }
+        finally { bitmap.UnlockBits(data); }
+        return Jpeg(bitmap,quality);
+    }
+
     internal static LabDisplaySnapshot Snapshot(Bitmap source, LabDisplaySnapshot? prior)
     {
         int w=source.Width,h=source.Height;

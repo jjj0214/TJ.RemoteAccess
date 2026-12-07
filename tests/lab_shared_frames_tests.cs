@@ -7,6 +7,62 @@ public sealed class LabSharedFrameStoreTests
     private static byte[] Jpeg(byte value) =>
         new byte[] { 0xFF, 0xD8, value, 0xFF, 0xD9 };
 
+    [Theory]
+    [InlineData(8,0,125)]
+    [InlineData(8,30,95)]
+    [InlineData(12,30,53)]
+    [InlineData(20,75,1)]
+    public void CapturePacingIncludesEncodingTime(int fps,long elapsed,int expected)
+    {
+        Assert.Equal(expected,LabSharedFrameStore.CaptureDelayMilliseconds(fps,elapsed));
+    }
+
+    [Fact]
+    public async Task FramePublicationWakesAllWaitersAndNoWakeIsLost()
+    {
+        var store=new LabSharedFrameStore();
+        var waiting=Enumerable.Range(0,3).Select(_=>store.WaitForFrameChangeAsync(
+            null,TimeSpan.FromMinutes(1),CancellationToken.None)).ToArray();
+        Assert.All(waiting,t=>Assert.False(t.IsCompleted));
+        store.Publish(Jpeg(1));
+        await Task.WhenAll(waiting).WaitAsync(TimeSpan.FromSeconds(2));
+        var old=store.Latest;
+        store.Publish(Jpeg(2));
+        await store.WaitForFrameChangeAsync(old,TimeSpan.FromMinutes(1),CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        var current=store.Latest;
+        using var stop=new CancellationTokenSource();
+        var unchanged=store.WaitForFrameChangeAsync(current,TimeSpan.FromMinutes(1),stop.Token);
+        store.Publish(Jpeg(2));
+        Assert.False(unchanged.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>unchanged);
+    }
+
+    [Fact]
+    public async Task LosslessSnapshotOnlyEncodesJpegOnceOnDemandAndRetiredCaptureIsRejected()
+    {
+        var store=new LabSharedFrameStore();
+        long generation=store.DesktopGeneration,epoch=store.CaptureEpoch;
+        var tile=new LabDisplayTile(new byte[3],new byte[45]);
+        var snapshot=new LabDisplaySnapshot(1,1,[tile]);
+        int encodes=0;
+        byte[] Encode(){Interlocked.Increment(ref encodes);return Jpeg(7);}
+        Assert.True(store.TryPublishCapture(generation,epoch,null,snapshot,Encode));
+        var frame=store.Latest!;
+        Assert.Equal(0,encodes);
+        Assert.True(store.TryPublishCapture(generation,epoch,null,snapshot,Encode));
+        Assert.Same(frame,store.Latest);
+        Assert.Equal(0,encodes);
+        var jpegs=await Task.WhenAll(Enumerable.Range(0,3).Select(_=>Task.Run(()=>frame.Jpeg)));
+        Assert.Equal(1,encodes);
+        Assert.All(jpegs,bytes=>Assert.Same(jpegs[0],bytes));
+        store.ClearLatest();
+        Assert.False(store.TryPublishCapture(generation,epoch,null,snapshot,Encode));
+        Assert.Null(store.Latest);
+        Assert.True(store.TryPublishCapture(generation,store.CaptureEpoch,null,snapshot,Encode));
+    }
+
     [Fact]
     public void NewFrameStoreHasNoFramesAndPublishesMonotonically()
     {

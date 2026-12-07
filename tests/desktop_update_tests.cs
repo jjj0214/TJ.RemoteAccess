@@ -140,6 +140,66 @@ public sealed class DesktopUpdateTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>DesktopUpdateCatalog.StageAsync(f.Path,f.Artifact,CurrentVersion,stop.Token,tmp.Path));
         Assert.Empty(Directory.GetDirectories(tmp.Path));
     }
+    [Fact]
+    public async Task CompactDownloadRetainsOriginalZipAndDoesNotUseManagerVersion()
+    {
+        using var tmp=new TestFolder();
+        var f=ZipFixture(tmp.Path);
+        // The same package cannot replace the installed version via updater.
+        await Assert.ThrowsAsync<InvalidDataException>(async ()=>await DesktopUpdateCatalog.StageAsync(
+            f.Path,f.Artifact,NewVersion,CancellationToken.None,tmp.Path));
+        var saved=await DesktopUpdateCatalog.SaveCompactAsync(f.Path,f.Artifact,tmp.Path,CancellationToken.None);
+        Assert.Equal(f.Payload,File.ReadAllText(saved.Executable));
+        string original=Path.Combine(saved.Folder,f.Artifact.Name+".zip");
+        Assert.Equal(File.ReadAllBytes(f.Path),File.ReadAllBytes(original));
+        Assert.Equal("source fixture",File.ReadAllText(Path.Combine(saved.Folder,"source.zip")));
+        Assert.True(File.Exists(Path.Combine(saved.Folder,"p2p-dependencies.zip")));
+        Assert.False(File.Exists(saved.Executable+".pending"));
+        if(OperatingSystem.IsWindows())
+        {
+            Assert.Contains("ZoneId=3",File.ReadAllText(saved.Executable+":Zone.Identifier"));
+            Assert.Contains("ZoneId=3",File.ReadAllText(original+":Zone.Identifier"));
+        }
+        var second=await DesktopUpdateCatalog.SaveCompactAsync(f.Path,f.Artifact,tmp.Path,CancellationToken.None);
+        Assert.NotEqual(saved.Folder,second.Folder);
+        Assert.Equal(File.ReadAllBytes(f.Path),File.ReadAllBytes(original));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompactDownloadRejectsTamperedZipOrSourceAndLeavesNoOutput(bool source)
+    {
+        using var tmp=new TestFolder();
+        var f=ZipFixture(tmp.Path,wrongSourceHash:source);
+        var a=source?f.Artifact:f.Artifact with {Digest=new string('F',64)};
+        await Assert.ThrowsAsync<InvalidDataException>(()=>DesktopUpdateCatalog.SaveCompactAsync(
+            f.Path,a,tmp.Path,CancellationToken.None));
+        Assert.Empty(Directory.GetDirectories(tmp.Path));
+    }
+
+    [Fact]
+    public void CompactDownloadCannotSaveManagerPackageOrUseMissingFolder()
+    {
+        using var tmp=new TestFolder();
+        var f=ZipFixture(tmp.Path,DesktopUpdateKind.Manager);
+        Assert.Throws<InvalidDataException>(()=>{_ = DesktopUpdateCatalog.SaveCompactAsync(f.Path,f.Artifact,tmp.Path,CancellationToken.None);});
+        var missing=Path.Combine(tmp.Path,"not-created");
+        Assert.Throws<DirectoryNotFoundException>(()=>{_ = DesktopUpdateCatalog.SaveCompactAsync(f.Path,Parse(),missing,CancellationToken.None);});
+        Assert.Empty(Directory.GetDirectories(tmp.Path));
+    }
+
+    [Fact]
+    public async Task CanceledCompactDownloadLeavesNoOutput()
+    {
+        using var tmp=new TestFolder();
+        var f=ZipFixture(tmp.Path);
+        using var stop=new CancellationTokenSource();stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>DesktopUpdateCatalog.SaveCompactAsync(
+            f.Path,f.Artifact,tmp.Path,stop.Token));
+        Assert.Empty(Directory.GetDirectories(tmp.Path));
+    }
+
     private sealed class TestFolder:IDisposable
     {
         internal string Path {get;}=Directory.CreateTempSubdirectory("tjra-update-test-").FullName;

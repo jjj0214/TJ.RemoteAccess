@@ -23,20 +23,42 @@ internal static class ManagerCore
     {
         var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = 1024 * 1024 };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.10");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("TJRA-DirectoryManager/0.5.13");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return http;
     }
-    internal static async Task HealthAsync()
+    internal sealed record DirectoryHealth(bool? ShortIds,bool? AutoEnrollment);
+    internal static async Task<DirectoryHealth> HealthAsync()
     {
         using var http = CreateHttp();
         using var doc = JsonDocument.Parse(await http.GetStringAsync(Origin + "/health"));
-        var h = doc.RootElement;
+        return ParseDirectoryHealth(doc.RootElement);
+    }
+    internal static bool? ParseHealth(JsonElement h) => ParseDirectoryHealth(h).ShortIds;
+    internal static DirectoryHealth ParseDirectoryHealth(JsonElement h)
+    {
         if (h.GetProperty("status").GetString() != "ready" ||
             h.GetProperty("relay").ValueKind != JsonValueKind.False ||
             h.GetProperty("enrollment").ValueKind != JsonValueKind.True)
             throw new InvalidDataException("Expected trusted HTTPS ready / relay=false / enrollment=true.");
+        bool? OptionalFlag(string name)
+        {
+            if (!h.TryGetProperty(name,out var flag)) return null;
+            return flag.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => throw new InvalidDataException("Invalid Directory health field: "+name)
+            };
+        }
+        return new DirectoryHealth(OptionalFlag("shortIds"),OptionalFlag("autoEnrollment"));
     }
+    internal static string ShortIdStatus(bool? enabled) => enabled switch
+    {
+        true => "ENABLED",
+        false => "DISABLED",
+        null => "NOT_REPORTED"
+    };
     private static async Task<JsonDocument> ApiAsync(HttpClient http, string path) =>
         JsonDocument.Parse(await http.GetStringAsync("https://api.github.com/repos/" + Repository + "/" + path));
     internal static async Task<DirectoryArtifact> FindAsync(long run, string branch)
@@ -154,6 +176,33 @@ internal static class ManagerCore
             "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"];
     }
+    // Interactive access is separate from the bounded noninteractive update
+    // runner. Use the existing key and verified host, not a shell command string.
+    internal static List<string> InteractiveSshArguments(string key)
+    {
+        var args = SshOptions(key);
+        args[args.IndexOf("BatchMode=yes")] = "BatchMode=no";
+        args.AddRange(["-o", "PreferredAuthentications=publickey",
+            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+            "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "-o", "ProxyCommand=none",
+            "-o", "ProxyJump=none", "-tt", SshTarget]);
+        return args;
+    }
+
+    internal static void OpenInteractiveSsh(string key)
+    {
+        var arguments = InteractiveSshArguments(key);
+        var start = new ProcessStartInfo(OpenSsh("ssh.exe"))
+        {
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Normal
+        };
+        foreach (string argument in arguments) start.ArgumentList.Add(argument);
+        // OS console handles the key passphrase and SSH I/O. Do not capture,
+        // persist or treat terminal output as an authenticated Manager result.
+        using var terminal = Process.Start(start) ?? throw new IOException("Could not launch Windows OpenSSH.");
+    }
+
     internal static Task<string> RunAsync(string executable, IEnumerable<string> args,
         TimeSpan timeout, string? input = null, string? binaryOutput = null) =>
         ManagerProcess.RunAsync(executable, args, timeout, input, binaryOutput);

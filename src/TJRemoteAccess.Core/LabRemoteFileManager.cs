@@ -176,6 +176,8 @@ internal sealed class LabRemoteFileAccessPolicy
     internal bool Upload => RootUnchanged && _settings.AllowRemoteFileUpload;
     internal bool Download => RootUnchanged && _settings.AllowRemoteFileDownload;
     internal bool Changes => Browse && _settings.AllowRemoteFileChanges;
+    internal bool Preapproved => RootUnchanged && _settings.PreapproveSharedFileTransfers &&
+        !string.IsNullOrWhiteSpace(_settings.RemoteFileRoot);
 
     internal static string ValidateRoot(string? configured)
     {

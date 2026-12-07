@@ -18,6 +18,7 @@ internal static class LabDisplayWire
     internal const int TileSize = 256;
     internal const int MaxWidth = 4096, MaxHeight = 2304, MaxPixels = 9_000_000;
     internal const int MaxTileBytes = 300_000, MaxBatchBytes = 1_048_576;
+    internal const int TargetBatchBytes = 262_144; // keep control/heartbeat interleave opportunities
     private const int Header = 18, Entry = 6;
     private static readonly byte[] PngSignature = [137,80,78,71,13,10,26,10];
 
@@ -112,7 +113,7 @@ internal static class LabDisplayWire
                 byte[] png = current.Tiles[changes[cursor]].Png;
                 var bounds = Bounds(current.Width, current.Height, changes[cursor]);
                 ValidatePng(png, bounds.Width, bounds.Height);
-                if (size + Entry + png.Length > MaxBatchBytes) break;
+                if (cursor > first && size + Entry + png.Length > TargetBatchBytes) break;
                 size += Entry + png.Length;
                 cursor++;
             }

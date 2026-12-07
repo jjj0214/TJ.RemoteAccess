@@ -172,6 +172,25 @@ public sealed class LabTransportLimitsTests
     }
 
     [Fact]
+    public async Task OrdinaryPointerMotionDoesNotQueueAheadOfReliableButtonTransition()
+    {
+        using var output=new MemoryStream();
+        using var writer=new SemaphoreSlim(0,1);
+        var click=LabWire.WriteAsync(output,writer,LabMessage.Pointer,LabWire.Pointer(123,456,1),CancellationToken.None);
+        Assert.False(await LabWire.TryWritePointerMoveAsync(output,writer,LabWire.Pointer(55,66,0),CancellationToken.None));
+        Assert.Equal(0,output.Length);
+        writer.Release();
+        await click;
+        await LabWire.WriteAsync(output,writer,LabMessage.Pointer,LabWire.Pointer(123,456,0),CancellationToken.None);
+        Assert.True(await LabWire.TryWritePointerMoveAsync(output,writer,LabWire.Pointer(789,999,0),CancellationToken.None));
+        output.Position=0;
+        Assert.Equal((byte)1,LabWire.ParsePointer((await LabWire.ReadAsync(output,CancellationToken.None)).Payload).Buttons);
+        Assert.Equal((byte)0,LabWire.ParsePointer((await LabWire.ReadAsync(output,CancellationToken.None)).Payload).Buttons);
+        Assert.Equal((ushort)789,LabWire.ParsePointer((await LabWire.ReadAsync(output,CancellationToken.None)).Payload).X);
+        Assert.Equal(output.Length,output.Position);
+    }
+
+    [Fact]
     public async Task ControlHeartbeatOvertakesWaitingFileChunkAtPacketBoundary()
     {
         using var output=new MemoryStream();

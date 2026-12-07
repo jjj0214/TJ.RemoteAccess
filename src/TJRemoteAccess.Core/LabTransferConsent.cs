@@ -6,42 +6,70 @@ namespace TJ.RemoteAccess.Lab;
 
 internal static class LabTransferConsent
 {
-    internal static async Task<bool> ApproveUploadAsync(Form owner, LabFileOffer offer,
-        string peerDescription, CancellationToken stop, string? sharedRoot = null)
+    internal static Task<bool> ApproveUploadAsync(Form owner, LabFileOffer offer,
+        string peerDescription, CancellationToken stop, string? sharedRoot = null, Func<bool>? authorized = null) =>
+        RequestApprovalAsync(owner,
+            "An authenticated remote Viewer requests to SEND a file to this PC.\n\n" +
+            "Viewer: " + peerDescription + "\nFile: " + offer.FileName +
+            "\nSize: " + offer.Length.ToString("N0") + " bytes\nDestination: " +
+            (sharedRoot ?? LabFileReceiver.ServerReceivedDirectory) +
+            (offer.TargetFolder.Length == 0 ? "" : "/" + offer.TargetFolder) +
+            "\n\nApprove this transfer?", "TJ.RemoteAccess - Incoming file",
+            authorized ?? (() => !stop.IsCancellationRequested), stop);
+
+    internal static async Task<bool> RequestApprovalAsync(Form owner,string question,string title,
+        Func<bool> authorized,CancellationToken stop)
     {
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (owner.IsDisposed || !owner.IsHandleCreated) return false;
+        if (owner.IsDisposed || !owner.IsHandleCreated || stop.IsCancellationRequested || !authorized()) return false;
+        var completion=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        long expires=Environment.TickCount64+45_000;
         try
         {
             owner.BeginInvoke(new Action(() =>
             {
                 try
                 {
-                    if (owner.IsDisposed) { completion.TrySetResult(false); return; }
-                    var choice = MessageBox.Show(owner,
-                        "An authenticated remote Viewer requests to SEND a file to this PC.\n" +
-                        "Server approval is required for every transfer.\n\n" +
-                        "Viewer: " + peerDescription + "\n" +
-                        "File: " + offer.FileName + "\nSize: " + offer.Length.ToString("N0") +
-                        " bytes\nDestination: " +
-                        (sharedRoot ?? LabFileReceiver.ServerReceivedDirectory) +
-                        (offer.TargetFolder.Length == 0 ? "" : "/" + offer.TargetFolder) +
-                        "\n\nApprove?",
-                        "TJ.RemoteAccess - Incoming file",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                        MessageBoxDefaultButton.Button2);
-                    completion.TrySetResult(choice == DialogResult.Yes);
+                    if(owner.IsDisposed||stop.IsCancellationRequested||!authorized()||Environment.TickCount64>=expires)
+                    {completion.TrySetResult(false);return;}
+                    using var dialog=new Form {
+                        Text=title,TopMost=true,StartPosition=FormStartPosition.CenterScreen,
+                        Width=580,Height=340,MinimizeBox=false,MaximizeBox=false,
+                        AutoScaleMode=AutoScaleMode.Dpi
+                    };
+                    var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=3};
+                    layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+                    layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    var text=new TextBox {Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Dock=DockStyle.Fill,Text=question};
+                    var countdown=new Label {AutoSize=true};
+                    var actions=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft};
+                    var deny=new Button {Text="Deny",AutoSize=true,DialogResult=DialogResult.No};
+                    var approve=new Button {Text="Approve",AutoSize=true,DialogResult=DialogResult.Yes};
+                    actions.Controls.Add(deny);actions.Controls.Add(approve);
+                    layout.Controls.Add(text,0,0);layout.Controls.Add(countdown,0,1);layout.Controls.Add(actions,0,2);
+                    dialog.Controls.Add(layout);dialog.AcceptButton=deny;dialog.CancelButton=deny;
+                    using var timer=new System.Windows.Forms.Timer {Interval=200};
+                    void Refresh()
+                    {
+                        long remaining=expires-Environment.TickCount64;
+                        if(remaining<=0||stop.IsCancellationRequested||!authorized()||owner.IsDisposed||completion.Task.IsCompleted)
+                        {dialog.DialogResult=DialogResult.No;dialog.Close();return;}
+                        countdown.Text="Approval expires in "+((remaining+999)/1000)+" seconds.";
+                    }
+                    timer.Tick+=(_,_)=>Refresh();
+                    dialog.Shown+=(_,_)=>{deny.Focus();Refresh();};
+                    timer.Start();
+                    var answer=owner.Visible&&owner.WindowState!=FormWindowState.Minimized?
+                        dialog.ShowDialog(owner):dialog.ShowDialog();
+                    timer.Stop();
+                    completion.TrySetResult(answer==DialogResult.Yes&&authorized()&&!stop.IsCancellationRequested&&Environment.TickCount64<expires);
                 }
-                catch (Exception e) { completion.TrySetException(e); }
+                catch(Exception ex){completion.TrySetException(ex);}
             }));
-            return await completion.Task.WaitAsync(TimeSpan.FromMinutes(2), stop)
-                .ConfigureAwait(false);
+            return await completion.Task.WaitAsync(TimeSpan.FromSeconds(50),stop).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or
-            TimeoutException or OperationCanceledException)
-        {
-            return false;
-        }
+        catch(Exception ex)when(ex is InvalidOperationException or ObjectDisposedException or TimeoutException or OperationCanceledException)
+        {completion.TrySetResult(false);return false;}
     }
 
     internal static async Task<string?> SelectServerFileAsync(Form owner,

@@ -1160,4 +1160,61 @@ public class LabIdDirectoryTests
         }
         finally { folder.Delete(true); }
     }
+
+    [Fact]
+    public async Task AutomaticEnrollmentRequiresSignedLeasePersistsAliasAndHonorsRevocation()
+    {
+        using var cert=TestServerCertificate();
+        using var other=TestServerCertificate();
+        string pin=LabCertificates.Hash(cert);
+        var folder=Directory.CreateTempSubdirectory("tjra-auto-enroll-");
+        string enrollmentPath=Path.Combine(folder.FullName,"enrollment.json");
+        string aliasPath=Path.Combine(folder.FullName,"short-ids.json");
+        var state=new LabEnrollmentStore(enrollmentPath);
+        state.Initialize();
+        new LabShortIdStore(aliasPath).Initialize();
+        try
+        {
+            await using var app=LabIdDirectoryHost.Create([],builder=>{
+                builder.Configuration["Directory:EnrollmentStatePath"]=enrollmentPath;
+                builder.Configuration["Directory:ShortIdStatePath"]=aliasPath;
+                builder.Configuration["Directory:AutoEnrollment"]="true";
+                builder.WebHost.ConfigureKestrel(o=>o.Listen(IPAddress.Loopback,0,l=>l.UseHttps(cert)));
+            });
+            using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await app.StartAsync(stop.Token);
+            try
+            {
+                using var handler=new HttpClientHandler {
+                    AllowAutoRedirect=false,UseProxy=false,
+                    ServerCertificateCustomValidationCallback=(_,remote,_,_)=>remote is not null&&LabCertificates.Hash(remote)==pin
+                };
+                using var client=new LabIdDirectoryClient(Assert.Single(app.Urls),handler);
+                var now=DateTimeOffset.UtcNow;
+                var lease=LabIdDirectory.CreateLease(cert,"192.168.1.20",15544,0,now,externalP2p:true,interactive:true);
+                var forged=LabIdDirectory.CreateLease(other,"192.168.1.21",15544,0,now) with {Signature=lease.Signature};
+                var bad=await Assert.ThrowsAsync<HttpRequestException>(()=>client.RegisterAsync(forged,stop.Token));
+                Assert.Equal(HttpStatusCode.BadRequest,bad.StatusCode);
+                Assert.Empty(state.ListPins());
+                var alias=await client.RegisterAsync(lease,stop.Token);
+                Assert.NotNull(alias);
+                Assert.True(new LabEnrollmentStore(enrollmentPath).IsEnrolled(pin));
+                Assert.Equal(pin,(await client.ResolveAsync(alias,pin,stop.Token))!.Pin);
+                Assert.Equal(alias,new LabShortIdStore(aliasPath).GetOrCreate(pin).ShortId);
+                Assert.True(state.Revoke(pin,now));
+                Assert.Null(await client.LookupShortIdAsync(alias,pin,stop.Token));
+                await Assert.ThrowsAsync<IOException>(()=>client.ResolveAsync(alias,pin,stop.Token));
+                var denied=await Assert.ThrowsAsync<HttpRequestException>(()=>client.RegisterAsync(lease,stop.Token));
+                Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
+                Assert.False(new LabEnrollmentStore(enrollmentPath).TryAutoEnroll(lease,now));
+                Assert.Empty(state.ListPins());
+                var code=state.Issue(now);
+                await client.EnrollAsync(cert,code,stop.Token);
+                var fresh=LabIdDirectory.CreateLease(cert,"192.168.1.20",15544,0,now.AddSeconds(1),externalP2p:true,interactive:true);
+                Assert.Equal(alias,await client.RegisterAsync(fresh,stop.Token));
+            }
+            finally {await app.StopAsync(CancellationToken.None);}
+        }
+        finally {folder.Delete(true);}
+    }
 }

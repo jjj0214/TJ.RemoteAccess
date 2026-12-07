@@ -132,6 +132,12 @@ internal sealed class ManagerForm : Form
         var currentFolder=new Button{Text="Open current app folder",AutoSize=true};
         currentFolder.Click+=(_,_)=>OpenAppFolder(AppContext.BaseDirectory);
         appUpdates.Controls.Add(currentFolder);
+        appUpdates.Controls.Add(DesktopUi.Heading("Server / Viewer packages"));
+        Add(appUpdates, "Compact Installer...", () => {
+            TJ.RemoteAccess.Updates.DesktopUpdateDialog.Show(this,
+                TJ.RemoteAccess.Updates.DesktopUpdateKind.Product,downloadOnly:true);
+            return Task.CompletedTask;
+        });
         operations.Controls.Add(DesktopUi.Heading("Directory operations"));
         Add(operations, "Check status", async () => {
             output.Text = "Checking server over SSH...";
@@ -139,10 +145,24 @@ internal sealed class ManagerForm : Form
             SetCurrent(check);
             output.Text = check;
             SetProgress("Checking external trusted HTTPS");
-            await ManagerCore.HealthAsync();
+            var health = await ManagerCore.HealthAsync();
             output.AppendText("\r\nEXTERNAL_HTTPS=READY (not a P2P acceptance test)");
+            output.AppendText("\r\nSHORT_IDS=" + ManagerCore.ShortIdStatus(health.ShortIds));
+            output.AppendText("\r\nAUTO_ENROLLMENT=" + ManagerCore.ShortIdStatus(health.AutoEnrollment));
             if (Field(check, "HEALTH") != "READY") throw new IOException("Server internal health is not READY.");
             SetHealth("Directory READY / HTTPS verified",DesktopUi.Good);
+        });
+        Add(operations, "Open SSH terminal...", () => {
+            if (!Confirm("Open an interactive SSH terminal to " + ManagerCore.SshTarget +
+                " using the selected key?\r\n\r\nNo remote command will run automatically. " +
+                "Commands you enter affect the live server. Finish the terminal session before " +
+                "running other Directory operations.")) return Task.CompletedTask;
+            ManagerCore.OpenInteractiveSsh(Key());
+            SetHealth("SSH terminal launched / check status after use", DesktopUi.Warning);
+            output.Text = "SSH_TERMINAL_LAUNCHED (connection not verified)\r\n" +
+                "Authenticate in the separate OpenSSH window. Type exit to disconnect.\r\n" +
+                "Run Check status again after any manual server changes.";
+            return Task.CompletedTask;
         });
         Add(operations, "Registered Servers", async () => {
             var pins = await PinsAsync();
@@ -465,7 +485,7 @@ internal sealed class ManagerForm : Form
                 "Open download page" or "Choose ZIP" => hasArtifact,
                 "Download (GitHub CLI)" => hasArtifact&&File.Exists(TJ.RemoteAccess.Updates.DesktopUpdateCatalog.GitHubCli),
                 "Update Directory..." => hasKey&&hasArtifact&&verified,
-                "Check status" or "Registered Servers" or "Issue code" or "Revoke registration" or "Recent logs" or "Restart Directory..." or "Rollback Directory..." =>hasKey,
+                "Open SSH terminal..." or "Check status" or "Registered Servers" or "Issue code" or "Revoke registration" or "Recent logs" or "Restart Directory..." or "Rollback Directory..." =>hasKey,
                 _=>true
             };
             button.Enabled=allowed;
@@ -512,7 +532,14 @@ internal sealed class ManagerForm : Form
         output.Text = result + "\r\n";
         for (int i = 0; i < 4; i++)
         {
-            try { await ManagerCore.HealthAsync(); output.AppendText("EXTERNAL_HTTPS=READY\r\n"); SetHealth("External HTTPS verified / check internal status",DesktopUi.Good); return; }
+            try
+            {
+                var health=await ManagerCore.HealthAsync();
+                output.AppendText("EXTERNAL_HTTPS=READY\r\nSHORT_IDS=" + ManagerCore.ShortIdStatus(health.ShortIds) +
+                    "\r\nAUTO_ENROLLMENT=" + ManagerCore.ShortIdStatus(health.AutoEnrollment) + "\r\n");
+                SetHealth("External HTTPS verified / check internal status",DesktopUi.Good);
+                return;
+            }
             catch (Exception ex) when (i < 3 && ex is HttpRequestException or TaskCanceledException or InvalidDataException)
             { await Task.Delay(2000); }
             catch (Exception) { break; }

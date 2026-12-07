@@ -49,7 +49,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/manager-test-results/manager.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 57 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
+          if ([int]$counts.total -lt 73 -or [int]$counts.passed -ne [int]$counts.total) { throw 'Manager tests did not fully execute.' }
       - name: Publish standalone .NET 10 LTS Windows x64 Manager
         shell: pwsh
         run: |
@@ -63,7 +63,7 @@ jobs:
           if ($other.Count -ne 0) { throw 'Expected a self-contained single executable' }
           $p = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw 'Published Manager resource startup test failed' }
-          & ./tools/Test-TJRemoteAccess-ManagerAppHandoff.ps1 -Executable $exe -Version '0.5.12'
+          & ./tools/Test-TJRemoteAccess-ManagerAppHandoff.ps1 -Executable $exe -Version '0.5.13'
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           "$hash  TJ.RemoteAccess.DirectoryManager.exe" | Set-Content -Encoding ascii "$exe.sha256"
           Copy-Item LICENSE -Destination $dest
@@ -73,7 +73,7 @@ jobs:
           Copy-Item docs/UI_UX_0_5_14_KO.md -Destination $dest
           git archive --format=zip "--output=$dest/source.zip" $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.12-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true; distribution='single-file' } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.13-preview'; runtime='net10.0-windows'; sha256=$hash; bytes=(Get-Item $exe).Length; unsigned=$true; distribution='single-file' } | ConvertTo-Json | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
       - name: Publish alternative ordinary self-contained folder
         shell: pwsh
         run: |
@@ -91,7 +91,7 @@ jobs:
             @{ path=[IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash; bytes=$_.Length }
           })
           $files | ForEach-Object { "$($_.sha256)  $($_.path)" } | Set-Content -Encoding utf8 "$dest/SHA256SUMS"
-          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.12-preview'; runtime='net10.0-windows'; unsigned=$true; distribution='folder'; files=$files } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
+          @{ sourceRevision=$env:GITHUB_SHA; version='0.5.13-preview'; runtime='net10.0-windows'; unsigned=$true; distribution='folder'; files=$files } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$dest/manager-manifest.json"
           Copy-Item LICENSE -Destination $dest
           Copy-Item docs/DIRECTORY_MANAGER_0_5_9_KO.md -Destination $dest
           Copy-Item docs/PRESENCE_UPDATE_0_5_12_KO.md -Destination $dest
@@ -134,14 +134,14 @@ jobs:
       - name: Upload Directory Manager standalone EXE
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.12-Directory-Manager-win-x64
+          name: TJ.RemoteAccess-0.5.13-Directory-Manager-win-x64
           path: out/manager-dist/
           if-no-files-found: error
           retention-days: 14
       - name: Upload Directory Manager folder distribution
         uses: actions/upload-artifact@v4
         with:
-          name: TJ.RemoteAccess-0.5.12-Directory-Manager-Folder-win-x64
+          name: TJ.RemoteAccess-0.5.13-Directory-Manager-Folder-win-x64
           path: out/manager-folder-dist/
           if-no-files-found: error
           retention-days: 14

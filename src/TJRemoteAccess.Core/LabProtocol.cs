@@ -24,7 +24,7 @@ internal enum LabDisplayMode : byte { Performance = 0, Balanced = 1, SharpText =
 internal sealed record LabDisplaySettings(LabDisplayMode Mode, byte Quality, byte Fps)
 {
     internal static LabDisplaySettings Legacy => new(LabDisplayMode.Performance,65,6);
-    internal static LabDisplaySettings Sharp => new(LabDisplayMode.SharpText,90,8);
+    internal static LabDisplaySettings Sharp => new(LabDisplayMode.SharpText,90,12);
     internal bool UsesTiles => Mode is LabDisplayMode.SharpText or LabDisplayMode.Lossless;
     internal byte[] Encode()
     {
@@ -200,6 +200,12 @@ internal static class LabWire
     internal static Task<bool> TryWriteLatestFrameAsync(Stream stream, SemaphoreSlim writeMutex,
         ReadOnlyMemory<byte> body, CancellationToken stop) =>
         WritePacketAsync(stream, writeMutex, LabMessage.JpegFrame, body, stop, true, SessionWriteTimeout);
+
+    // Coalesce pure pointer movement at a busy transport boundary. Button
+    // transitions and key events still use the reliable ordered control path.
+    internal static Task<bool> TryWritePointerMoveAsync(Stream stream, SemaphoreSlim writeMutex,
+        ReadOnlyMemory<byte> body, CancellationToken stop) =>
+        WritePacketAsync(stream,writeMutex,LabMessage.Pointer,body,stop,true,SessionWriteTimeout);
 
     internal static Task<bool> TryWriteDisplayTilesAsync(Stream stream, SemaphoreSlim writeMutex,
         ReadOnlyMemory<byte> body, CancellationToken stop) =>

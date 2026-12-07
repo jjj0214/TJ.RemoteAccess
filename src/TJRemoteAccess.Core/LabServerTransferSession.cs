@@ -126,10 +126,11 @@ internal sealed class LabServerTransferSession : IDisposable
                 if (_receive is not null || _sendOffer is not null)
                     throw new InvalidDataException("Another file transfer is active.");
                 LabFileOffer offer = LabFileTransfer.ParseOffer(packet.Payload);
-                bool allow = await LabTransferConsent.ApproveUploadAsync(_owner, offer, _peer,
-                    stop, _fileStore.Root).ConfigureAwait(false);
+                bool allow = (_filePolicy.Preapproved && _filePolicy.Upload) ||
+                    await LabTransferConsent.ApproveUploadAsync(_owner, offer, _peer,
+                        stop, _fileStore.Root, () => _authorized() && _filePolicy.Upload).ConfigureAwait(false);
                 // User approval does not survive a controller/desktop revocation.
-                allow = allow && _authorized() && !stop.IsCancellationRequested;
+                allow = allow && _authorized() && _filePolicy.Upload && !stop.IsCancellationRequested;
                 if (allow)
                 {
                     try { _receive = LabFileReceiver.ForServer(offer, _fileStore); }
@@ -196,7 +197,7 @@ internal sealed class LabServerTransferSession : IDisposable
                         UnauthorizedAccessException) { path = null; }
                 }
                 // The operator can take time to choose; recheck before disclosure.
-                if (!_authorized() || stop.IsCancellationRequested) path = null;
+                if (!_authorized() || !_filePolicy.Download || stop.IsCancellationRequested) path = null;
                 if (path is null)
                 {
                     await SendAsync(LabMessage.FileResult, LabFileTransfer.Decision(id, false), stop)
@@ -207,6 +208,8 @@ internal sealed class LabServerTransferSession : IDisposable
                 {
                     LabFileOffer offer = (await LabFileTransfer.OfferFromFileAsync(path, stop)
                         .ConfigureAwait(false)) with { Id = id };
+                    if (!_authorized() || !_filePolicy.Download || stop.IsCancellationRequested)
+                        throw new UnauthorizedAccessException("File access revoked during preparation.");
                     _sendOffer = offer;
                     _sendPath = path;
                     await SendAsync(LabMessage.FileOffer, LabFileTransfer.OfferBytes(offer), stop)

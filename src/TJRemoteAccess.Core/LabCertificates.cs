@@ -19,6 +19,8 @@ internal sealed class LabServerSettings
     public bool AllowRemoteFileUpload { get; set; } = true;
     public bool AllowRemoteFileDownload { get; set; } = true;
     public bool AllowRemoteFileChanges { get; set; } = true;
+    // Separate, explicit local opt-in for folder-only authenticated file access.
+    public bool PreapproveSharedFileTransfers { get; set; } = false;
 }
 internal sealed class LabViewerSettings
 {

@@ -72,10 +72,12 @@ internal static class DesktopUpdateDialog
         };
     }
     internal static bool Show(Form owner,DesktopUpdateKind kind,
-        Func<DesktopUpdate,string?,CancellationToken,Task>? restartManager=null)
+        Func<DesktopUpdate,string?,CancellationToken,Task>? restartManager=null,bool downloadOnly=false)
     {
+        if(downloadOnly && (kind!=DesktopUpdateKind.Product || restartManager is not null))
+            throw new ArgumentException("Download-only mode is for Compact Installer distribution.");
         using var form=new Form {
-            Text=kind==DesktopUpdateKind.Product?"TJ.RemoteAccess updates":"Directory Manager app updates",
+            Text=downloadOnly?"Download Compact Installer":kind==DesktopUpdateKind.Product?"TJ.RemoteAccess updates":"Directory Manager app updates",
             Font=new Font("Segoe UI",10),AutoScaleMode=AutoScaleMode.Dpi,AutoScaleDimensions=new SizeF(96,96),
             StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(760,460),MinimumSize=new Size(580,360),
             MinimizeBox=false,MaximizeBox=false
@@ -84,11 +86,11 @@ internal static class DesktopUpdateDialog
         form.ClientSize=new Size(840,510);
         using var lifetime=new CancellationTokenSource();
         var current=DesktopUpdateCatalog.InstalledVersion();
-        var prefs=DesktopUpdatePreferences.Load(kind);
+        var prefs=downloadOnly?new DesktopUpdatePreferences(DesktopUpdateCatalog.PreviewBranch,false):DesktopUpdatePreferences.Load(kind);
         var channel=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=270};
         channel.Items.AddRange(new object[]{DesktopUpdateCatalog.PreviewBranch,"main"});
         channel.SelectedItem=prefs.Channel;
-        var auto=new CheckBox { Text="Check automatically at startup",AutoSize=true,Checked=prefs.AutoCheck };
+        var auto=new CheckBox { Text="Check automatically at startup",AutoSize=true,Checked=prefs.AutoCheck,Visible=!downloadOnly };
         var status=new TextBox{Multiline=true,ReadOnly=true,Dock=DockStyle.Fill,ScrollBars=ScrollBars.Vertical};
         var check=new Button{Text="Check now",AutoSize=true};
         var browser=new Button{Text="Open Actions",AutoSize=true,Enabled=false};
@@ -107,11 +109,13 @@ internal static class DesktopUpdateDialog
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=5,AutoScroll=true};
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var note=new Label{AutoSize=true,MaximumSize=new Size(720,0),Text="Installed: "+current.ToString(3)+
+        var note=new Label{AutoSize=true,MaximumSize=new Size(720,0),Text=downloadOnly?
+            "Download the latest successful Server/Viewer Compact Installer to a folder you choose. Original ZIP, verified EXE and corresponding source are retained. No installation or remote server change. Unsigned preview; scan and review before use. GitHub CLI login or browser ZIP required.":
+            "Installed: "+current.ToString(3)+
             "-preview. Checks successful builds on the selected channel. Packages are unsigned previews. "+
             "Nothing is installed, executed or restarted without your approval. Review and scan verified files before using them."+
             (restartManager is null?"":" Update & Restart retains the old Manager and does not change the Oracle server.")};
-        var updateState=DesktopUi.Heading("Installed "+current.ToString(3)+" | Not checked",true);
+        var updateState=DesktopUi.Heading(downloadOnly?"Compact Installer | Not checked":"Installed "+current.ToString(3)+" | Not checked",true);
         note.ForeColor=DesktopUi.Muted;DesktopUi.Wrap(note,layout,42);
         status.MinimumSize=new Size(0,100);
         layout.Controls.Add(updateState,0,0);layout.Controls.Add(note,0,1);layout.Controls.Add(top,0,2);layout.Controls.Add(status,0,3);layout.Controls.Add(actions,0,4);
@@ -129,16 +133,20 @@ internal static class DesktopUpdateDialog
             channel.Enabled=check.Enabled=auto.Enabled=!busy;
             browser.Enabled=!busy && candidate is not null;
             bool newer=!busy && candidate is not null && candidate.Version>current;
-            download.Enabled=newer && File.Exists(DesktopUpdateCatalog.GitHubCli);
-            verify.Enabled=newer;
+            bool canDownload=!busy && candidate is not null && (downloadOnly || newer);
+            download.Enabled=canDownload && File.Exists(DesktopUpdateCatalog.GitHubCli);
+            verify.Enabled=canDownload;
             open.Enabled=!busy && staged is not null;
             restart.Enabled=newer && restartManager is not null && candidate!.Version>=new Version(0,5,11);
             close.Text=busy?"Cancel / close":"Close";
-            updateState.Text="Installed "+current.ToString(3)+" | "+(busy?"Working...":candidate is null?"Not checked / unavailable":candidate.Version>current?"Available "+candidate.PreviewVersion:"No newer version");
-            updateState.ForeColor=busy?DesktopUi.Warning:candidate is not null&&candidate.Version>current?DesktopUi.Good:DesktopUi.Ink;
+            updateState.Text=downloadOnly?
+                "Compact Installer | "+(busy?"Working...":candidate is null?"Not checked / unavailable":"Available "+candidate.PreviewVersion):
+                "Installed "+current.ToString(3)+" | "+(busy?"Working...":candidate is null?"Not checked / unavailable":candidate.Version>current?"Available "+candidate.PreviewVersion:"No newer version");
+            updateState.ForeColor=busy?DesktopUi.Warning:candidate is not null&&(downloadOnly||candidate.Version>current)?DesktopUi.Good:DesktopUi.Ink;
         }
         void Save()
         {
+            if(downloadOnly)return; // Do not overwrite the installed Product's updater preferences.
             try { new DesktopUpdatePreferences(channel.Text,auto.Checked).Save(kind); }
             catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException)
             { status.AppendText("\r\nPreferences could not be saved."); }
@@ -167,7 +175,7 @@ internal static class DesktopUpdateDialog
                 var found=await DesktopUpdateCatalog.FindAsync(kind,channel.Text,lifetime.Token);
                 if(form.IsDisposed)return;
                 candidate=found;
-                status.Text=(found.Version>current?"NEWER PREVIEW AVAILABLE":found.Version==current?"SAME VERSION":"SELECTED CHANNEL IS OLDER")+
+                status.Text=(downloadOnly?"COMPACT INSTALLER AVAILABLE":found.Version>current?"NEWER PREVIEW AVAILABLE":found.Version==current?"SAME VERSION":"SELECTED CHANNEL IS OLDER")+
                     "\r\nVersion: "+found.PreviewVersion+"\r\nSource: "+found.Revision+"\r\nRun: "+found.Run+
                     "\r\nArtifact: "+found.Name+"\r\nZIP SHA-256: "+found.Digest+
                     "\r\n\r\nNo automatic install. Download original Actions ZIP, or use your existing GitHub CLI login.";
@@ -176,13 +184,20 @@ internal static class DesktopUpdateDialog
         async Task Stage(bool fromCli)
         {
             var a=candidate;
-            if(a is null || a.Version<=current)return;
+            if(a is null || (!downloadOnly && a.Version<=current))return;
             string? path=null;
             if(!fromCli)
             {
                 using var pick=new OpenFileDialog{Filter="Original Actions ZIP|*.zip",CheckFileExists=true};
                 if(pick.ShowDialog(form)!=DialogResult.OK)return;
                 path=pick.FileName;
+            }
+            string? destination=null;
+            if(downloadOnly)
+            {
+                using var folder=new FolderBrowserDialog { Description="Choose where to save the verified Compact Installer and source files",UseDescriptionForTitle=true,ShowNewFolderButton=true };
+                if(folder.ShowDialog(form)!=DialogResult.OK)return;
+                destination=folder.SelectedPath;
             }
             if(MessageBox.Show(form,"Prepare unsigned preview "+a.PreviewVersion+" from revision "+a.Revision+
                 " in a separate folder? No application or service will be stopped or replaced.",
@@ -193,14 +208,18 @@ internal static class DesktopUpdateDialog
                 var confirmed=await DesktopUpdateCatalog.FindAsync(kind,a.Branch,lifetime.Token,a.Run);
                 if(confirmed!=a)throw new InvalidDataException("Reviewed artifact changed; check again.");
                 status.AppendText("\r\nVerifying ZIP and executable SHA-256...");
-                var result=fromCli?await DesktopUpdateCatalog.DownloadAsync(a,current,lifetime.Token):
-                    await DesktopUpdateCatalog.StageAsync(path!,a,current,lifetime.Token);
+                var result=downloadOnly?
+                    (fromCli?await DesktopUpdateCatalog.DownloadCompactAsync(a,destination!,lifetime.Token):
+                        await DesktopUpdateCatalog.SaveCompactAsync(path!,a,destination!,lifetime.Token)):
+                    (fromCli?await DesktopUpdateCatalog.DownloadAsync(a,current,lifetime.Token):
+                        await DesktopUpdateCatalog.StageAsync(path!,a,current,lifetime.Token));
                 if(form.IsDisposed)return;
                 staged=result;
-                status.Text="VERIFIED STAGING COMPLETE\r\n"+result.Executable+"\r\nEXE SHA-256: "+result.Digest+
+                status.Text=(downloadOnly?"VERIFIED COMPACT DOWNLOAD COMPLETE\r\n":"VERIFIED STAGING COMPLETE\r\n")+result.Executable+"\r\nEXE SHA-256: "+result.Digest+
                     "\r\n\r\nThe file is unsigned. Scan and review it."+
                     (kind==DesktopUpdateKind.Manager?" For Manager, use Update & Restart or close only Manager and copy the verified files to a durable folder; LocalAppData settings remain.":" Exit all current Server/Viewer/Setup processes (including tray) before installing.")+
-                    "\r\nStaging is temporary; retain the original downloaded package and corresponding source.";
+                    (downloadOnly?"\r\nOriginal Actions ZIP and verified files saved to: "+result.Folder:
+                        "\r\nStaging is temporary; retain the original downloaded package and corresponding source.");
             });
         }
         restart.Click+=async (_,_)=>{

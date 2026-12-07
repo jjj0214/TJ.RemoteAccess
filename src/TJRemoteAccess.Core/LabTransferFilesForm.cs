@@ -21,7 +21,7 @@ internal sealed class LabTransferFilesForm : Form
     private readonly Label _remotePathLabel = MakeCaption();
     private readonly Label _status = new() {
         AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Color.FromArgb(38, 56, 75), Text = "Server permission is required before browsing remote files."
+        ForeColor = Color.FromArgb(38, 56, 75), Text = "Loading shared folder. Local approval may be required (expires after 45 seconds)."
     };
     private readonly ProgressBar _progress = new() {
         Dock = DockStyle.Fill, Style = ProgressBarStyle.Blocks, Minimum = 0, Maximum = 100
@@ -93,7 +93,7 @@ internal sealed class LabTransferFilesForm : Form
             ForeColor = DesktopUi.Ink, AutoSize = true
         });
         top.Controls.Add(new Label {
-            Text = "Remote: Server-selected shared folder  ·  Controller required  ·  Individual Server approval",
+            Text = "Remote: Server-selected shared folder  ·  Controller required  ·  Server file-sharing policy",
             ForeColor = DesktopUi.Muted, AutoSize = true
         });
         layout.Controls.Add(top, 0, 0);
@@ -717,6 +717,7 @@ internal sealed class LabTransferFilesForm : Form
 
     private async Task BrowseRemoteAsync(string relative, CancellationToken stop)
     {
+        SetStatus("Loading remote folder / waiting for Server file policy. If prompted, approve locally within 45 seconds.");
         var reply = await ReadAllRemoteAsync(relative, stop);
         _remoteFolder = reply.Path;
         DisplayRemote(reply);

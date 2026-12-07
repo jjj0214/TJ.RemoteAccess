@@ -42,7 +42,16 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
                     'CapturePacket(', 'LabMessage.Wheel', '_options.ViewOnly',
                     'SetFullScreen(', 'LabViewerTransfers'):
             self.assertIn(key, viewer)
-        self.assertIn('return allowed && IsDesktopAvailable(frames, desktopGeneration)', server)
+        file_guard = server.split('bool FileAuthorized()', 1)[1].split('using var transfers', 1)[0]
+        self.assertIn('_controller == session && _sessions.Contains(session)', file_guard)
+        self.assertIn('!token.IsCancellationRequested', file_guard)
+        self.assertIn('if (!IsDesktopAvailable(frames,desktopGeneration)) return false;', file_guard)
+        self.assertIn('sessionPasswords.IsSessionAuthorized(passwordVerifier,true)', file_guard)
+        self.assertIn('_clientRoster.GetAuthorized(clientPin)', file_guard)
+        self.assertIn('!sessionPasswords.Current().Enabled', file_guard)
+        self.assertIn('peer, FileAuthorized, shareStore, sharePolicy', server)
+        self.assertIn('await pendingFile;', server)
+        self.assertIn('BeginFileOperation(packet);', server)
         self.assertIn('return permitted && IsDesktopAvailable(frames, desktopGeneration)', server)
         guard = server.split('private bool IsDesktopAvailable(', 1)[1].split('#endif', 1)[0]
         self.assertIn('M3InteractiveDesktopGuard.IsNormalInteractiveDesktop()', guard)
@@ -52,7 +61,7 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('LabWire.ParseWheel', server)
         self.assertIn('LabWire.ParseCaptureSettings', server)
         self.assertIn('JpegQuality = 90', opts)
-        self.assertIn('FramesPerSecond = 8', opts)
+        self.assertIn('FramesPerSecond = 12', opts)
         self.assertIn('Certificate', opts)
         self.assertNotIn('ClientCertificateThumbprint { get;', opts)
 

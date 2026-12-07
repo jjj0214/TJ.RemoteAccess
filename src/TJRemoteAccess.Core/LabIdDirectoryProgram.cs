@@ -55,6 +55,9 @@ internal static class LabIdDirectoryHost
             throw new InvalidOperationException("Open registration and managed enrollment cannot be combined.");
         if (allowed.Count == 0 && !open && enrollment is null)
             throw new InvalidOperationException("Configure an initialized enrollment state or enroll Server SHA-256 pins.");
+        bool autoEnrollment = string.Equals(builder.Configuration["Directory:AutoEnrollment"],"true",StringComparison.OrdinalIgnoreCase);
+        if (autoEnrollment && (open || enrollment is null))
+            throw new InvalidOperationException("Automatic enrollment requires the managed persistent enrollment store.");
         string? shortIdPath = builder.Configuration["Directory:ShortIdStatePath"];
         LabShortIdStore? shortIds = null;
         if (!string.IsNullOrWhiteSpace(shortIdPath))
@@ -90,6 +93,12 @@ internal static class LabIdDirectoryHost
                     }));
         });
         var app = builder.Build();
+        // New identities have a separate bounded issuance budget. Established
+        // Server renewals are not throttled by the new-enrollment budget.
+        var autoBudget = new FixedWindowRateLimiter(new FixedWindowRateLimiterOptions {
+            PermitLimit = 12, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true
+        });
+        app.Lifetime.ApplicationStopped.Register(autoBudget.Dispose);
         app.Use(async (ctx, next) => {
             ctx.Response.Headers.CacheControl = "no-store";
             if (!ctx.Request.IsHttps)
@@ -106,7 +115,7 @@ internal static class LabIdDirectoryHost
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                 System.Text.Json.JsonException or InvalidDataException)
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
-            return Results.Ok(new { status = "ready", relay = false, enrollment = enrollment is not null, shortIds = shortIds is not null });
+            return Results.Ok(new { status = "ready", relay = false, enrollment = enrollment is not null, shortIds = shortIds is not null, autoEnrollment });
         });
         if (enrollment is not null)
         {
@@ -130,7 +139,25 @@ internal static class LabIdDirectoryHost
         app.MapPost("/v1/leases", (LabIdLease lease, LabIdLeaseStore store, HttpContext ctx) => {
             try
             {
-                var registered = store.Register(lease, DateTimeOffset.UtcNow);
+                var now=DateTimeOffset.UtcNow;
+                if (autoEnrollment && !lease.Offline)
+                {
+                    // Verify proof of key possession before allocating any
+                    // persistent state. Enrollment is not Viewer authorization.
+                    var endpoint=LabIdDirectory.Verify(lease,now);
+                    if (!allowed.Contains(endpoint.Pin) && !enrollment!.IsEnrolled(endpoint.Pin))
+                    {
+                        // A previously issued alias with no current enrollment
+                        // may have been revoked by an older Directory. Never
+                        // automatically restore it merely because a lease returns.
+                        if (shortIds?.Find(endpoint.Id) is not null)
+                            return Results.StatusCode(StatusCodes.Status403Forbidden);
+                        using var permit=autoBudget.AttemptAcquire(1);
+                        if (!permit.IsAcquired) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+                        if (!enrollment.TryAutoEnroll(lease,now)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                    }
+                }
+                var registered = store.Register(lease,now);
                 if (shortIds is not null && !lease.Offline)
                 {
                     try { ctx.Response.Headers[LabShortId.Header] = shortIds.GetOrCreate(registered.Pin).ShortId; }
@@ -147,7 +174,7 @@ internal static class LabIdDirectoryHost
             { return Results.BadRequest(new { error = "Invalid or stale lease" }); }
             catch (UnauthorizedAccessException)
             { return Results.StatusCode(StatusCodes.Status403Forbidden); }
-            catch (InvalidOperationException)
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Text.Json.JsonException)
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
         });
         app.MapGet("/v1/leases/{id}", (string id, LabIdLeaseStore store) => {

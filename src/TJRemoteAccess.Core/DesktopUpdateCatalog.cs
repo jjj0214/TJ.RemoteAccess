@@ -112,9 +112,35 @@ internal static class DesktopUpdateCatalog
         if (a.Version<=installed) throw new InvalidDataException("Only a newer preview version may be staged. No downgrade or same-version replacement.");
     }
     internal static string GitHubCli => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GitHub CLI","gh.exe");
-    internal static async Task<StagedDesktopUpdate> DownloadAsync(DesktopUpdate a,Version installed,CancellationToken stop)
+    internal static Task<StagedDesktopUpdate> DownloadAsync(DesktopUpdate a,Version installed,CancellationToken stop)
     {
         RequireNewer(a,installed);
+        return DownloadZipAsync(a,zip=>StageAsync(zip,a,installed,stop),stop);
+    }
+
+    // Distribution mode is not an installed-version update. A Manager can
+    // download the same or older Product package for another computer, but
+    // cannot use this path to replace/execute an installed application.
+    private static void RequireCompactDestination(DesktopUpdate a,string destination)
+    {
+        if (a.Kind!=DesktopUpdateKind.Product)
+            throw new InvalidDataException("Only Compact Installer packages can be saved here.");
+        if (!Path.IsPathFullyQualified(destination) || !Directory.Exists(destination))
+            throw new DirectoryNotFoundException("Select an existing absolute download folder.");
+    }
+    internal static Task<StagedDesktopUpdate> DownloadCompactAsync(DesktopUpdate a,string destination,CancellationToken stop)
+    {
+        RequireCompactDestination(a,destination);
+        return DownloadZipAsync(a,zip=>SaveCompactAsync(zip,a,destination,stop),stop);
+    }
+    internal static Task<StagedDesktopUpdate> SaveCompactAsync(string zipPath,DesktopUpdate a,string destination,CancellationToken stop)
+    {
+        RequireCompactDestination(a,destination);
+        return StageVerifiedAsync(zipPath,a,stop,null,Path.GetFullPath(destination));
+    }
+    private static async Task<StagedDesktopUpdate> DownloadZipAsync(DesktopUpdate a,
+        Func<string,Task<StagedDesktopUpdate>> stage,CancellationToken stop)
+    {
         if (!File.Exists(GitHubCli)) throw new FileNotFoundException("GitHub CLI not installed at standard path. Use browser download and Verify ZIP.");
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(stop);
         string temp=Directory.CreateTempSubdirectory("TJRA-update-download-").FullName;
@@ -124,14 +150,19 @@ internal static class DesktopUpdateCatalog
             await ManagerProcess.RunAsync(GitHubCli,["api","--hostname","github.com","--method","GET",
                 "repos/"+Repository+"/actions/artifacts/"+a.Artifact+"/zip"],TimeSpan.FromMinutes(5),
                 binaryOutput:zip, cancellationToken:lifetime.Token).ConfigureAwait(false);
-            return await StageAsync(zip,a,installed,stop).ConfigureAwait(false);
+            return await stage(zip).ConfigureAwait(false);
         }
         finally { try { Directory.Delete(temp,true); } catch (IOException) {} catch (UnauthorizedAccessException) {} }
     }
-    internal static async Task<StagedDesktopUpdate> StageAsync(string zipPath,DesktopUpdate a,Version installed,
+    internal static Task<StagedDesktopUpdate> StageAsync(string zipPath,DesktopUpdate a,Version installed,
         CancellationToken stop,string? testRoot=null)
     {
         RequireNewer(a,installed);
+        return StageVerifiedAsync(zipPath,a,stop,testRoot,null);
+    }
+    private static async Task<StagedDesktopUpdate> StageVerifiedAsync(string zipPath,DesktopUpdate a,
+        CancellationToken stop,string? testRoot,string? downloadRoot)
+    {
         if (!AllowedBranch(a.Branch) || a.Name!=Name(a.Kind,a.Version) || !Hex(a.Revision,40) ||
             !Hex(a.Digest,64) || a.Bytes is <1 or >MaxZip) throw new InvalidDataException("Invalid reviewed update metadata.");
         await using var stream=new FileStream(zipPath,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.Asynchronous);
@@ -190,13 +221,19 @@ internal static class DesktopUpdateCatalog
         else _=Entry("LICENSE");
         // Create a new, isolated staging directory, never replace the current
         // installation or execute downloaded code. Preserve Internet zone on Windows.
-        string folder=Directory.CreateTempSubdirectory("TJRA-verified-update-").FullName;
-        if (testRoot is not null)
+        string folder;
+        if (downloadRoot is not null)
         {
-            Directory.Delete(folder);
+            folder=Path.Combine(downloadRoot,a.Name+"-"+Guid.NewGuid().ToString("N"));
+            if (Directory.Exists(folder)||File.Exists(folder)) throw new IOException("Download folder already exists.");
+            Directory.CreateDirectory(folder);
+        }
+        else if (testRoot is not null)
+        {
             folder=Path.Combine(testRoot,Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
         }
+        else folder=Directory.CreateTempSubdirectory("TJRA-verified-update-").FullName;
         try
         {
             string output=Path.Combine(folder,a.Exe);
@@ -237,6 +274,22 @@ internal static class DesktopUpdateCatalog
             if (a.Kind==DesktopUpdateKind.Manager)
                 foreach (string name in new[]{"DIRECTORY_MANAGER_0_5_9_KO.md","PRESENCE_UPDATE_0_5_12_KO.md","DIRECTORY_MANAGER_APP_UPDATE_0_5_11_KO.md","defender-scan.json"})
                     if (archive.GetEntry(name) is { } note) await CopyAsync(note,Path.Combine(folder,name)).ConfigureAwait(false);
+            if (downloadRoot is not null)
+            {
+                // Retain the original Actions ZIP (including all source/license
+                // material). Recheck the copied bytes before publishing the EXE.
+                string saved=Path.Combine(folder,a.Name+".zip");
+                stream.Position=0;
+                await using(var destination=new FileStream(saved,FileMode.CreateNew,FileAccess.Write,FileShare.None,65536,FileOptions.Asynchronous))
+                {
+                    await stream.CopyToAsync(destination,65536,stop).ConfigureAwait(false);
+                }
+                await using(var original=new FileStream(saved,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.Asynchronous))
+                    if(original.Length!=a.Bytes || !Convert.ToHexString(await SHA256.HashDataAsync(original,stop)).Equals(a.Digest,StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Saved Actions ZIP digest mismatch.");
+                if(OperatingSystem.IsWindows())
+                    await File.WriteAllTextAsync(saved+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n",stop).ConfigureAwait(false);
+            }
             stop.ThrowIfCancellationRequested();
             File.Move(pending,output);
             return new(folder,output,hash.ToUpperInvariant());
