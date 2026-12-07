@@ -16,13 +16,33 @@ public sealed class LabProtocolTests
         session.DisplayDecoded(2000);
         session.DisplayDecoded(6000);
         session.DisplayCoalesced();
-        session.DisplayPresented();
+        session.DisplayPresented(3000);
+        session.InputWritten(7000);
+        session.PointerMoveSkipped();
         now=3000;
         string report=session.DescribeDisplay();
         Assert.Contains("2 decoded, 1 presented, 1 UI replacements",report);
         Assert.Contains("0.5 presented updates/s (includes idle)",report);
         Assert.Contains("mean decode 4.0 ms",report);
         Assert.Contains("1.00 MiB image payload",report);
+        Assert.Contains("Decode P95 6.0 ms / max 6.0 ms (n=2)",report);
+        Assert.Contains("UI handoff (not paint) P95 3.0 ms",report);
+        Assert.Contains("Local TLS input write (not remote execution) P95 7.0 ms",report);
+        Assert.Contains("busy pointer moves skipped=1",report);
+    }
+
+    [Fact]
+    public void LatencyWindowRetainsOnlyRecentSamplesAndUsesNearestRank()
+    {
+        var window=new LabLatencyWindow();
+        Assert.Equal((0,0L,0L),window.Snapshot());
+        Assert.Equal("Input n/a",window.Describe("Input"));
+        window.Add(-1);
+        for(int i=1;i<=300;i++)window.Add(i*1000L);
+        // Retained range: 45..300 ms. ceil(256*0.95)=244.
+        Assert.Equal((256,288000L,300000L),window.Snapshot());
+        var another=new LabLatencyWindow();
+        Assert.Equal((0,0L,0L),another.Snapshot());
     }
 
 

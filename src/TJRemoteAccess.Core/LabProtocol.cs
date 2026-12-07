@@ -53,6 +53,46 @@ internal sealed class LabProtectedDesktopException : System.Security.Authenticat
     internal LabProtectedDesktopException() : base(UserMessage) { }
 }
 
+// Bounded recent latency samples. Never retain input values, image data or
+// absolute event timestamps. Values are durations from a monotonic clock.
+internal sealed class LabLatencyWindow
+{
+    internal const int Capacity=256;
+    private readonly long[] samples=new long[Capacity];
+    private int next,count;
+    private readonly object sync=new();
+
+    internal void Add(long microseconds)
+    {
+        if(microseconds<0)return;
+        lock(sync)
+        {
+            samples[next]=microseconds;
+            next=(next+1)%Capacity;
+            count=Math.Min(count+1,Capacity);
+        }
+    }
+    internal (int Count,long P95,long Max) Snapshot()
+    {
+        long[] copy;
+        lock(sync)
+        {
+            copy=new long[count];
+            Array.Copy(samples,copy,count);
+        }
+        if(copy.Length==0)return (0,0,0);
+        Array.Sort(copy);
+        int rank=(int)Math.Ceiling(copy.Length*0.95)-1;
+        return (copy.Length,copy[rank],copy[^1]);
+    }
+    internal string Describe(string label)
+    {
+        var sample=Snapshot();
+        return sample.Count==0?label+" n/a":
+            FormattableString.Invariant($"{label} P95 {sample.P95/1000.0:F1} ms / max {sample.Max/1000.0:F1} ms (n={sample.Count})");
+    }
+}
+
 // Per authenticated connection, never reused across reconnections.
 // Monotonic time avoids false timeouts caused by wall-clock changes.
 internal sealed class LabSessionHealth
@@ -69,20 +109,32 @@ internal sealed class LabSessionHealth
     private string? ended;
     private int uiPending;
     private long displayBytes, decodedFrames, presentedFrames, coalescedFrames, decodeMicroseconds;
+    private readonly LabLatencyWindow decodeLatency=new(), uiHandoffLatency=new(), inputWriteLatency=new();
+    private long skippedPointerMoves;
     internal void DisplayPacket(int bytes) => Interlocked.Add(ref displayBytes,bytes);
     internal void DisplayDecoded(long microseconds)
     {
         Interlocked.Add(ref decodeMicroseconds,Math.Max(0,microseconds));
+        decodeLatency.Add(microseconds);
         Interlocked.Increment(ref decodedFrames);
     }
-    internal void DisplayPresented() => Interlocked.Increment(ref presentedFrames);
+    internal void DisplayPresented(long handoffMicroseconds)
+    {
+        uiHandoffLatency.Add(handoffMicroseconds);
+        Interlocked.Increment(ref presentedFrames);
+    }
+    internal void InputWritten(long microseconds) => inputWriteLatency.Add(microseconds);
+    internal void PointerMoveSkipped() => Interlocked.Increment(ref skippedPointerMoves);
     internal void DisplayCoalesced() => Interlocked.Increment(ref coalescedFrames);
     internal string DescribeDisplay()
     {
         long decoded=Interlocked.Read(ref decodedFrames), presented=Interlocked.Read(ref presentedFrames);
         double seconds=Math.Max(0.001,(clock()-started)/1000.0);
         double decodeMs=decoded==0?0:Interlocked.Read(ref decodeMicroseconds)/1000.0/decoded;
-        return FormattableString.Invariant($"Display: {decoded} decoded, {presented} presented, {Interlocked.Read(ref coalescedFrames)} UI replacements; {presented/seconds:F1} presented updates/s (includes idle), mean decode {decodeMs:F1} ms, {Interlocked.Read(ref displayBytes)/1048576.0:F2} MiB image payload");
+        return FormattableString.Invariant($"Display: {decoded} decoded, {presented} presented, {Interlocked.Read(ref coalescedFrames)} UI replacements; {presented/seconds:F1} presented updates/s (includes idle), mean decode {decodeMs:F1} ms, {Interlocked.Read(ref displayBytes)/1048576.0:F2} MiB image payload")+
+            Environment.NewLine+decodeLatency.Describe("Decode")+"; "+uiHandoffLatency.Describe("UI handoff (not paint)")+
+            Environment.NewLine+inputWriteLatency.Describe("Local TLS input write (not remote execution)")+
+            "; busy pointer moves skipped="+Interlocked.Read(ref skippedPointerMoves).ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
     internal long RttMs => Interlocked.Read(ref rtt);
     internal bool TryQueueUi() => Interlocked.CompareExchange(ref uiPending,1,0)==0;

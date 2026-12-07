@@ -2089,6 +2089,7 @@ private LabViewerProfile? SelectedProfile =>
         object renderGate = new();
         Bitmap? pendingBitmap = null;
         string pendingCodec = "";
+        long pendingQueuedAt=0;
         bool renderPosted = false, retired = false;
         void QueueFrame(Bitmap bitmap, string codec)
         {
@@ -2098,6 +2099,7 @@ private LabViewerProfile? SelectedProfile =>
                 if (pendingBitmap is not null) { pendingBitmap.Dispose(); health.DisplayCoalesced(); }
                 pendingBitmap = bitmap;
                 pendingCodec = codec;
+                pendingQueuedAt=System.Diagnostics.Stopwatch.GetTimestamp();
                 if (renderPosted) return;
                 renderPosted = true;
             }
@@ -2107,10 +2109,11 @@ private LabViewerProfile? SelectedProfile =>
                 {
                     Bitmap? next;
                     string encoding;
+                    long queuedAt;
                     lock (renderGate)
                     {
                         next=pendingBitmap; pendingBitmap=null;
-                        encoding=pendingCodec; renderPosted=false;
+                        encoding=pendingCodec; queuedAt=pendingQueuedAt; renderPosted=false;
                     }
                     if (next is null) return;
                     if (IsDisposed || !_connected || _displayPaused || !ReferenceEquals(_tls,stream))
@@ -2128,7 +2131,7 @@ private LabViewerProfile? SelectedProfile =>
                     }
                     oldImage?.Dispose();
                     _frameCount++;
-                    health.DisplayPresented();
+                    health.DisplayPresented((long)(System.Diagnostics.Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds*1000));
                     if (changed || _frameCount%30==0)
                     {
                         _status.Text=$"Connected ({_role}) | {next.Width}x{next.Height} {encoding} | {_connectionRoute} | {health.State}";
@@ -2383,9 +2386,19 @@ private LabViewerProfile? SelectedProfile =>
         var health = _health;
         try
         {
+            bool input=type is LabMessage.Pointer or LabMessage.Key or LabMessage.Wheel;
+            long began=System.Diagnostics.Stopwatch.GetTimestamp();
             if(latestPointerMove && type==LabMessage.Pointer)
-                await LabWire.TryWritePointerMoveAsync(tls,writer,payload,token);
+            {
+                if(!await LabWire.TryWritePointerMoveAsync(tls,writer,payload,token))
+                {
+                    health?.PointerMoveSkipped();
+                    return;
+                }
+            }
             else await LabWire.WriteAsync(tls,writer,type,payload,token);
+            if(input && !token.IsCancellationRequested)
+                health?.InputWritten((long)(System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds*1000));
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException
                                    or ObjectDisposedException or InvalidOperationException)

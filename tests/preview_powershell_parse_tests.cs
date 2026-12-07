@@ -3,6 +3,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using Xunit;
 
 public sealed class TJRemoteAccessPowerShellParseTests
@@ -64,6 +65,53 @@ public sealed class TJRemoteAccessPowerShellParseTests
         await process.WaitForExitAsync(deadline.Token);
         Assert.True(process.ExitCode == 0,
             fileName + " PowerShell parser exit " + process.ExitCode + ": " + await stderr);
+    }
+
+    // Runs only the existing read-only process sampler, not a remote
+    // client, installer, service, or privileged desktop operation.
+    [Theory]
+    [InlineData("TJRemoteAccess","TJ.RemoteAccess.Viewer")]
+    [InlineData("TightVNC","tvnviewer")]
+    public async Task ResourceSamplerReportsMissingOrIncompleteEvidenceHonestly(string product,string expectedProcess)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string path=Path.Combine(SourceDirectory(),"tools","Measure-TJRemoteAccess-Preview.ps1");
+        var start=new ProcessStartInfo("powershell.exe") {
+            UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardOutput=true, RedirectStandardError=true
+        };
+        foreach(string arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-File",path,
+            "-Product",product,"-Target","Viewer","-DurationSeconds","5",
+            "-IntervalSeconds","1","-RequireSteadyState"})
+            start.ArgumentList.Add(arg);
+        using var process=Process.Start(start) ?? throw new InvalidOperationException("PowerShell unavailable.");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task<string> output=process.StandardOutput.ReadToEndAsync(deadline.Token);
+        Task<string> error=process.StandardError.ReadToEndAsync(deadline.Token);
+        await process.WaitForExitAsync(deadline.Token);
+        Assert.True(process.ExitCode is 0 or 2,await error);
+        using var document=JsonDocument.Parse(await output);
+        var root=document.RootElement;
+        Assert.Equal(product,root.GetProperty("Product").GetString());
+        var coverage=Assert.Single(root.GetProperty("ExpectedProcessCoverage").EnumerateArray());
+        Assert.Equal(expectedProcess,coverage.GetProperty("Process").GetString());
+        int observed=coverage.GetProperty("SamplesObserved").GetInt32();
+        int expected=coverage.GetProperty("SamplesExpected").GetInt32();
+        Assert.True(expected>=3);
+        Assert.InRange(observed,0,expected);
+        string? status=root.GetProperty("MeasurementStatus").GetString();
+        Assert.Contains(status,new[]{"NOT_OBSERVED","INCOMPLETE","STEADY_STATE_SAMPLES"});
+        Assert.Equal(status=="STEADY_STATE_SAMPLES"?0:2,process.ExitCode);
+        if(observed==0)Assert.Equal("NOT_OBSERVED",status);
+        if(status=="STEADY_STATE_SAMPLES")
+        {
+            Assert.Equal(expected,observed);
+            foreach(var summary in root.GetProperty("ProcessSummaries").EnumerateArray())
+            {
+                Assert.Equal(expected-1,summary.GetProperty("CpuIntervalCount").GetInt32());
+                Assert.InRange(summary.GetProperty("P95MachineCPUPercent").GetDouble(),0,100);
+            }
+        }
     }
 
     private static string SourceDirectory([CallerFilePath] string fileName = "") =>

@@ -237,6 +237,38 @@ public sealed class PreviewDisplayImagesTests
         Assert.Equal(Color.White.ToArgb(),target.GetPixel(800,450).ToArgb());
     }
 
+    [Fact]
+    public void SixtySyntheticFullHdCapturesEncodeAndPublishOnlyFiveChangedImages()
+    {
+        using var cache=new LabCaptureBuffers();
+        using var image=new Bitmap(1920,1080,PixelFormat.Format24bppRgb);
+        using(var g=Graphics.FromImage(image))g.Clear(Color.White);
+        var store=new LabSharedFrameStore();
+        byte[]? prior=null;
+        int encodes=0,updates=0;
+        long priorSequence=0;
+        for(int frame=0;frame<60;frame++)
+        {
+            if(frame%12==0)
+            {
+                using var g=Graphics.FromImage(image);
+                using var brush=new SolidBrush(Color.FromArgb(30+frame*3,60,120));
+                g.FillRectangle(brush,100,100,300,200);
+            }
+            byte[] jpeg=cache.EncodeJpeg(image,85);
+            if(!ReferenceEquals(prior,jpeg))encodes++;
+            long sequence=store.Publish(jpeg);
+            if(sequence!=priorSequence)updates++;
+            Assert.Equal((1920,1080),LabDisplayWire.JpegSize(jpeg));
+            prior=jpeg;
+            priorSequence=sequence;
+        }
+        // Deterministic work reduction, not a wall-clock or two-PC speed claim.
+        Assert.Equal(5,encodes);
+        Assert.Equal(5,updates);
+        Assert.Equal(5L,store.Latest!.Sequence);
+    }
+
     private static void AssertRgbEqual(Bitmap expected,Bitmap actual)
     {
         Assert.Equal(expected.Size,actual.Size);

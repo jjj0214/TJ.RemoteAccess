@@ -18,7 +18,7 @@ for concrete implementation blockers. The static audit never approves deployment
 
 ## Independent TJ.RemoteAccess preview (Windows x64, isolated test PCs only)
 
-- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.21-preview** `TJ.RemoteAccess.Server.exe`,
+- Product-facing solution: `TJ.RemoteAccess.sln` builds **0.5.22-preview** `TJ.RemoteAccess.Server.exe`,
   `TJ.RemoteAccess.Viewer.exe`, `TJ.RemoteAccess.Setup.exe`, an authenticated
   `TJRA.ControlService` + per-user Agent, and regression tests. It uses its
   own user configuration (`%LOCALAPPDATA%\\TJ.RemoteAccess`) and TCP 15544/
@@ -49,7 +49,7 @@ for concrete implementation blockers. The static audit never approves deployment
   certificate-bound `service-host enable --confirm-local-owner` enrollment are
   required. Default is status-only, and a Job object kills the Server if its
   user Agent dies. Winlogon, lock screen, UAC/secure desktop are **denied**.
-- **0.5.21-preview compact offline installer:**
+- **0.5.22-preview compact offline installer:**
   Native Inno Setup 6 produces ONE install EXE (no managed Installer runtime).
   Server/Viewer/Setup are .NET 10 framework-dependent, each apphost searches
   ONLY ../Runtime. Microsoft .NET 10.0.15 Core and WindowsDesktop runtime ZIPs
@@ -130,6 +130,18 @@ for concrete implementation blockers. The static audit never approves deployment
   0.5.21 reuses capture bitmaps and exact RGB comparisons to avoid re-encoding
   unchanged JPEG frames; Performance uses faster scaling and bounded JPEG adaptation.
   TightVNC 2.8.90 is the comparative performance target, not a measured claim.
+  0.5.22 adds bounded recent P95/maximum timings for JPEG/PNG decode,
+  Viewer UI handoff (not display scan-out), local TLS input writes (not remote
+  execution), and skipped busy pointer moves. No input content or pixels
+  are retained by these diagnostics. Comparative resource sampler:
+  run `Measure-TJRemoteAccess-Preview.ps1 -Product TJRemoteAccess` and the same
+  script with `-Product TightVNC`, using identical `-Target Server` or `-Target Viewer`,
+  `-DurationSeconds 120 -IntervalSeconds 2 -WarmupSeconds 10 -RequireSteadyState`.
+  Use the same machine, resolution, viewer count and workload, one product at a time.
+  Report CPU mean/P95/peak, working/private memory peaks, GDI and handle deltas;
+  `STEADY_STATE_SAMPLES` means stable process sampling, not performance parity.
+  Missing roles, process restart or missing CPU intervals produce incomplete evidence
+  (exit 2 with RequireSteadyState). Measure click-to-screen latency separately.
   Automatic clipboard: Viewer > Clipboard > Automatic text sync (this session).
   Both endpoints explicitly approve the current Controller session; newly copied
   Unicode text (up to 16 KiB) is exchanged on a 150 ms Viewer timer. Preexisting
