@@ -125,6 +125,8 @@ internal sealed partial class LabServerForm : Form
     private readonly CheckBox _followLog=new(){Text="Follow latest",Checked=true,AutoSize=true};
 #if TJRA_STANDALONE_PREVIEW
     private readonly TextBox _serverIdField=new(){ReadOnly=true,Width=330};
+    private readonly Label _serverIdCaption=DesktopUi.Heading("Server ID");
+    private readonly Button _qrServerId=new(){Text="QR",AutoSize=true,Enabled=false};
     private readonly Label _authBadge=DesktopUi.Heading("ID password: not checked");
     private readonly Button _idPasswordButton=new(){Text="ID password...",AutoSize=true};
 #endif
@@ -194,11 +196,12 @@ internal sealed partial class LabServerForm : Form
         state.Controls.AddRange(new Control[]{_runningBadge,_viewersBadge,_controllerBadge,_listenBadge});
         var identity=DesktopUi.Actions();
 #if TJRA_STANDALONE_PREVIEW
-        _serverIdField.Text=LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert)));
+        RefreshCachedShortId();
         _serverIdField.AccessibleName="Server ID";
-        identity.Controls.Add(DesktopUi.Heading("Server ID"));
+        identity.Controls.Add(_serverIdCaption);
         identity.Controls.Add(_serverIdField);
         identity.Controls.Add(_copyServerId);
+        identity.Controls.Add(_qrServerId);
         identity.Controls.Add(_authBadge);
 #endif
         var settingsRow=DesktopUi.Actions();
@@ -225,12 +228,14 @@ internal sealed partial class LabServerForm : Form
             _summary.Text + Environment.NewLine + _events.Text);
         // IP password remains independent from ID admission.
         _copyServerId.Click += (_, _) =>
-            LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))));
+            LabIdDialogs.CopyText(this, _serverIdField.Text);
+        _qrServerId.Click += (_,_) => { if (LabShortId.LooksLike(_serverIdField.Text)) LabIdDialogs.ShowShortIdQr(this,_serverIdField.Text); };
         _passwordButton.Click += (_, _) => ShowPasswordAccess();
         _idAccessButton.Click += (_, _) => {
             try {
                 LabIdDialogs.ConfigureServer(this, _serverCert, IdPasswordStatus, ShowIdPasswordAccess);
                 RefreshAuthenticationBadge();
+                if (!_running) RefreshCachedShortId();
                 Log("ID access settings checked. Stop/start Server to apply changes.");
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or
@@ -617,6 +622,40 @@ internal sealed partial class LabServerForm : Form
             _lanDiscoveryState = "Unavailable (see log)";
         Log(message);
     }
+    private void SetShortIdDisplay(string? alias,bool verified)
+    {
+        _serverIdField.Text = alias is null ?
+            LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))) :
+            LabShortId.Display(alias);
+        _serverIdCaption.Text = alias is null ? "Full Server ID" : verified ? "Server ID" : "Server ID (cached)";
+        _qrServerId.Enabled=alias is not null;
+    }
+    private void RefreshCachedShortId()
+    {
+        string? alias=null;
+        try
+        {
+            var settings=LabIdDialogs.LoadServer();
+            if(settings.Enabled)alias=LabIdDialogs.CachedShortId(settings.DirectoryUrl,LabCertificates.Hash(_serverCert));
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException or ArgumentException){}
+        SetShortIdDisplay(alias,false);
+    }
+    private void ReportShortId(CancellationToken token, string origin, string? alias)
+    {
+        if (IsDisposed || token.IsCancellationRequested) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action(() => ReportShortId(token, origin, alias))); }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        if (token.IsCancellationRequested) return;
+        try { LabIdDialogs.CacheShortId(origin,LabCertificates.Hash(_serverCert),alias); }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        { Log("Server ID display cache could not be saved."); }
+        SetShortIdDisplay(alias,true);
+    }
     private void ReportDirectoryState(CancellationToken token, string message)
     {
         if (IsDisposed || token.IsCancellationRequested) return;
@@ -738,7 +777,8 @@ internal sealed partial class LabServerForm : Form
                         await directory.PublishAsync(_serverCert, idSettings.AdvertisedAddress,
                             _settings.Port, passwordEnabled ? _settings.Port + 1 : 0,
                             message => ReportDirectoryState(token, message),
-                            token, externalP2p: externalP2p, interactive: externalP2p);
+                            token, externalP2p: externalP2p, interactive: externalP2p,
+                            shortIdChanged: alias => ReportShortId(token, idSettings.DirectoryUrl, alias));
                     }, token);
                 }
                 else if (idSettings.Enabled)
@@ -912,6 +952,7 @@ internal sealed partial class LabServerForm : Form
         StopRfb();
         _runningFrames = null;
         _directoryState = "Stopped";
+        RefreshCachedShortId();
         _p2pState = "Stopped";
         _lanDiscoveryState = "Stopped";
         _lanApprovalState = "Stopped";

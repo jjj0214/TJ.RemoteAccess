@@ -39,6 +39,59 @@ internal static class LabIdDialogs
         return settings;
     }
 
+    private sealed record ShortIdCache(string Directory, string Pin, string ShortId);
+    private static string ShortIdCachePath => Path.Combine(LabCertificates.ConfigDirectory, "server-short-id.json");
+
+    // Display cache only: never use this file as a TLS/Directory trust decision.
+    internal static string? CachedShortId(string origin, string pin)
+    {
+        try
+        {
+            if (!File.Exists(ShortIdCachePath) || new FileInfo(ShortIdCachePath).Length > 4096) return null;
+            var cache = LabCertificates.LoadSettings<ShortIdCache>(ShortIdCachePath);
+            if (cache.Directory != LabIdDirectory.DirectoryUri(origin).AbsoluteUri ||
+                cache.Pin != pin || string.IsNullOrEmpty(cache.ShortId)) return null;
+            return LabShortId.Normalize(cache.ShortId);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            InvalidDataException or System.Text.Json.JsonException or ArgumentException) { return null; }
+    }
+
+    internal static void CacheShortId(string origin, string pin, string? alias) =>
+        LabCertificates.WriteSettings(ShortIdCachePath, new ShortIdCache(
+            LabIdDirectory.DirectoryUri(origin).AbsoluteUri, pin, alias is null ? "" : LabShortId.Normalize(alias)));
+
+    internal static void ShowShortIdQr(IWin32Window owner, string alias)
+    {
+        string code = LabShortId.Normalize(alias);
+        bool[,] matrix = LabShortIdQr.Encode(code);
+        const int quiet=4, scale=9;
+        using var bitmap = new Bitmap((LabShortIdQr.Size+quiet*2)*scale,(LabShortIdQr.Size+quiet*2)*scale);
+        using(var g=Graphics.FromImage(bitmap))
+        {
+            g.Clear(Color.White);
+            for(int y=0;y<LabShortIdQr.Size;y++)for(int x=0;x<LabShortIdQr.Size;x++)
+                if(matrix[y,x])g.FillRectangle(Brushes.Black,(x+quiet)*scale,(y+quiet)*scale,scale,scale);
+        }
+        using var dialog=NewDialog("Server ID QR");
+        dialog.ClientSize=new Size(365,400);
+        var table=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(8)};
+        table.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var picture=new PictureBox{Image=bitmap,SizeMode=PictureBoxSizeMode.CenterImage,Dock=DockStyle.Fill};
+        var label=new Label{Text=LabShortId.Display(code),AutoSize=true,Anchor=AnchorStyles.None,
+            Font=new Font("Segoe UI",16,FontStyle.Bold)};
+        var note=new Label{Text="QR contains only the 10-digit ID. No password or certificate is encoded.",AutoSize=true,MaximumSize=new Size(330,0)};
+        var copy=new Button{Text="Copy ID",AutoSize=true,Anchor=AnchorStyles.None};
+        copy.Click+=(_,_)=>CopyText(dialog,code);
+        table.Controls.Add(picture,0,0);table.Controls.Add(label,0,1);table.Controls.Add(note,0,2);table.Controls.Add(copy,0,3);
+        dialog.Controls.Add(table);
+        dialog.ShowDialog(owner);
+        picture.Image=null;
+    }
+
     internal static void ConfigureServer(IWin32Window owner, X509Certificate2 certificate,
         Func<string> idPasswordStatus, Action<IWin32Window> configureIdPassword)
     {
@@ -95,7 +148,7 @@ internal static class LabIdDialogs
             { MessageBox.Show(dialog,ex.Message,"ID password settings",MessageBoxButtons.OK,MessageBoxIcon.Warning); }
         };
         var table = NewTable(8);
-        Row(table, "Server identity", idBar, 0);
+        Row(table, "Full Server identity", idBar, 0);
         Row(table, "ID password", passwordPanel, 1);
         Row(table, "Connection routes", modes, 2);
         Row(table, "HTTPS directory", directory, 3);
@@ -236,7 +289,7 @@ internal static class LabIdDialogs
     }
 
     internal sealed record ConnectRequest(string Directory, string Id, bool Password, bool TryLan,
-        bool P2p, string Stun, bool Interactive = false, string LanHint = "", string? ExpectedPin = null, string? ProfileId = null, bool SavedHint = false);
+        bool P2p, string Stun, bool Interactive = false, string LanHint = "", string? ExpectedPin = null, string? ProfileId = null, bool SavedHint = false, string ShortId = "");
 
     internal static ConnectRequest? PromptViewer(IWin32Window owner, string? selectedPin, bool certificateMode,
         string? initialTarget = null, string initialHint = "", bool openAdvanced = false)
@@ -264,7 +317,7 @@ internal static class LabIdDialogs
         {
             string origin = LabIdDirectory.DirectoryUri(lastDirectory).AbsoluteUri;
             string approvedStun = LabP2pPipe.ValidateStun(stunServer);
-            string normalizedId = LabIdDirectory.NormalizeId(quick.Value.Item1);
+            string normalizedId = LabShortId.NormalizeTarget(quick.Value.Item1);
             LabCertificates.WriteSettings(ViewerSettingsPath,
                 new LabIdAccessSettings(false, origin, LanEnabled: true,
                     P2pEnabled: true, StunServer: approvedStun));
@@ -319,7 +372,9 @@ internal static class LabIdDialogs
         if (!lan.Checked && !string.IsNullOrWhiteSpace(lanHint.Text)) throw new InvalidDataException("Enable LAN discovery for the LAN IP hint.");
         _ = LabLanDiscovery.ParseHint(lanHint.Text);
         if (externalBox.Checked) LabP2pPipe.ValidateStun(stun.Text.Trim());
-        string normalized = LabIdDirectory.NormalizeId(id.Text);
+        string normalized = LabShortId.NormalizeTarget(id.Text);
+        if (LabShortId.LooksLike(normalized) && url.Length == 0)
+            throw new InvalidDataException("A new short ID needs its HTTPS Directory; use the full ID for offline LAN.");
         LabCertificates.WriteSettings(ViewerSettingsPath,
             new LabIdAccessSettings(false, url, LanEnabled: lan.Checked,
                 P2pEnabled: externalBox.Checked, StunServer: stun.Text.Trim()));
@@ -345,8 +400,8 @@ internal static class LabIdDialogs
         table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var heading = new Label { Text = "Server ID", AutoSize = true };
-        var input = new TextBox { Text = id, Dock = DockStyle.Fill, MaxLength = 64 };
+        var heading = new Label { Text = "10-digit Server ID or full ID", AutoSize = true };
+        var input = new TextBox { Text = id, Dock = DockStyle.Fill, MaxLength = 64, PlaceholderText = "000-000-0000 or full ID" };
         var summary = new Label { Dock = DockStyle.Fill, Text =
             "Automatic local LAN or external direct P2P. Server approval or password required." + Environment.NewLine +
             "Directory: " + directory + Environment.NewLine + "STUN: " + stun };
@@ -421,7 +476,7 @@ internal static class LabIdDialogs
         connect.Click += (_, _) => {
             try
             {
-                _ = LabIdDirectory.NormalizeId(input.Text);
+                _ = LabShortId.NormalizeTarget(input.Text);
                 _ = LabIdDirectory.DirectoryUri(directory);
                 _ = LabP2pPipe.ValidateStun(stun);
                 dialog.DialogResult = DialogResult.OK;

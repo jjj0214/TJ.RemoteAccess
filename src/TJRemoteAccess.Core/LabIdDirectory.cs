@@ -24,6 +24,153 @@ internal sealed record LabIdAccessSettings(bool Enabled = false, string Director
     string AdvertisedAddress = "", bool LanEnabled = false, bool P2pEnabled = false,
     string StunServer = "", bool LanInteractiveEnabled = false, string RoutedNetworks = "");
 
+// Public routing alias, never a credential or a replacement for the TLS pin.
+internal sealed record LabShortIdBinding(string ShortId, string Pin)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string CanonicalId => LabIdDirectory.IdFromPin(Pin);
+}
+
+internal static class LabShortId
+{
+    internal const string Header = "X-TJRA-Short-Id";
+    internal static bool LooksLike(string? value) =>
+        value is { Length: <= 64 } &&
+        value.Replace("-", "").Replace(" ", "") is { Length: 10 } compact &&
+        compact.All(char.IsAsciiDigit);
+
+    internal static string Create(int number)
+    {
+        if (number is < 0 or >= 1_000_000_000) throw new ArgumentOutOfRangeException(nameof(number));
+        string digits = number.ToString("D9", CultureInfo.InvariantCulture);
+        int sum = 0;
+        for (int i = 0; i < digits.Length; i++)
+        {
+            int n = digits[i] - '0';
+            if (i % 2 == 0) { n *= 2; if (n > 9) n -= 9; }
+            sum += n;
+        }
+        return digits + ((10 - sum % 10) % 10).ToString(CultureInfo.InvariantCulture);
+    }
+    internal static string Normalize(string value)
+    {
+        if (!LooksLike(value)) throw new InvalidDataException("Enter a 10-digit Server ID.");
+        string id = value.Replace("-", "").Replace(" ", "");
+        int number = int.Parse(id[..9], CultureInfo.InvariantCulture);
+        if (Create(number) != id) throw new InvalidDataException("Server ID checksum is incorrect. Check the digits.");
+        return id;
+    }
+    internal static string NormalizeTarget(string value) => LooksLike(value) ?
+        Normalize(value) : LabIdDirectory.NormalizeId(value);
+    internal static string Display(string value)
+    {
+        string id = Normalize(value);
+        return id[..3] + "-" + id[3..6] + "-" + id[6..];
+    }
+    internal static string DisplayTarget(string value) => LooksLike(value) ? Display(value) : LabIdDirectory.DisplayId(value);
+}
+
+
+// ISO QR Model 2, numeric mode, Version 1-L, mask 0. Limited to ten ASCII
+// digits; no URL, certificate, credential or network dependency is encoded.
+internal static class LabShortIdQr
+{
+    internal const int Size = 21;
+    internal static bool[,] Encode(string alias)
+    {
+        string id = LabShortId.Normalize(alias);
+        var bits = new List<bool>(152);
+        void Append(int value, int count)
+        {
+            for (int i = count - 1; i >= 0; i--) bits.Add(((value >> i) & 1) != 0);
+        }
+        Append(1,4); Append(id.Length,10);
+        for (int i=0;i<id.Length;i+=3)
+        {
+            int length=Math.Min(3,id.Length-i);
+            Append(int.Parse(id.AsSpan(i,length),CultureInfo.InvariantCulture),length==3?10:length==2?7:4);
+        }
+        Append(0,4);
+        while(bits.Count%8!=0)bits.Add(false);
+        for(int i=0;bits.Count<152;i++)Append(i%2==0?0xec:0x11,8);
+        byte[] data=new byte[26];
+        for(int i=0;i<bits.Count;i++)if(bits[i])data[i/8]|=(byte)(1<<(7-i%8));
+        // Seven Reed-Solomon parity symbols over GF(256), polynomial 0x11d.
+        byte[] generator=[1];
+        byte root=1;
+        for(int i=0;i<7;i++)
+        {
+            byte[] next=new byte[generator.Length+1];
+            for(int j=0;j<generator.Length;j++)
+            {
+                next[j]^=generator[j];
+                next[j+1]^=Multiply(generator[j],root);
+            }
+            generator=next;root=Multiply(root,2);
+        }
+        byte[] remainder=(byte[])data.Clone();
+        for(int i=0;i<19;i++)
+        {
+            byte coefficient=remainder[i];
+            for(int j=0;j<generator.Length;j++)remainder[i+j]^=Multiply(generator[j],coefficient);
+        }
+        Array.Copy(remainder,19,data,19,7);
+
+        var matrix=new bool[Size,Size];
+        var fixedCell=new bool[Size,Size];
+        void Set(int x,int y,bool dark)
+        {
+            if(x<0||y<0||x>=Size||y>=Size)return;
+            matrix[y,x]=dark;fixedCell[y,x]=true;
+        }
+        void Finder(int x,int y)
+        {
+            for(int dy=-4;dy<=4;dy++)for(int dx=-4;dx<=4;dx++)
+            {
+                int d=Math.Max(Math.Abs(dx),Math.Abs(dy));
+                Set(x+dx,y+dy,d!=2&&d!=4);
+            }
+        }
+        Finder(3,3);Finder(17,3);Finder(3,17);
+        for(int i=8;i<=12;i++){Set(i,6,i%2==0);Set(6,i,i%2==0);}
+        const int format=0x77c4; // error correction L and mask 0, BCH protected
+        bool FormatBit(int i)=>((format>>i)&1)!=0;
+        for(int i=0;i<6;i++)Set(8,i,FormatBit(i));
+        Set(8,7,FormatBit(6));Set(8,8,FormatBit(7));Set(7,8,FormatBit(8));
+        for(int i=9;i<15;i++)Set(14-i,8,FormatBit(i));
+        for(int i=0;i<8;i++)Set(Size-1-i,8,FormatBit(i));
+        for(int i=8;i<15;i++)Set(8,Size-15+i,FormatBit(i));
+        Set(8,Size-8,true);
+        int cursor=0;
+        for(int right=Size-1;right>=1;right-=2)
+        {
+            if(right==6)right=5;
+            bool upward=((right+1)&2)==0;
+            for(int row=0;row<Size;row++)for(int side=0;side<2;side++)
+            {
+                int y=upward?Size-1-row:row,x=right-side;
+                if(fixedCell[y,x])continue;
+                bool dark=((data[cursor/8]>>(7-cursor%8))&1)!=0;
+                matrix[y,x]=dark^((x+y)%2==0);cursor++;
+            }
+        }
+        if(cursor!=208)throw new InvalidOperationException("Invalid QR data layout.");
+        return matrix;
+    }
+
+    private static byte Multiply(byte a,byte b)
+    {
+        int x=a,y=b,result=0;
+        while(y!=0)
+        {
+            if((y&1)!=0)result^=x;
+            x<<=1;if((x&256)!=0)x^=0x11d;y>>=1;
+        }
+        return (byte)result;
+    }
+}
+
+
 internal static class LabIdDirectory
 {
     internal const int MaxBody = 8192;
@@ -276,11 +423,33 @@ internal sealed class LabIdDirectoryClient : IDisposable
             throw new IOException("Enrollment failed: HTTP " + (int)response.StatusCode + ".");
     }
 
-    internal async Task RegisterAsync(LabIdLease lease, CancellationToken stop)
+    internal async Task<string?> RegisterAsync(LabIdLease lease, CancellationToken stop)
     {
         using var response = await _http.PostAsJsonAsync(new Uri(_origin, "/v1/leases"), lease, stop)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        if (lease.Offline || !response.Headers.TryGetValues(LabShortId.Header, out var values)) return null;
+        string[] aliases = values.ToArray();
+        if (aliases.Length != 1) throw new InvalidDataException("Invalid short ID registration response.");
+        return LabShortId.Normalize(aliases[0]);
+    }
+
+    // Directory HTTPS is the alias authority. The returned full pin must
+    // still be checked against the signed lease and actual peer TLS.
+    internal async Task<LabShortIdBinding?> LookupShortIdAsync(string target, string? expectedPin, CancellationToken stop)
+    {
+        string normalized = LabShortId.NormalizeTarget(target);
+        using var response = await _http.GetAsync(new Uri(_origin, "/v1/short-ids/" + normalized), stop).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null; // older Directory / offline
+        response.EnsureSuccessStatusCode();
+        var binding = await response.Content.ReadFromJsonAsync<LabShortIdBinding>(cancellationToken: stop)
+            .ConfigureAwait(false) ?? throw new InvalidDataException("Empty short ID response.");
+        if (LabShortId.Normalize(binding.ShortId) != binding.ShortId ||
+            (LabShortId.LooksLike(normalized) ? binding.ShortId != normalized : binding.CanonicalId != normalized) ||
+            binding.Pin != LabEnrollmentWire.NormalizePin(binding.Pin) ||
+            expectedPin is not null && !string.Equals(binding.Pin, expectedPin, StringComparison.OrdinalIgnoreCase))
+            throw new CryptographicException("Short ID does not match the requested Server identity.");
+        return binding;
     }
 
     internal async Task<LabIdEndpoint> ResolveAsync(string id, string? expectedPin, CancellationToken stop) =>
@@ -291,7 +460,14 @@ internal sealed class LabIdDirectoryClient : IDisposable
     // errors must not be converted to an offline indication.
     internal async Task<LabIdEndpoint?> ResolveRegisteredAsync(string id, string? expectedPin, CancellationToken stop)
     {
-        string normalized = LabIdDirectory.NormalizeId(id);
+        string normalized = LabShortId.NormalizeTarget(id);
+        if (LabShortId.LooksLike(normalized))
+        {
+            var binding = await LookupShortIdAsync(normalized, expectedPin, stop).ConfigureAwait(false);
+            if (binding is null) return null;
+            normalized = binding.CanonicalId;
+            expectedPin = binding.Pin;
+        }
         using var response = await _http.GetAsync(new Uri(_origin, "/v1/leases/" + normalized), stop)
             .ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
@@ -305,9 +481,11 @@ internal sealed class LabIdDirectoryClient : IDisposable
 
     internal async Task PublishAsync(X509Certificate2 cert, string address, int port,
         int passwordPort, Action<string> status, CancellationToken stop, bool externalP2p = false,
-        bool interactive = false)
+        bool interactive = false, Action<string?>? shortIdChanged = null)
     {
         string? previousStatus = null;
+        string? previousShortId = null;
+        bool shortIdReported = false;
         void Report(string message)
         {
             if (previousStatus == message) return;
@@ -328,7 +506,13 @@ internal sealed class LabIdDirectoryClient : IDisposable
                 // request succeeds but the response is lost, this can still revoke it.
                 withdrawal = LabIdDirectory.CreateLease(cert, candidate, port, passwordPort,
                     now, offline: true, externalP2p: externalP2p, interactive: interactive);
-                await RegisterAsync(lease, stop).ConfigureAwait(false);
+                string? alias = await RegisterAsync(lease, stop).ConfigureAwait(false);
+                if (!shortIdReported || alias != previousShortId)
+                {
+                    shortIdReported = true;
+                    previousShortId = alias;
+                    shortIdChanged?.Invoke(alias);
+                }
                 Report(externalP2p ? "ID directory registered (external P2P available; no relay)." :
                     "ID directory registered (direct TCP/TLS only).");
             }

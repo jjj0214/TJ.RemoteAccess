@@ -1097,9 +1097,12 @@ private LabViewerProfile? SelectedProfile =>
                 {
                     // Recall the exact identity and last verified private target for
                     // this ID; never carry a prior Server's IP into another ID.
-                    var saved = _recentStore.Load().Where(e => e.IsId && e.ServerId == request.Id).ToArray();
-                    if (saved.Length == 1 && saved[0].Directory == request.Directory)
-                        request = request with { ExpectedPin = saved[0].Pin,
+                    var saved = _recentStore.Load().Where(e => e.IsId && e.Directory == request.Directory &&
+                        (e.ServerId == request.Id || e.ShortId == request.Id)).ToArray();
+                    if (saved.Length > 1)
+                        throw new InvalidDataException("Ambiguous saved Server ID; select the exact saved server or use its full ID.");
+                    if (saved.Length == 1)
+                        request = request with { ShortId = saved[0].ShortId, ExpectedPin = saved[0].Pin,
                             LanHint = string.IsNullOrWhiteSpace(request.LanHint) ? saved[0].LanHint : request.LanHint,
                             SavedHint = string.IsNullOrWhiteSpace(request.LanHint) };
                     await ConnectByIdAsync(explicitRequest: request);
@@ -1117,7 +1120,7 @@ private LabViewerProfile? SelectedProfile =>
             if (entry.IsId)
                 await ConnectByIdAsync(explicitRequest: new LabIdDialogs.ConnectRequest(
                     entry.Directory, entry.ServerId, entry.Password, entry.TryLan, entry.P2p,
-                    entry.Stun, entry.Interactive, LanHint: entry.LanHint, ExpectedPin: entry.Pin, ProfileId: entry.ProfileId, SavedHint: true), useSavedPassword: useSavedPassword);
+                    entry.Stun, entry.Interactive, LanHint: entry.LanHint, ExpectedPin: entry.Pin, ProfileId: entry.ProfileId, SavedHint: true, ShortId: entry.ShortId), useSavedPassword: useSavedPassword);
             else
             {
                 var profile = _profileStore.Load().Profiles.SingleOrDefault(p => p.Id == entry.ProfileId &&
@@ -1152,7 +1155,7 @@ private LabViewerProfile? SelectedProfile =>
             byId ? request!.Directory : "", byId ? request!.Stun : "",
             byId && request!.Password, byId && request!.Interactive,
             byId && request!.TryLan, byId && request!.P2p,
-            byId && (_connectionRoute == "ID / LAN / direct TLS" || _connectionRoute == "ID / Routed LAN / direct TLS") ? profile.Host : "");
+            byId && (_connectionRoute == "ID / LAN / direct TLS" || _connectionRoute == "ID / Routed LAN / direct TLS") ? profile.Host : "", ShortId: byId ? request!.ShortId : "");
     }
 
     private LabSavedPassword? ReadSavedPassword(LabRecentServer target)
@@ -1218,6 +1221,24 @@ private LabViewerProfile? SelectedProfile =>
             _status.Text = "Preparing Server ID connection...";
             UpdateProfileControls();
             string? expectedPin = request.ExpectedPin;
+            // Keep the existing first-use trust decision separate from alias resolution.
+            // The alias pin constrains lookup but does not count as prior user approval.
+            string? aliasPin = null;
+            lookup.CancelAfter(TimeSpan.FromSeconds(15));
+            if (LabShortId.LooksLike(request.Id))
+            {
+                phase = "Short Server ID";
+                _status.Text = "Resolving 10-digit Server ID via HTTPS Directory...";
+                if (string.IsNullOrWhiteSpace(request.Directory))
+                    throw new IOException("A new short ID requires its HTTPS Directory. Use the full ID for offline LAN.");
+                using var resolver = new LabIdDirectoryClient(request.Directory);
+                var binding = await resolver.LookupShortIdAsync(request.Id, expectedPin, lookup.Token) ??
+                    throw new IOException("Short ID is offline, not registered, or requires a newer Directory.");
+                aliasPin = binding.Pin;
+                request = request with { Id = binding.CanonicalId, ShortId = binding.ShortId };
+                // Do not replace the retry target before the first-use trust decision.
+                // A rejected or failed attempt must resolve and confirm the alias again.
+            }
             Trace("Route selection: LAN=" + request.TryLan + ", external P2P=" + request.P2p + ", interactive=" + request.Interactive);
             if (!request.Password && !request.Interactive)
             {
@@ -1228,6 +1249,8 @@ private LabViewerProfile? SelectedProfile =>
                     throw new AuthenticationException(
                         "Select a saved paired Server identity matching this ID, or choose password TLS.");
                 expectedPin = selected.ServerSha256;
+                if (aliasPin is not null && !string.Equals(aliasPin, expectedPin, StringComparison.OrdinalIgnoreCase))
+                    throw new AuthenticationException("Short ID does not match the saved paired certificate.");
             }
             lookup.CancelAfter(TimeSpan.FromSeconds(15));
             if (request.TryLan && !request.Interactive)
@@ -1236,7 +1259,7 @@ private LabViewerProfile? SelectedProfile =>
                 _status.Text = "Searching local LAN for signed Server ID...";
                 try
                 {
-                    endpoint = (await LabLanDiscovery.FindRouteAsync(request.Id, expectedPin,
+                    endpoint = (await LabLanDiscovery.FindRouteAsync(request.Id, expectedPin ?? aliasPin,
                         request.Password || selected?.AuthMode == "Password", lookup.Token,
                         lanHint: request.LanHint, trace: Trace, savedHint: request.SavedHint))?.Endpoint;
                 }
@@ -1252,13 +1275,45 @@ private LabViewerProfile? SelectedProfile =>
                 phase = "HTTPS Directory lookup";
                 _status.Text = "Resolving signed Server ID via HTTPS directory (up to 15 seconds)...";
                 using var directory = new LabIdDirectoryClient(request.Directory);
-                endpoint = await directory.ResolveAsync(request.Id, expectedPin, lookup.Token);
+                endpoint = await directory.ResolveAsync(request.Id, expectedPin ?? aliasPin, lookup.Token);
             }
             lookup.Token.ThrowIfCancellationRequested();
             phase = "Server capability and identity";
             lookup.CancelAfter(Timeout.InfiniteTimeSpan);
+            // Existing saved entries acquire an alias opportunistically, without
+            // changing their pin, password scope or route on an old Directory.
+            if (request.ShortId.Length == 0 && request.Directory.Length > 0)
+            {
+                using var aliasDeadline = CancellationTokenSource.CreateLinkedTokenSource(lookup.Token);
+                aliasDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try
+                {
+                    using var resolver = new LabIdDirectoryClient(request.Directory);
+                    var binding = await resolver.LookupShortIdAsync(endpoint.Id, endpoint.Pin, aliasDeadline.Token);
+                    if (binding is not null) request = request with { ShortId = binding.ShortId };
+                }
+                catch (Exception ex) when (!lookup.IsCancellationRequested &&
+                    (ex is HttpRequestException or IOException or InvalidDataException or System.Security.Cryptography.CryptographicException or
+                     OperationCanceledException or System.Text.Json.JsonException or ArgumentException))
+                { Trace("Optional short ID unavailable: " + ex.GetType().Name); }
+            }
+            lookup.Token.ThrowIfCancellationRequested();
             if (request.Interactive)
             {
+                if (aliasPin is not null && expectedPin is null)
+                {
+                    // A decimal alias is not a self-certifying fingerprint.
+                    // Confirm the independently supplied full pin once before
+                    // negotiating a new interactive connection or sending passwords.
+                    var verified = MessageBox.Show(this,
+                        "First connection using short ID " + LabShortId.Display(request.ShortId) +
+                        ".\n\nVerify this SHA-256 fingerprint against Server ID > Copy SHA-256 on the remote PC:\n\n" +
+                        endpoint.Pin + "\n\nDirectory: " + request.Directory +
+                        "\n\nDo not continue unless the identity matches. Trust this Server?",
+                        "Verify new short Server ID", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+                    if (!verified) throw new AuthenticationException("Short ID identity not approved. No password sent.");
+                }
                 if (route != "ID / Directory / direct TLS")
                     throw new AuthenticationException("Interactive ID access requires a verified Directory identity.");
                 interactiveIdentity = LabP2pConnect.CreateViewerIdentity(interactive: true);
@@ -1318,7 +1373,7 @@ private LabViewerProfile? SelectedProfile =>
                 if (p2p is null && (!endpoint.ExternalP2p || !endpoint.Interactive))
                     throw new AuthenticationException("No authorized LAN route and this Server does not support external approval/password P2P.");
                 selected = new LabViewerProfile {
-                    Id = Guid.NewGuid().ToString("N"), Name = "ID " + LabIdDirectory.DisplayId(request.Id),
+                    Id = Guid.NewGuid().ToString("N"), Name = "ID " + LabShortId.DisplayTarget(request.ShortId.Length > 0 ? request.ShortId : request.Id),
                     Host = endpoint.Address, Port = endpoint.Port, AuthMode = "Certificate",
                     ClientCertificateThumbprint = "", ServerSha256 = endpoint.Pin
                 };
@@ -1340,7 +1395,7 @@ private LabViewerProfile? SelectedProfile =>
                         !LabViewerQuickPasswordDialog.ConfirmFirstUse(this,endpoint.Address,endpoint.PasswordPort,endpoint.Pin))
                         throw new AuthenticationException("Server identity not approved. Password was NOT sent.");
                     selected=new LabViewerProfile {
-                        Id=Guid.NewGuid().ToString("N"),Name="ID "+LabIdDirectory.DisplayId(request.Id),
+                        Id=Guid.NewGuid().ToString("N"),Name="ID "+LabShortId.DisplayTarget(request.ShortId.Length > 0 ? request.ShortId : request.Id),
                         Host=endpoint.Address,Port=endpoint.PasswordPort,AuthMode="Password",
                         ClientCertificateThumbprint="",ServerSha256=endpoint.Pin
                     };

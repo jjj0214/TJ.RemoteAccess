@@ -15,6 +15,11 @@ if (args.Length > 0 && args[0] == "--enrollment-admin")
     Environment.ExitCode = LabEnrollmentStore.Admin(args[1..], Console.Out, Console.Error);
     return;
 }
+if (args.Length > 0 && args[0] == "--short-id-admin")
+{
+    Environment.ExitCode = LabShortIdStore.Admin(args[1..], Console.Out, Console.Error);
+    return;
+}
 await LabIdDirectoryHost.Create(args).RunAsync();
 #endif
 
@@ -50,6 +55,16 @@ internal static class LabIdDirectoryHost
             throw new InvalidOperationException("Open registration and managed enrollment cannot be combined.");
         if (allowed.Count == 0 && !open && enrollment is null)
             throw new InvalidOperationException("Configure an initialized enrollment state or enroll Server SHA-256 pins.");
+        string? shortIdPath = builder.Configuration["Directory:ShortIdStatePath"];
+        LabShortIdStore? shortIds = null;
+        if (!string.IsNullOrWhiteSpace(shortIdPath))
+        {
+            if (open) throw new InvalidOperationException("Short IDs require explicit enrollment or an approved pin list.");
+            if (statePath is not null && Path.GetFullPath(shortIdPath) == Path.GetFullPath(statePath))
+                throw new InvalidOperationException("Short ID ledger must be separate from enrollment state.");
+            shortIds = new LabShortIdStore(shortIdPath);
+            shortIds.Validate(); // missing/corrupt state is an operator error
+        }
         builder.Services.AddSingleton(new LabIdLeaseStore(
             allowPin: pin => open || allowed.Contains(pin) || enrollment?.IsEnrolled(pin) == true));
         builder.Services.AddSingleton(sp => new LabP2pMailbox(sp.GetRequiredService<LabIdLeaseStore>()));
@@ -57,6 +72,12 @@ internal static class LabIdDirectoryHost
             o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
             o.AddFixedWindowLimiter("enrollment", options => {
                 options.PermitLimit = 12;
+                options.Window = TimeSpan.FromMinutes(1);
+                options.QueueLimit = 0;
+            });
+            // Independent bounded budget; no unbounded per-IP dictionaries or list API.
+            o.AddFixedWindowLimiter("short-id-lookup", options => {
+                options.PermitLimit = 120;
                 options.Window = TimeSpan.FromMinutes(1);
                 options.QueueLimit = 0;
             });
@@ -81,11 +102,11 @@ internal static class LabIdDirectoryHost
         app.UseRateLimiter();
         app.MapGet("/health", () =>
         {
-            try { enrollment?.Validate(); }
+            try { enrollment?.Validate(); shortIds?.Validate(); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                 System.Text.Json.JsonException or InvalidDataException)
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
-            return Results.Ok(new { status = "ready", relay = false, enrollment = enrollment is not null });
+            return Results.Ok(new { status = "ready", relay = false, enrollment = enrollment is not null, shortIds = shortIds is not null });
         });
         if (enrollment is not null)
         {
@@ -106,10 +127,19 @@ internal static class LabIdDirectoryHost
         app.MapGet("/v1/address", (HttpContext ctx) =>
             ctx.Connection.RemoteIpAddress is { } ip ?
                 Results.Text(ip.ToString()) : Results.BadRequest());
-        app.MapPost("/v1/leases", (LabIdLease lease, LabIdLeaseStore store) => {
+        app.MapPost("/v1/leases", (LabIdLease lease, LabIdLeaseStore store, HttpContext ctx) => {
             try
             {
-                store.Register(lease, DateTimeOffset.UtcNow);
+                var registered = store.Register(lease, DateTimeOffset.UtcNow);
+                if (shortIds is not null && !lease.Offline)
+                {
+                    try { ctx.Response.Headers[LabShortId.Header] = shortIds.GetOrCreate(registered.Pin).ShortId; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException or InvalidOperationException)
+                    {
+                        // Keep legacy registrations working; never recreate or guess an ID.
+                        Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(app.Logger, "Short ID ledger unavailable: {ErrorType}", ex.GetType().Name);
+                    }
+                }
                 return Results.NoContent();
             }
             catch (Exception ex) when (ex is InvalidDataException or CryptographicException or
@@ -129,6 +159,29 @@ internal static class LabIdDirectoryHost
             catch (InvalidDataException)
             { return Results.BadRequest(); }
         });
+        if (shortIds is not null)
+        {
+            app.MapGet("/v1/short-ids/{id}", (string id, LabIdLeaseStore store) =>
+            {
+                try { id = LabShortId.NormalizeTarget(id); }
+                catch (InvalidDataException) { return Results.BadRequest(); }
+                // A valid lookup must report a broken ledger as unavailable, not bad input.
+                try
+                {
+                    var binding = shortIds.Find(id);
+                    if (binding is null) return Results.NotFound();
+                    var now = DateTimeOffset.UtcNow;
+                    var lease = store.Resolve(binding.CanonicalId, now);
+                    // Do not expose retired/offline aliases. Recheck the exact full
+                    // certificate pin through the existing enrolled, signed lease.
+                    if (lease is null) return Results.NotFound();
+                    _ = LabIdDirectory.Verify(lease, now, binding.CanonicalId, binding.Pin);
+                    return Results.Json(binding);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or CryptographicException or FormatException or ArgumentException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+                { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+            }).RequireRateLimiting("short-id-lookup");
+        }
         app.MapPost("/v1/p2p/{action}", (string action, LabP2pSignal signal, LabP2pMailbox mailbox) =>
         {
             try

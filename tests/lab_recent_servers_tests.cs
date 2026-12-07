@@ -10,6 +10,36 @@ public sealed class LabRecentServersTests
         new(pin, alias, DateTimeOffset.UnixEpoch.AddSeconds(second), "ID / LAN / direct TLS",
             Directory: "https://directory.example.test/", Stun: "stun:directory.example.test:3478",
             Interactive: true);
+    [Fact]
+    public void ShortIdMigrationPreservesExactPinSavedPasswordAndRoute()
+    {
+        using var tmp = new TempCatalog();
+        var original = Entry(new string('A',64),"Office");
+        // A pre-0.5.17 record lacks the new ShortId property.
+        tmp.Store.RecordSuccessful(original);
+        tmp.Store.SavePassword(original,"existing test secret");
+        string file = Path.Combine(tmp.Path,"viewer-recent.json");
+        string json = File.ReadAllText(file).Replace(",\"ShortId\":\"\"","");
+        File.WriteAllText(file,json);
+        var legacy = Assert.Single(tmp.Store.Load());
+        Assert.Equal("",legacy.ShortId);
+        string alias = LabShortId.Create(123456789);
+        tmp.Store.RecordSuccessful(original with { ShortId = alias });
+        var migrated = Assert.Single(tmp.Store.Load());
+        Assert.Equal(alias,migrated.ShortId);
+        Assert.Equal(LabShortId.Display(alias),migrated.DisplayServerId);
+        Assert.Equal(original.ServerId,migrated.ServerId);
+        Assert.Equal(original.PasswordScope,migrated.PasswordScope);
+        Assert.Equal("existing test secret",tmp.Store.LoadPassword(migrated)!.Password);
+        Assert.Single(LabRecentServerStore.Filter(tmp.Store.Load(),alias));
+        tmp.Store.RecordSuccessful(original);
+        Assert.Equal(alias,Assert.Single(tmp.Store.Load()).ShortId);
+        tmp.Store.RecordSuccessful(original with {Directory="https://new-directory.example.test/"});
+        Assert.Equal("",Assert.Single(tmp.Store.Load()).ShortId);
+        Assert.False(Assert.Single(tmp.Store.Load()).HasSavedPassword);
+    }
+
+
     [Fact] public void WindowsSavedPasswordUsesDpapiAndSurvivesRouteRenameAndRestart()
     {
         using var tmp=new TempCatalog();

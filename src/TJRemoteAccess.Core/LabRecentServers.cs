@@ -9,12 +9,14 @@ namespace TJ.RemoteAccess.Lab;
 internal sealed record LabRecentServer(string Pin, string Alias, DateTimeOffset LastConnectedUtc,
     string Route, string ProfileId = "", string Directory = "", string Stun = "",
     bool Password = false, bool Interactive = false, bool TryLan = true, bool P2p = true, string LanHint = "", bool Favorite = false,
-    string ProtectedPassword = "")
+    string ProtectedPassword = "", string ShortId = "")
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string ServerId => LabIdDirectory.IdFromPin(Pin);
     [System.Text.Json.Serialization.JsonIgnore]
-    public string DisplayName => string.IsNullOrWhiteSpace(Alias) ? LabIdDirectory.DisplayId(ServerId) : Alias;
+    public string DisplayServerId => string.IsNullOrEmpty(ShortId) ? LabIdDirectory.DisplayId(ServerId) : LabShortId.Display(ShortId);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(Alias) ? DisplayServerId : Alias;
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsId => Directory.Length > 0;
     [System.Text.Json.Serialization.JsonIgnore]
@@ -41,8 +43,8 @@ internal sealed class LabRecentServerStore
         string compact = term.Replace("-", "").Replace(" ", "");
         return entries.Where(e => term.Length == 0 ||
             e.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-            LabIdDirectory.DisplayId(e.ServerId).Contains(term, StringComparison.OrdinalIgnoreCase) ||
-            (compact.Length > 0 && e.ServerId.Contains(compact, StringComparison.OrdinalIgnoreCase)))
+            e.DisplayServerId.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+            (compact.Length > 0 && (e.ServerId.Contains(compact, StringComparison.OrdinalIgnoreCase) || e.ShortId.Contains(compact, StringComparison.Ordinal))))
             .OrderByDescending(e => e.Favorite).ThenByDescending(e => e.LastConnectedUtc);
     }
     private static LabRecentServer Normalize(LabRecentServer entry)
@@ -53,7 +55,8 @@ internal sealed class LabRecentServerStore
             (entry.ProfileId.Length > 0 && !Guid.TryParseExact(entry.ProfileId, "N", out _)) ||
             entry.Directory is null || entry.Stun is null || entry.Stun.Length > 512 ||
             entry.Stun.Any(char.IsControl) || (entry.Interactive && entry.Password) ||
-            entry.ProtectedPassword is null || entry.ProtectedPassword.Length > LabSavedPasswordProtection.MaxCiphertextCharacters)
+            entry.ProtectedPassword is null || entry.ProtectedPassword.Length > LabSavedPasswordProtection.MaxCiphertextCharacters ||
+            entry.ShortId is null || (entry.ShortId.Length > 0 && (!entry.IsId || LabShortId.Normalize(entry.ShortId) != entry.ShortId)))
             throw new InvalidDataException("Invalid recent server entry.");
         if (entry.IsId)
         {
@@ -122,6 +125,7 @@ internal sealed class LabRecentServerStore
                 valid = !valid.IsId && prior.IsId
                     ? prior with { LastConnectedUtc = valid.LastConnectedUtc, Route = valid.Route }
                     : valid with { Alias = prior.Alias, Favorite = prior.Favorite, LanHint = valid.IsId && valid.LanHint.Length == 0 ? prior.LanHint : valid.LanHint,
+                        ShortId = valid.ShortId.Length == 0 && valid.Directory == prior.Directory ? prior.ShortId : valid.ShortId,
                         ProtectedPassword = prior.PasswordScope == valid.PasswordScope ? prior.ProtectedPassword : "" };
             entries.Insert(0, valid);
             Save(entries.OrderByDescending(e => e.Favorite).ThenByDescending(e => e.LastConnectedUtc).Take(Capacity).ToList());

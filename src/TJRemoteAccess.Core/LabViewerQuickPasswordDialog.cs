@@ -56,14 +56,14 @@ internal static class LabViewerQuickPasswordDialog
         ConnectionChoice? choice = null;
         string? Id()
         {
-            try { return LabIdDirectory.NormalizeId(target.Text.Trim()); }
+            try { return LabShortId.NormalizeTarget(target.Text.Trim()); }
             catch (InvalidDataException) { return null; }
         }
         void RefreshMode()
         {
-            bool isId = Id() is not null;
+            bool isId = Id() is not null || LabShortId.LooksLike(target.Text.Trim());
             bool empty = string.IsNullOrWhiteSpace(target.Text);
-            kind.Text = empty ? "Enter Server ID or IP / hostname" : isId ? "Server ID / automatic direct connection" : "Direct IP / password TLS";
+            kind.Text = empty ? "Enter Server ID or IP / hostname" : isId ? "Server ID (10 digits or full ID) / automatic direct connection" : "Direct IP / password TLS";
             port.Visible = portLabel.Visible = password.Visible = passwordLabel.Visible = !isId;
             hint.Visible = hintLabel.Visible = isId;
             if (isId) password.Clear();
@@ -86,6 +86,9 @@ internal static class LabViewerQuickPasswordDialog
                 else
                 {
                     string host = target.Text.Trim();
+                    string compact = host.Replace("-", "").Replace(" ", "");
+                    if (compact.Length > 0 && compact.All(char.IsAsciiDigit))
+                        _ = LabShortId.NormalizeTarget(host); // never treat a mistyped numeric ID as a DNS/IP target
                     if (Uri.CheckHostName(host) == UriHostNameType.Unknown)
                         throw new InvalidDataException("Enter a valid Server ID or IP / hostname.");
                     if (!LabWire.ValidPassword(password.Text))

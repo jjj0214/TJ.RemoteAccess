@@ -56,6 +56,18 @@ class PreviewFeatureSecurityContracts(unittest.TestCase):
         self.assertIn('Certificate', opts)
         self.assertNotIn('ClientCertificateThumbprint { get;', opts)
 
+    def test_short_id_retry_retains_unconfirmed_target_until_pin_check(self):
+        viewer = (SRC / 'LabViewer.cs').read_text(encoding='utf-8-sig')
+        connect = viewer.split('private async Task ConnectByIdAsync(', 1)[1]
+        before = connect.split('Short ID identity not approved. No password sent.', 1)[0]
+        self.assertEqual(before.count('_lastIdRequest = request;'), 1)
+        self.assertLess(before.index('_lastIdRequest = request;'),
+                        before.index('LookupShortIdAsync(request.Id'))
+        self.assertIn('if (aliasPin is not null && expectedPin is null)', before)
+        self.assertIn('expectedPin ?? aliasPin', before)
+        self.assertIn('MessageBoxDefaultButton.Button2', before)
+        self.assertIn('_lastIdRequest = request with { ExpectedPin = endpoint.Pin', connect)
+
     def test_service_workflow_is_isolated_and_consents_default_off(self):
         workflow = WORKFLOW.read_text(encoding='utf-8-sig')
         for key in ('runs-on: windows-latest', 'ServicePreviewPackage.ps1',

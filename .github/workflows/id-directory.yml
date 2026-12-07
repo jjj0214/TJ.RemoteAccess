@@ -4,6 +4,7 @@ on:
     branches:
       - main
       - feature/chatgpt-id-relay-connection
+      - feature/chatgpt-short-server-id
     paths:
       - 'src/**'
       - 'tests/**'
@@ -40,7 +41,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$trx = Get-Content out/directory-test-results/directory-net10.trx -Raw
           $counts = $trx.TestRun.ResultSummary.Counters
-          if ([int]$counts.total -lt 57 -or [int]$counts.passed -ne [int]$counts.total) { throw '.NET 10 Directory suite did not execute and pass all expected tests.' }
+          if ([int]$counts.total -lt 63 -or [int]$counts.passed -ne [int]$counts.total) { throw '.NET 10 Directory suite did not execute and pass all expected tests.' }
       - name: Publish Linux x64 and arm64 directory from isolated restores
         if: runner.os == 'Linux'
         shell: pwsh
@@ -78,7 +79,20 @@ jobs:
           wait "$second"
           python3 -c 'import json,hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); s=json.loads((p/"enrollment.json").read_text()); codes=[(p/n).read_text().strip() for n in ("first","second")]; assert len(set(codes))==2; assert all(len(c)==32 for c in codes); assert {hashlib.sha256(bytes.fromhex(c)).hexdigest().upper() for c in codes}=={e["Hash"] for e in s["Codes"]}; assert not s["Pins"]' "$tmp"
           test -z "$("$app" --enrollment-admin "$state" list)"
-          echo "Packaged CLI and concurrent issuance: PASS"
+          ledger="$tmp/short-ids.json"
+          "$app" --short-id-admin "$ledger" init
+          "$app" --short-id-admin "$ledger" validate
+          "$app" --short-id-admin "$ledger" backup "$tmp/short-ids.backup.json"
+          cmp "$ledger" "$tmp/short-ids.backup.json"
+          test "$(stat -c '%a' "$ledger")" = 600
+          if "$app" --short-id-admin "$ledger" init >/dev/null 2>&1; then exit 1; fi
+          rm "$ledger"
+          if "$app" --short-id-admin "$ledger" validate >/dev/null 2>&1; then exit 1; fi
+          "$app" --short-id-admin "$ledger" restore-missing "$tmp/short-ids.backup.json"
+          "$app" --short-id-admin "$ledger" validate
+          cmp "$ledger" "$tmp/short-ids.backup.json"
+          if "$app" --short-id-admin "$ledger" restore-missing "$tmp/short-ids.backup.json" >/dev/null 2>&1; then exit 1; fi
+          echo "Packaged CLI, concurrent issuance and short ID ledger: PASS"
       - name: Retain .NET 10 Directory test results
         if: always()
         uses: actions/upload-artifact@v4

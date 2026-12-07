@@ -109,7 +109,7 @@ internal sealed class LabRecentServersView : UserControl
         card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var name = new Label { Text = (entry.Favorite ? "★  " : "") + entry.DisplayName, AutoEllipsis = true, Dock = DockStyle.Fill,
             Font = new Font("Segoe UI", 11, FontStyle.Bold), ForeColor = DesktopUi.Ink };
-        var id = new Label { Text = LabIdDirectory.DisplayId(entry.ServerId), AutoEllipsis = true,
+        var id = new Label { Text = entry.DisplayServerId, AutoEllipsis = true,
             Dock = DockStyle.Fill, ForeColor = DesktopUi.Muted };
         var meta = new Label { Text = "Last connected: "+entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm") +
             "\r\n" + entry.Route, Dock = DockStyle.Fill, AutoEllipsis = true, ForeColor = DesktopUi.Muted };
@@ -126,7 +126,8 @@ internal sealed class LabRecentServersView : UserControl
         if (entry.IsId && entry.Interactive)
             menu.Items.Add("Connection settings...", null, (_, _) => EditConnection(entry));
         AddPasswordActions(menu,entry);
-        menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
+        menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, entry.DisplayServerId));
+        if (entry.ShortId.Length > 0) menu.Items.Add("Copy full Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
         menu.Items.Add("Remove from history", null, (_, _) => {
             if (MessageBox.Show(this, "Remove this recent server and its saved password? Saved TLS profiles and server permissions are unchanged.",
                 "Remove recent server", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
@@ -169,7 +170,7 @@ internal sealed class LabRecentServersView : UserControl
         row.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
         var name = new Label { Dock = DockStyle.Fill, AutoEllipsis = true,
             Text = (entry.Favorite ? "★  " : "") + entry.DisplayName, Font = new Font("Segoe UI", 10, FontStyle.Bold) };
-        var id = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = LabIdDirectory.DisplayId(entry.ServerId) };
+        var id = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.DisplayServerId };
         var meta = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = entry.Route };
         var last = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "Last: " + entry.LastConnectedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), ForeColor=DesktopUi.Muted };
         var password = new Label { Dock=DockStyle.Fill, AutoEllipsis=true, Text=PasswordSummary(entry), ForeColor=entry.HasSavedPassword?DesktopUi.Good:DesktopUi.Muted };
@@ -182,7 +183,8 @@ internal sealed class LabRecentServersView : UserControl
         if (entry.IsId && entry.Interactive)
             menu.Items.Add("Connection settings...", null, (_, _) => EditConnection(entry));
         AddPasswordActions(menu,entry);
-        menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
+        menu.Items.Add("Copy Server ID", null, (_, _) => LabIdDialogs.CopyText(this, entry.DisplayServerId));
+        if (entry.ShortId.Length > 0) menu.Items.Add("Copy full Server ID", null, (_, _) => LabIdDialogs.CopyText(this, LabIdDirectory.DisplayId(entry.ServerId)));
         menu.Items.Add("Remove from history", null, (_, _) => {
             if (MessageBox.Show(this, "Remove this recent server and its saved password? Saved TLS profiles and server permissions are unchanged.",
                 "Remove recent server", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
@@ -359,7 +361,7 @@ internal sealed class LabRecentServersView : UserControl
         var save = new Button { Text = "Save", AutoSize = true };
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
         buttons.Controls.Add(save); buttons.Controls.Add(cancel);
-        layout.Controls.Add(new Label { Text = entry.DisplayName+" / "+LabIdDirectory.DisplayId(entry.ServerId),AutoSize=true },0,0);
+        layout.Controls.Add(new Label { Text = entry.DisplayName+" / "+entry.DisplayServerId,AutoSize=true },0,0);
         layout.Controls.Add(lan,0,1);layout.Controls.Add(p2p,0,2);
         layout.Controls.Add(new Label { Text="Preferred internal IPv4 (blank = automatic discovery)",AutoSize=true },0,3);
         layout.Controls.Add(hint,0,4);
