@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "phase": "BOOTSTRAP",
+  "items": {
+    "REQ-001": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-002": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-003": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-004": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-005": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-010": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-011": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-012": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-013": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-014": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-020": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-021": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-022": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-023": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-030": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-031": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-032": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-033": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-034": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-035": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-036": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-040": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-041": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-042": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-043": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-044": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-045": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-050": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-051": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-052": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-060": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-061": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-062": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-063": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-064": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-070": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-071": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-072": {
+      "state": "PLANNED",
+      "evidence": []
+    },
+    "REQ-073": {
+      "state": "PLANNED",
+      "evidence": []
+    }
+  }
+}

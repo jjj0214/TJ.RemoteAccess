@@ -1,6 +1,6 @@
-# 05 — 요구사항 추적표 Rev.1.0
+# 05 — 요구사항 추적표 Rev.1.1
 
-모든 요구사항은 최초 커밋에서 PLANNED 또는 TARGET 상태이다. 구현, 테스트 및 결과는 `STATUS.md` 및 실제 증거 파일과 연결한다. 요구사항 삭제/완화는 사용자 승인과 ADR 필요.
+모든 요구사항은 최초 커밋에서 PLANNED 또는 TARGET 상태이다. 구현/검증의 기계 판독 상태는 `.tjra/requirements.json`, 진행 요약은 `STATUS.md`, 실제 실행 증거는 별도로 연결한다. 요구사항 삭제/완화는 사용자 승인과 ADR 필요.
 
 | ID | 요구사항 | 기준 문서 | 단계 / 검증 |
 |---|---|---|---|
@@ -34,7 +34,7 @@
 | REQ-050 | 양방향 파일/폴더·권한·취소·진행·덮어쓰기 | 03 | UX / transfer |
 | REQ-051 | 전송 재개 및 SHA-256 목표 | 03 | UX / integrity |
 | REQ-052 | 자동 Unicode 텍스트 clipboard·반복/크기 제한 | 03 | UX / clipboard |
-| REQ-060 | Adaptive, 상태 불명 시 저부하 | 03,04 | Industrial / safety |
+| REQ-060 | Adaptive, 검사 중/상태 불명 시 저부하 + View Only | 03,04 | Industrial / safety |
 | REQ-061 | 검사 부하 및 PLC 지연 게이트 | 04 | Industrial / performance |
 | REQ-062 | 동일 Native FileTransfer Provider·LAN 기본 | 03 | Industrial / integration |
 | REQ-063 | FileTransfer 기존 gRPC/WOL/업데이트 유지 | 03 | Industrial / regression |
