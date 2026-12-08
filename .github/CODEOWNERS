@@ -1,0 +1,24 @@
+# Confirm owner access and independent reviewer accounts before enabling required owner reviews.
+# Deliberately exclude docs/STATUS.md and .tjra/requirements.json (normal development state).
+/AGENTS.md @jjj0214
+/CLAUDE.md @jjj0214
+**/AGENTS.md @jjj0214
+**/CLAUDE.md @jjj0214
+/.agents/ @jjj0214
+/.github/ @jjj0214
+/.githooks/ @jjj0214
+/.gitattributes @jjj0214
+/.gitignore @jjj0214
+/.gitmodules @jjj0214
+/README.md @jjj0214
+/CODEOWNERS @jjj0214
+/docs/01_PRODUCT_PLAN.md @jjj0214
+/docs/02_ARCHITECTURE.md @jjj0214
+/docs/03_PRODUCT_INTEGRATION.md @jjj0214
+/docs/04_VALIDATION_RELEASE.md @jjj0214
+/docs/05_REQUIREMENTS_TRACEABILITY.md @jjj0214
+/docs/DEVELOPMENT_GATE.md @jjj0214
+/docs/ADR-*.md @jjj0214
+/docs/adr/ @jjj0214
+/tools/native_review.py @jjj0214
+/tests/test_native_review.py @jjj0214

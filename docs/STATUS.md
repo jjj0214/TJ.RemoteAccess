@@ -1,20 +1,20 @@
 # Current status — TJRA Native
 
-- 기준: 2026-12-08, 설계 Rev.1.0.
+- 제품 설계의 기존 아키텍처 유지; 권한/Industrial 안전 및 개발 검증 정책 Rev.1.1 후보.
 - 현재 Phase: **BOOTSTRAP / Phase 0 착수 전**.
-- 독립 `development/native` 루트 commit: 설계, AI 규칙, 검토 가드 및 테스트만 포함.
-- 기존 `main` 및 Managed branch는 그대로 유지. 기존 소스 또는 비밀을 신규 브랜치로 복사하지 않음.
-- Native 제품 소스, vendor ZIP, 설치 파일, 서비스, 운영 Cloud 변경 없음.
-- 실제 TightVNC 2.8.91 원본 다운로드/해시 확인, Windows Native build, Zero-Fork, UAC, LAN/WAN, FileTransfer/검사 장비 수용 시험: **NOT RUN**.
-- 신규 검토 가드의 단위/통합 테스트 결과는 해당 commit의 CI 또는 bootstrap 전달 시 검증 결과 참조. 제품 성능 증거가 아님.
+- 기준 native root: a5afda0ea66cfac1496e91a9c9db2f4d17d218da.
+- 작업: REQ-005, REQ-060, REQ-072, REQ-073 관련 검증 정책 강화 및 요구사항 상태 초기화. ADR-0001 참조.
+- 실제 변경: AGENTS/개발 문서, validator, regression tests, workflow, CODEOWNERS, PR template, hook, review/requirements 기록. 제품 소스 및 운영 설정 변경 없음.
+- 정확한 후보 commit의 CI 실행 결과는 GitHub Actions에서 확인. 현재 문서는 실행 전 후보이며 실제 독립 승인/Ruleset/차단 시험은 NOT RUN.
+- Native 제품 빌드, 원본 ZIP/라이선스 확인, Zero-Fork, UAC, LAN/WAN, FileTransfer 및 검사 장비 시험은 NOT RUN.
+- 기존 main 및 기존 관리형 브랜치 유지.
 
 ## 다음 작업
-1. 매 작업 AGENTS 및 필수 문서 전체 열람, 새 review 기록.
-2. 기존 브랜치 및 exact HEAD 보존 여부 확인.
-3. Phase 0: 공식 2.8.91 source/archive/license 검증, dependency/license inventory, baseline test plan.
-4. 승인된 격리 Windows 환경에서 원본/Zero-Fork 성능 및 보안 요구 비교.
-5. 합격 증거 이후에만 Native Foundation 구현.
 
-## 상태 갱신 규칙
-각 개발 작업 종료 시 Phase, REQ ID, 실제 변경 파일, commit 또는 작업 트리 상태, 검증 명령과 PASS/FAIL/SKIP/NOT RUN, evidence 경로, blocker, 다음 작업을 추가한다. 실행하지 않은 테스트를 통과로 표시하지 않는다.
-설계 변경은 별도 승인 및 ADR 필요.
+1. Rev.1.1 후보 회귀 테스트와 독립 exact-head 검토.
+2. 관리자 CODEOWNERS/Ruleset/독립 검증 권한 및 차단 시험, 정책 통합 승인.
+3. REQ-005 ACCEPTED 증거 확인 및 Phase 0 전환 승인.
+4. 공식 2.8.91 원본 출처·해시·GPL·의존성 검증 및 격리된 성능/Zero-Fork 실험.
+5. Phase 0 통과 후 Native Foundation.
+
+각 작업 종료 시 실제 결과, 정확한 commit 또는 worktree, REQ, 증거, PASS/FAIL/SKIP/NOT RUN, blocker 및 다음 작업을 갱신한다.
