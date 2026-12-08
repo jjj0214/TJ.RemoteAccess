@@ -1,0 +1,45 @@
+# TJ.RemoteAccess Native
+
+**설계 기준 Rev.1.0 · 2026-12-08 · development/native**
+
+TightVNC의 검증된 원격 제어 기능을 최대한 보존하고, 필요한 접속·인증·보안·편의 기능만 C++ Native로 추가하는 독립 개발 브랜치이다. 기존 TJRA 0.5.x와 별개의 Git 최초 커밋으로 시작한다.
+
+현재 상태: **기획/설계 및 개발 규칙만 준비됨.** 원본 소스 확보, 신규 엔진 빌드, UAC/P2P/성능 검증, 실제 운영 배포는 아직 수행하지 않았다.
+
+## 필수 시작 절차
+
+1. `AGENTS.md`를 먼저 읽는다.
+2. 아래 문서를 **매 개발 작업 및 새 채팅/재개 시마다 전체 열람**한다.
+3. 현재 Git 브랜치, HEAD, 작업 트리, 미완료 검증을 확인한다.
+4. `python tools/native_review.py show`로 문서 및 현재 해시를 출력한다.
+5. 실제 열람 후 `record`로 작업 범위, 적용 요구사항, 검증 계획 및 설계 검토 의견을 기록한다.
+6. 변경 후 테스트 및 `python tools/native_review.py check`를 수행한다. 커밋/푸시 승인과 배포 승인은 별도이다.
+
+## 필수 문서
+
+- [제품 기획 및 요구사항](docs/01_PRODUCT_PLAN.md)
+- [상세 기술 아키텍처 및 보안](docs/02_ARCHITECTURE.md)
+- [UI/UX 및 FileTransfer 연동](docs/03_PRODUCT_INTEGRATION.md)
+- [검증·개발·배포 계획](docs/04_VALIDATION_RELEASE.md)
+- [요구사항 추적표](docs/05_REQUIREMENTS_TRACEABILITY.md)
+- [현재 진행 상태](docs/STATUS.md)
+
+개발 규칙의 유일한 기준은 `AGENTS.md` 및 위 설계 문서이다. `CLAUDE.md`와 `.agents/rules/native-development.md`는 도구별 진입점이며 독립적인 대체 설계가 아니다.
+
+개발 가드 상세: [docs/DEVELOPMENT_GATE.md](docs/DEVELOPMENT_GATE.md).
+
+## 예시 명령 (Windows PowerShell)
+
+```powershell
+py -3 tools/native_review.py show
+py -3 tools/native_review.py record --reviewed-by "Developer" --task "Phase 0: upstream source review" --scope "REQ-001, REQ-002" --review-note "원본 보존, 출처 검증 및 미검증 상태 유지" --test "원본 ZIP 해시 및 빌드 재현성 확인" --ack REVIEWED_ALL_REQUIRED_DOCS
+py -3 tools/native_review.py check
+py -3 -m unittest discover -s tests -p "test_*.py" -v
+```
+
+`record`는 실제 읽은 후에만 사용한다. 문자열을 그대로 복사해 매 작업의 검토를 가장하지 않는다.
+Python 3는 개발 검증 도구에만 필요하며, 제품의 Windows 런타임 의존성이 아니다.
+
+## 기존 개발과의 관계
+
+기존 `main`, 0.5.x 브랜치 및 작업 트리는 변경하지 않는다. Native의 개발 기준은 기존 제품의 기능과 검증 시나리오이며 C# 구현의 재사용은 요구하지 않는다. 기존 Oracle Cloud Directory 및 PIE.FileTransfer는 현재 기술 스택을 유지한다. Native 브랜치를 기존 main으로 병합하지 않는다. 향후 정식 전환 전략은 별도 승인한다.

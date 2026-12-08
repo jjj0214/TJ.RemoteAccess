@@ -1,0 +1,29 @@
+{
+  "acknowledgement": "DESIGN_BOOTSTRAP_ONLY",
+  "baseline_commit": null,
+  "documents_sha256": {
+    ".agents/rules/native-development.md": "91d65d00e9dd07f3a7814edad30af2d22b464a1d712aadadcac7faf3554788ac",
+    "AGENTS.md": "1af3c808b580e2880e196ccd761c32eba1e2e18db1fca3dd6418d445a4f3a95c",
+    "CLAUDE.md": "3a263164eab32c6d7dea1942395e39c36c1313dd469e30a2171d9c594aebee99",
+    "docs/01_PRODUCT_PLAN.md": "fc03e38a67b05325971fd638daaee20efe2fccc477b42f8aa5bab553c46c71df",
+    "docs/02_ARCHITECTURE.md": "f8537647169435d7b82b3d6a9cf0f269b6970954be660a28d8a352ac94f26a5c",
+    "docs/03_PRODUCT_INTEGRATION.md": "a9484cebeb82688d59bb182244dd941761c2adc27d3de3949e4b50e9378c006d",
+    "docs/04_VALIDATION_RELEASE.md": "7c91e03f93d8e7c6249385c7f9725a3d6b4ccaaa6dbfdb469f3bffbf85cdab11",
+    "docs/05_REQUIREMENTS_TRACEABILITY.md": "41ecceb7cb02e6f5eaae5437c8a3d250b2f07957d5630eb6af395b33d5576d00",
+    "docs/DEVELOPMENT_GATE.md": "e015c0ce381392fe3f8c894c9986ed0083b5aa140c90fb0885d54e36d8b54798"
+  },
+  "kind": "bootstrap",
+  "planned_tests": [
+    "Review gate regression tests",
+    "Git bundle root/branch verification"
+  ],
+  "recorded_at_utc": "2026-12-08T13:54:58.354752+00:00",
+  "review_note": "Consolidated prior 31-section plan; separate root; product implementation and real Windows verification remain not run.",
+  "reviewed_by": "TJRA design bootstrap",
+  "schema": 1,
+  "scope": [
+    "REQ-001 to REQ-073: planning baseline only"
+  ],
+  "session_id": "028cd780-24a7-4ec2-a8bf-2fe230d55082",
+  "task": "Create independent Native design baseline (no product source)"
+}

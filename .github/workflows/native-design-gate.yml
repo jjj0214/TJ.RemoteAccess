@@ -1,0 +1,45 @@
+name: Native design gate
+on:
+  push:
+    branches:
+      - development/native
+      - 'feature/chatgpt-tjra-native*'
+  pull_request:
+    branches: [development/native]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-design-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate design review record
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            base=$(git merge-base "$PR_BASE" HEAD)
+          elif [ "$EVENT" = push ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            base="$PUSH_BEFORE"
+          elif [ "$REF_NAME" != development/native ] && git show-ref --verify --quiet refs/remotes/origin/development/native; then
+            base=$(git merge-base refs/remotes/origin/development/native HEAD)
+          elif [ "$EVENT" = workflow_dispatch ] && git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            base=$(git rev-parse HEAD^)
+          else
+            base=$(git hash-object -t tree -w --stdin </dev/null)
+          fi
+          python3 tools/native_review.py check --base "$base"
+      - name: Design gate regression tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v

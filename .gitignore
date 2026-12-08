@@ -1,0 +1,19 @@
+# Generated build artifacts and developer-local secrets
+.vs/
+build/
+out/
+artifacts/
+bin/
+obj/
+__pycache__/
+*.pyc
+*.user
+*.suo
+*.pdb
+*.pfx
+*.p12
+*.key
+.env
+.env.*
+!.env.example
+*.log
