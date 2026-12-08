@@ -149,6 +149,8 @@ internal sealed partial class LabServerForm : Form
     private readonly HashSet<Guid> _sessions = new();
     private Guid? _controller;
     private bool _running;
+    private volatile bool _allowClipboardSync;
+    private readonly CheckBox _clipboardSyncOptIn = new() { Text = "Allow automatic text clipboard", AutoSize = true };
     private readonly HashSet<ushort> _pressedKeys = new();
     private byte _pressedMouse;
     private readonly SemaphoreSlim _handshakeLimit = new(4);
@@ -162,7 +164,8 @@ internal sealed partial class LabServerForm : Form
     private TcpListener? _listener;
     private TcpListener? _passwordListener;
     private CancellationTokenSource? _shutdown;
-    private readonly Rectangle _desktop;
+    // Virtual screen geometry is live: resolution and monitor origin can change during a session.
+    private static Rectangle CurrentDesktop => SystemInformation.VirtualScreen;
 
     internal LabServerForm(LabServerSettings settings, IPAddress address,
                            X509Certificate2 serverCert,
@@ -176,7 +179,6 @@ internal sealed partial class LabServerForm : Form
         _serverCert = serverCert;
         _clientRoster = new LabServerClientRoster(legacyPin: settings.AllowedClientSha256);
         _clientRoster.Load();
-        _desktop = SystemInformation.VirtualScreen;
 #if TJRA_STANDALONE_PREVIEW
         Text = "TJ.RemoteAccess Server v" + LabWire.RunningVersion + "-preview (interactive desktop only)";
 #else
@@ -208,6 +210,20 @@ internal sealed partial class LabServerForm : Form
         controls.Controls.Add(_start);
         controls.Controls.Add(_stopButton);
         settingsRow.Controls.Add(_clientsButton);
+        settingsRow.Controls.Add(_clipboardSyncOptIn);
+        _clipboardSyncOptIn.CheckedChanged += (_, _) =>
+        {
+            if (!_clipboardSyncOptIn.Checked) { _allowClipboardSync = false; return; }
+            bool noViewers;
+            lock (_guard) noViewers = _sessions.Count == 0;
+            bool accepted = noViewers && MessageBox.Show(this,
+                "Allow authorized Controllers to opt into automatic text clipboard synchronization? " +
+                "Newly copied text can contain passwords or other secrets. This setting is reset when Server stops. " +
+                "Enable only before a Viewer connects.", "TJ.RemoteAccess clipboard policy",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            lock (_guard) _allowClipboardSync = accepted && _sessions.Count == 0;
+            if (!_allowClipboardSync) _clipboardSyncOptIn.Checked = false;
+        };
 #if TJRA_STANDALONE_PREVIEW
         settingsRow.Controls.Add(_idAccessButton);
         settingsRow.Controls.Add(_idPasswordButton);
@@ -552,10 +568,11 @@ internal sealed partial class LabServerForm : Form
             _viewersBadge.Text="Viewers "+_sessions.Count+" / 3";
             _controllerBadge.Text="Controller: "+(_controller is null?"none":"active");
             _listenBadge.Text=_address+":"+_settings.Port;
+            var desktop = CurrentDesktop;
             _summary.Text = $"Bind {_address}:{_settings.Port}  |  " +
                 $"Viewers {_sessions.Count}/3  |  " +
                 $"Controller {(_controller is null ? "none" : "1")}  |  " +
-                $"Desktop {_desktop.Width} x {_desktop.Height}";
+                $"Desktop {desktop.Width} x {desktop.Height}";
 #if TJRA_STANDALONE_PREVIEW
             _summary.Text += Environment.NewLine + "Server ID: " +
                 LabIdDirectory.DisplayId(LabIdDirectory.IdFromPin(LabCertificates.Hash(_serverCert))) +
@@ -907,6 +924,8 @@ internal sealed partial class LabServerForm : Form
 
     private void StopServerCore()
     {
+        _allowClipboardSync = false;
+        _clipboardSyncOptIn.Checked = false;
         _shutdown?.Cancel();
 #if TJRA_STANDALONE_PREVIEW
         StopRfb();
@@ -1109,7 +1128,7 @@ internal sealed partial class LabServerForm : Form
                     ClientCertificateRequired = !passwordMode,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                    ApplicationProtocols = LabWire.HealthProtocols(display: true),
+                    ApplicationProtocols = LabWire.HealthProtocols(display: true, clipboardSync: true),
 #else
                     ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1257,9 +1276,10 @@ internal sealed partial class LabServerForm : Form
                     "Session=" + session.ToString("N")[..8] + "; route=" + route + "; " + (health.Negotiated ? "heartbeat/RTT enabled" : "legacy heartbeat"));
                 stage = "welcome";
                 using var writeMutex = new SemaphoreSlim(1, 1);
+                var initialDesktop = CurrentDesktop;
                 await LabWire.WriteAsync(tls, writeMutex, LabMessage.Welcome,
-                    LabWire.Welcome(new LabWelcome(role, _desktop.Width, _desktop.Height,
-                                                   _desktop.Left, _desktop.Top)), token);
+                    LabWire.Welcome(new LabWelcome(role, initialDesktop.Width, initialDesktop.Height,
+                                                   initialDesktop.Left, initialDesktop.Top)), token);
 
                 // The Server owner chooses the share root and permissions locally.
                 // A root change revokes access for existing sessions.
@@ -1292,12 +1312,18 @@ internal sealed partial class LabServerForm : Form
                         lock (_guard)
                             permitted = _running && _controller == session && _sessions.Contains(session) &&
                                         !token.IsCancellationRequested;
+                        if (!permitted) return false;
+                        if (approvedSession && sessionPasswords.Current().Enabled) return false;
+                        if (passwordMode && !sessionPasswords.IsSessionAuthorized(passwordVerifier, true)) return false;
+                        if (!passwordMode && !approvedSession &&
+                            (!_clientRoster.IsCertificateAllowed(remoteCert) || _clientRoster.GetAuthorized(clientPin)?.CanControl != true))
+                            return false;
 #if TJRA_STANDALONE_PREVIEW
                         return permitted && IsDesktopAvailable(frames, desktopGeneration);
 #else
                         return permitted;
 #endif
-                    });
+                    }, () => _allowClipboardSync);
                 var fileBrowser = new LabServerRemoteFiles(this, tls, writeMutex,
                     peer,
                     () => {
@@ -1325,9 +1351,11 @@ internal sealed partial class LabServerForm : Form
                 Volatile.Write(ref desktopNotice, (Func<Task>)NotifyProtectedDesktopAsync);
 #endif
                 int refreshVersion = 0;
+                LabSharedFrame? sentFrame = null;
                 var capture = SendFrames(tls, writeMutex, frames, remoteCert, clientPin,
                                          passwordMode, passwordVerifier, role, token, approvedSession, sessionPasswords,
-                                         desktopGeneration, NotifyProtectedDesktopAsync, () => Volatile.Read(ref refreshVersion));
+                                         desktopGeneration, NotifyProtectedDesktopAsync, () => Volatile.Read(ref refreshVersion),
+                                         frame => Volatile.Write(ref sentFrame, frame));
                 // If capture fails (locked desktop, lost display, encoder),
                 // terminate the TLS session instead of leaving a frozen viewer.
                 _ = capture.ContinueWith(task => {
@@ -1432,13 +1460,26 @@ internal sealed partial class LabServerForm : Form
                             if (!IsDesktopAvailable(frames, desktopGeneration))
                                 throw new AuthenticationException("Windows desktop is locked or protected.");
 #endif
+                            var inputDesktop = CurrentDesktop;
+                            if (packet.Type is LabMessage.Key or LabMessage.Pointer or LabMessage.Wheel)
+                            {
+                                // Do not map an old frame onto a new virtual screen. Wait until
+                                // a frame for the new bounds has been transmitted to this session.
+                                if (inputDesktop.Width < 1 || inputDesktop.Height < 1 ||
+                                    Volatile.Read(ref sentFrame)?.DesktopBounds != inputDesktop ||
+                                    frames.Latest?.DesktopBounds != inputDesktop)
+                                {
+                                    LabNativeInput.ReleaseAll(_pressedKeys, ref _pressedMouse);
+                                    continue;
+                                }
+                            }
                             if (packet.Type == LabMessage.Key) {
                                 var key = LabWire.ParseKey(packet.Payload);
                                 LabNativeInput.ApplyKey(_pressedKeys, key.Key, key.Pressed);
                             }
                             else if (packet.Type == LabMessage.Pointer) {
                                 var pointer = LabWire.ParsePointer(packet.Payload);
-                                LabNativeInput.ApplyPointer(_desktop,
+                                LabNativeInput.ApplyPointer(inputDesktop,
                                     pointer.X, pointer.Y, pointer.Buttons,
                                     ref _pressedMouse);
                             }
@@ -1450,7 +1491,7 @@ internal sealed partial class LabServerForm : Form
                                 frames.Configure(opts.Quality, opts.Fps);
                             }
                             else if (packet.Type == LabMessage.DisplayOptions) {
-                                if (tls.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                                if (!LabWire.HasDisplay(tls.NegotiatedApplicationProtocol))
                                     throw new InvalidDataException("Display options not negotiated.");
                                 frames.Configure(LabDisplaySettings.Parse(packet.Payload));
                             }
@@ -1615,27 +1656,44 @@ internal sealed partial class LabServerForm : Form
                         continue;
                     }
 #endif
-                    var settings = frames.EffectiveSettings;
-                    (byte[] Jpeg, LabDisplaySnapshot? Tiles) captured;
-#if TJRA_STANDALONE_PREVIEW
-                    try
+                    var desktop = CurrentDesktop;
+                    if (desktop.Width < 1 || desktop.Height < 1)
                     {
-#endif
-                        captured = CaptureJpeg(_desktop, settings, lastCaptureSettings == settings ? frames.Latest : null);
-#if TJRA_STANDALONE_PREVIEW
-                    }
-                    catch (System.Runtime.InteropServices.ExternalException) when (
-                        !IsDesktopAvailable(frames, generation))
-                    {
+                        await Task.Delay(100, token);
                         continue;
                     }
+                    var settings = frames.EffectiveSettings;
+                    var prior = frames.Latest;
+                    (byte[] Jpeg, LabDisplaySnapshot? Tiles) captured;
+                    try
+                    {
+                        captured = CaptureJpeg(desktop, settings,
+                            lastCaptureSettings == settings && prior?.DesktopBounds == desktop ? prior : null);
+                    }
+                    catch (ExternalException) when (CurrentDesktop != desktop
+#if TJRA_STANDALONE_PREVIEW
+                        || !IsDesktopAvailable(frames, generation)
+#endif
+                        )
+                    {
+                        await Task.Delay(100, token);
+                        continue;
+                    }
+#if TJRA_STANDALONE_PREVIEW
                     if (!IsDesktopAvailable(frames, generation))
                         continue;
 #endif
+                    // Discard pixels captured across a geometry transition.
+                    if (CurrentDesktop != desktop)
+                    {
+                        await Task.Delay(50, token);
+                        continue;
+                    }
                     lock (_guard)
                     {
                         if (_running && _sessions.Count != 0 && ReferenceEquals(_shutdown,run) &&
-                            !token.IsCancellationRequested && frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles))
+                            !token.IsCancellationRequested && CurrentDesktop == desktop &&
+                            frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles, desktop))
                             lastCaptureSettings = settings;
                     }
                 }
@@ -1667,12 +1725,14 @@ internal sealed partial class LabServerForm : Form
                                    X509Certificate? clientCertificate, string clientPin,
                                    bool passwordMode, string passwordVerifier,
                                      LabRole role, CancellationToken token, bool approvedSession, LabPasswordAccess sessionPasswords,
-                                      long desktopGeneration, Func<Task> notifyProtectedDesktop, Func<int> refreshVersion)
+                                      long desktopGeneration, Func<Task> notifyProtectedDesktop, Func<int> refreshVersion,
+                                      Action<LabSharedFrame> markSent)
     {
         long lastSequence = 0, wireSequence = 0;
         int sentRefresh = 0;
         LabDisplaySnapshot? baseline = null;
-        bool display = tls.NegotiatedApplicationProtocol == LabWire.DisplayProtocol;
+        Rectangle? lastBounds = null;
+        bool display = LabWire.HasDisplay(tls.NegotiatedApplicationProtocol);
 #if TJRA_STANDALONE_PREVIEW
         async Task CheckFrameAuthorizationAsync()
 #else
@@ -1709,14 +1769,16 @@ internal sealed partial class LabServerForm : Form
             var frame = frames.Latest;
             int refresh = refreshVersion();
             bool force = refresh != sentRefresh;
-            if (frame is not null && (frame.Sequence != lastSequence || force))
+            if (frame is not null && frame.DesktopBounds == CurrentDesktop &&
+                (frame.Sequence != lastSequence || force))
             {
                 if (display && frame.Tiles is { } tiles)
                 {
                     // The transaction holds one immutable snapshot. If a
                     // newer capture arrives, it is used only after this one
                     // completes. Control and heartbeat can interleave batches.
-                    foreach (byte[] body in LabDisplayWire.Batches(++wireSequence,tiles,force ? null : baseline))
+                    foreach (byte[] body in LabDisplayWire.Batches(++wireSequence,tiles,
+                        force || frame.DesktopBounds != lastBounds ? null : baseline))
                     {
                         while (true)
                         {
@@ -1729,6 +1791,8 @@ internal sealed partial class LabServerForm : Form
                     baseline = tiles;
                     lastSequence = frame.Sequence;
                     sentRefresh = refresh;
+                    lastBounds = frame.DesktopBounds;
+                    markSent(frame);
                 }
                 else
                 {
@@ -1739,6 +1803,8 @@ internal sealed partial class LabServerForm : Form
                         baseline=null;
                         lastSequence=frame.Sequence;
                         sentRefresh=refresh;
+                        lastBounds = frame.DesktopBounds;
+                        markSent(frame);
                         if (role==LabRole.Controller && !token.IsCancellationRequested)
                             frames.ObserveControllerWrite(requested,Environment.TickCount64-started);
                     }

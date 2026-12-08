@@ -111,6 +111,10 @@ internal sealed class LabViewerForm : Form
     private readonly object _clipboardGuard = new();
     private Guid? _clipboardWriteId;
     private Guid? _clipboardReadId;
+    private readonly ToolStripMenuItem _clipboardSyncMenu = new("Enable automatic text sync...");
+    private SslStream? _clipboardSyncStream;
+    private TaskCompletionSource<LabPacket>? _clipboardSyncPending;
+    private bool _clipboardSyncRequested;
     private bool _manualDisconnect;
     private bool _idSession;
     private string _connectionRoute = "IP / direct TLS";
@@ -467,6 +471,9 @@ internal sealed class LabViewerForm : Form
             async (_, _) => await SendLocalClipboardAsync());
         clipboardMenu.DropDownItems.Add("Request Server text &clipboard...", null,
             async (_, _) => await RequestRemoteClipboardAsync());
+        clipboardMenu.DropDownItems.Add(new ToolStripSeparator());
+        clipboardMenu.DropDownItems.Add(_clipboardSyncMenu);
+        _clipboardSyncMenu.Click += async (_, _) => await ToggleClipboardSyncAsync();
         var filesMenu = new ToolStripMenuItem("&Files");
         filesMenu.DropDownItems.Add("Transfer Files...", null, (_, _) => OpenTransferFiles());
         filesMenu.DropDownItems.Add("Quick send one file...", null,
@@ -542,7 +549,7 @@ internal sealed class LabViewerForm : Form
         Guid id = Guid.NewGuid();
         lock (_clipboardGuard)
         {
-            if (_clipboardWriteId.HasValue || _clipboardReadId.HasValue)
+            if (_clipboardWriteId.HasValue || _clipboardReadId.HasValue || _clipboardSyncStream is not null)
             { ShowStatus("A clipboard request is already in progress."); return; }
             _clipboardWriteId = id;
         }
@@ -570,7 +577,7 @@ internal sealed class LabViewerForm : Form
         Guid id = Guid.NewGuid();
         lock (_clipboardGuard)
         {
-            if (_clipboardWriteId.HasValue || _clipboardReadId.HasValue)
+            if (_clipboardWriteId.HasValue || _clipboardReadId.HasValue || _clipboardSyncStream is not null)
             { ShowStatus("A clipboard request is already in progress."); return; }
             _clipboardReadId = id;
         }
@@ -643,6 +650,122 @@ internal sealed class LabViewerForm : Form
             "Remote clipboard was not pasted.");
     }
 
+    // Exactly one UI-owned polling loop and one response per negotiated TLS session.
+    private async Task ToggleClipboardSyncAsync()
+    {
+        if (_clipboardSyncStream is not null)
+        {
+            _clipboardSyncRequested = false;
+            _clipboardSyncMenu.Text = "Stopping automatic text sync...";
+            return;
+        }
+        if (!CanControl || _tls is not { } stream || _stop is not { } stop ||
+            !LabWire.HasClipboardSync(stream.NegotiatedApplicationProtocol))
+        { ShowStatus("Automatic clipboard requires a supported Controller connection."); return; }
+        var token = stop.Token;
+        var writer = _outgoingMutex;
+        var health = _health;
+        if (MessageBox.Show(this, "Synchronize newly copied text in both directions for this session? " +
+            "Clipboard text can contain secrets. The Server must also enable automatic text clipboard.",
+            "TJ.RemoteAccess clipboard sync", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (!CanControl || !ReferenceEquals(stream, _tls) || token.IsCancellationRequested) return;
+        lock (_clipboardGuard)
+        {
+            if (_clipboardWriteId.HasValue || _clipboardReadId.HasValue || _clipboardSyncStream is not null) return;
+            _clipboardSyncStream = stream;
+        }
+        _clipboardSyncRequested = true;
+        _clipboardSyncMenu.Text = "Disable automatic text sync";
+        Guid sessionId = Guid.NewGuid();
+        bool started = false;
+        string status = "Automatic clipboard sync stopped.";
+        bool Active() => _clipboardSyncRequested && CanControl && ReferenceEquals(stream, _tls) && !token.IsCancellationRequested;
+        async Task<LabPacket> ExchangeAsync(LabMessage type, byte[] payload)
+        {
+            var pending = new TaskCompletionSource<LabPacket>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_clipboardGuard)
+            {
+                if (!ReferenceEquals(_clipboardSyncStream, stream) || _clipboardSyncPending is not null)
+                    throw new OperationCanceledException("Clipboard session retired.", token);
+                _clipboardSyncPending = pending;
+            }
+            try
+            {
+                await LabWire.WriteAsync(stream, writer, type, payload, token);
+                return await pending.Task.WaitAsync(TimeSpan.FromSeconds(40), token);
+            }
+            finally
+            {
+                lock (_clipboardGuard)
+                    if (ReferenceEquals(_clipboardSyncPending, pending)) _clipboardSyncPending = null;
+            }
+        }
+        try
+        {
+            var state = new LabClipboardSyncState(LabClipboardWire.SyncValue(Clipboard.GetText(TextDataFormat.UnicodeText)));
+            var decisionPacket = await ExchangeAsync(LabMessage.ClipboardSyncStart, LabClipboardWire.Request(sessionId));
+            if (decisionPacket.Type != LabMessage.ClipboardSyncDecision) throw new InvalidDataException("Unexpected sync decision.");
+            var decision = LabClipboardWire.ParseDecision(decisionPacket.Payload);
+            if (decision.Id != sessionId) throw new InvalidDataException("Clipboard sync decision mismatch.");
+            if (!decision.Approved) { status = "Server did not enable automatic clipboard."; return; }
+            started = true;
+            ShowStatus("Automatic text clipboard sync enabled for this session.");
+            while (Active())
+            {
+                await Task.Delay(250, token);
+                if (!Active()) break;
+                string? sample = LabClipboardWire.SyncValue(Clipboard.GetText(TextDataFormat.UnicodeText));
+                Guid request = Guid.NewGuid();
+                var packet = await ExchangeAsync(LabMessage.ClipboardSyncExchange,
+                    LabClipboardWire.Sync(request, LabClipboardWire.SyncStatus.Ready, state.Changed(sample)));
+                if (packet.Type != LabMessage.ClipboardSyncReply) throw new InvalidDataException("Unexpected sync reply.");
+                var reply = LabClipboardWire.ParseSync(packet.Payload);
+                if (reply.Id != request) throw new InvalidDataException("Clipboard sync reply mismatch.");
+                if (reply.Status == LabClipboardWire.SyncStatus.Revoked) { status = "Server revoked automatic clipboard."; break; }
+                if (!Active()) break;
+                if (reply.Status == LabClipboardWire.SyncStatus.Busy) continue;
+                if (reply.Value is not null && state.Matches(LabClipboardWire.SyncValue(Clipboard.GetText(TextDataFormat.UnicodeText)), sample))
+                {
+                    if (!string.Equals(reply.Value, sample, StringComparison.Ordinal))
+                        Clipboard.SetText(reply.Value, TextDataFormat.UnicodeText);
+                    state.Commit(reply.Value);
+                }
+                else state.Commit(sample); // A newer local copy is preserved and sent on the next poll.
+            }
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        { status = "Clipboard busy; automatic sync stopped. Enable again to retry."; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or OperationCanceledException or SocketException or AuthenticationException)
+        {
+            status = "Automatic clipboard sync failed.";
+            if (health is not null && !token.IsCancellationRequested) EndSession(stream, health, "clipboard sync", ex, token);
+            started = false;
+        }
+        finally
+        {
+            if (started && ReferenceEquals(stream, _tls) && !token.IsCancellationRequested)
+            {
+                try { await LabWire.WriteAsync(stream, writer, LabMessage.ClipboardSyncStop, LabClipboardWire.Request(sessionId), token); }
+                catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or OperationCanceledException or SocketException)
+                { if (health is not null && !token.IsCancellationRequested) EndSession(stream, health, "clipboard sync stop", ex, token); }
+            }
+            bool owns;
+            lock (_clipboardGuard)
+            {
+                owns = ReferenceEquals(_clipboardSyncStream, stream);
+                if (owns) { _clipboardSyncStream = null; _clipboardSyncPending = null; }
+            }
+            if (owns)
+            {
+                _clipboardSyncRequested = false;
+                _clipboardSyncMenu.Text = "Enable automatic text sync...";
+                if (ReferenceEquals(stream, _tls)) ShowStatus(status);
+            }
+        }
+    }
+
     private void ShowConnectionInfo()
     {
         var profile = _activeProfile;
@@ -658,7 +781,7 @@ internal sealed class LabViewerForm : Form
             "Access: " + profile.AuthMode + " / " + _role,
             "TLS: " + _tls.SslProtocol,
             "Server SHA-256 pin: " + profile.ServerSha256,
-            "Desktop: " + _desktopWidth + " x " + _desktopHeight,
+            "Desktop at connection: " + _desktopWidth + " x " + _desktopHeight,
             "Received image: " + (_picture.Image is { } frame ? frame.Width + " x " + frame.Height : "not available"),
             "Received encoding: " + _receivedCodec,
             "Requested display preset: " + _options.DisplayQuality,
@@ -1580,7 +1703,7 @@ private LabViewerProfile? SelectedProfile =>
                 ClientCertificates = clientCert is null ? null : new X509CertificateCollection { clientCert },
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
 #if TJRA_STANDALONE_PREVIEW
-                ApplicationProtocols = LabWire.HealthProtocols(display: true),
+                ApplicationProtocols = LabWire.HealthProtocols(display: true, clipboardSync: true),
 #else
                 ApplicationProtocols = LabWire.HealthProtocols(),
 #endif
@@ -1928,10 +2051,18 @@ private LabViewerProfile? SelectedProfile =>
                     if (IsDisposed || !_connected || _displayPaused || !ReferenceEquals(_tls,stream))
                     { next.Dispose(); return; }
                     var oldImage=_picture.Image;
-                    bool changed=oldImage is null || oldImage.Size!=next.Size || _receivedCodec!=encoding;
+                    bool resized=oldImage is null || oldImage.Size!=next.Size;
+                    bool changed=resized || _receivedCodec!=encoding;
                     _picture.Image=next;
                     _receivedCodec=encoding;
+                    if (resized)
+                    {
+                        // Reset obsolete scroll offsets when the remote framebuffer is replaced.
+                        _canvasHost.AutoScrollPosition = Point.Empty;
+                        if (_picture.Dock == DockStyle.None) _picture.Location = Point.Empty;
+                    }
                     ApplyDisplayScale();
+                    if (resized) _picture.Invalidate();
                     oldImage?.Dispose();
                     _frameCount++;
                     if (changed || _frameCount%30==0)
@@ -1968,6 +2099,16 @@ private LabViewerProfile? SelectedProfile =>
                     await _transfers.HandleAsync(packet, token);
                     continue;
                 }
+                if (packet.Type is LabMessage.ClipboardSyncDecision or LabMessage.ClipboardSyncReply)
+                {
+                    lock (_clipboardGuard)
+                    {
+                        if (!LabWire.HasClipboardSync(stream.NegotiatedApplicationProtocol) ||
+                            !ReferenceEquals(_clipboardSyncStream, stream) || _clipboardSyncPending is not { } pending ||
+                            !pending.TrySetResult(packet)) throw new InvalidDataException("Unsolicited clipboard sync response.");
+                    }
+                    continue;
+                }
                 if (packet.Type is LabMessage.ClipboardDecision or LabMessage.ClipboardText)
                 {
                     await HandleClipboardResponseAsync(packet, token);
@@ -1980,7 +2121,7 @@ private LabViewerProfile? SelectedProfile =>
                 }
                 if (packet.Type == LabMessage.DisplayTiles)
                 {
-                    if (stream.NegotiatedApplicationProtocol != LabWire.DisplayProtocol)
+                    if (!LabWire.HasDisplay(stream.NegotiatedApplicationProtocol))
                         throw new InvalidDataException("Display tiles not negotiated.");
                     var update = receiver.Accept(packet.Payload);
                     if (update is null) continue;
@@ -2270,7 +2411,11 @@ private LabViewerProfile? SelectedProfile =>
         {
             _clipboardWriteId = null;
             _clipboardReadId = null;
+            _clipboardSyncStream = null;
+            _clipboardSyncPending = null;
         }
+        _clipboardSyncRequested = false;
+        _clipboardSyncMenu.Text = "Enable automatic text sync...";
         _heldKeys.Clear();
         UpdateModifierMenus();
         _displayPaused = false;

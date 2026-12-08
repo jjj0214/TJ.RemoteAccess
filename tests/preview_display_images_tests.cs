@@ -39,6 +39,30 @@ public sealed class PreviewDisplayImagesTests
         Assert.Equal(image.GetPixel(256,256).ToArgb(),patched.GetPixel(256,256).ToArgb());
     }
 
+    [Theory]
+    [InlineData(519, 301, 320, 240)]
+    [InlineData(320, 240, 519, 301)]
+    public void ResolutionChangeReplacesCompleteBitmapWithoutOldPixels(int oldWidth, int oldHeight, int width, int height)
+    {
+        using var before = new Bitmap(oldWidth, oldHeight, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(before)) g.Clear(Color.Red);
+        var oldSnapshot = LabDisplayImages.Snapshot(before, null);
+        var receiver = new LabDisplayWire.Receiver();
+        LabDisplayWire.Update? update = null;
+        foreach (var batch in LabDisplayWire.Batches(1, oldSnapshot, null)) update = receiver.Accept(batch);
+        using var oldFrame = LabDisplayImages.Apply(null, update!);
+        using var after = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(after)) g.Clear(Color.Lime);
+        var nextSnapshot = LabDisplayImages.Snapshot(after, oldSnapshot);
+        update = null;
+        foreach (var batch in LabDisplayWire.Batches(2, nextSnapshot, oldSnapshot)) update = receiver.Accept(batch);
+        Assert.True(update!.Key);
+        using var newFrame = LabDisplayImages.Apply(oldFrame, update);
+        Assert.Equal(after.Size, newFrame.Size);
+        Assert.Equal(Color.Lime.ToArgb(), newFrame.GetPixel(width - 1, height - 1).ToArgb());
+        Assert.Equal(Color.Lime.ToArgb(), newFrame.GetPixel(0, 0).ToArgb());
+    }
+
     [Fact]
     public void NativeJpegRetainsFullHdDimensionsAndPacketBound()
     {

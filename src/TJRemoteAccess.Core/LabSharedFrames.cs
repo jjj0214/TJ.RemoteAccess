@@ -3,9 +3,12 @@
 // Each published byte array is owned by this store and never modified again.
 // Viewers hold immutable snapshots; a slow Viewer drops old frames instead of
 // building an unbounded queue. Each TLS session still encrypts independently.
+using System.Drawing;
+
 namespace TJ.RemoteAccess.Lab;
 
-internal sealed record LabSharedFrame(long Sequence, byte[] Jpeg, LabDisplaySnapshot? Tiles = null);
+internal sealed record LabSharedFrame(long Sequence, byte[] Jpeg, LabDisplaySnapshot? Tiles = null,
+    Rectangle? DesktopBounds = null);
 
 internal sealed class LabSharedFrameStore
 {
@@ -64,12 +67,13 @@ internal sealed class LabSharedFrameStore
             return !_desktopBlocked && _desktopGeneration == generation;
     }
 
-    internal bool TryPublishDesktopFrame(long generation, byte[] jpeg, LabDisplaySnapshot? tiles = null)
+    internal bool TryPublishDesktopFrame(long generation, byte[] jpeg, LabDisplaySnapshot? tiles = null,
+        Rectangle? desktopBounds = null)
     {
         lock (_desktopGate)
         {
             if (_desktopBlocked || generation != _desktopGeneration) return false;
-            Publish(jpeg, tiles);
+            Publish(jpeg, tiles, desktopBounds);
             return true;
         }
     }
@@ -136,7 +140,7 @@ internal sealed class LabSharedFrameStore
         lock (_desktopGate) Volatile.Write(ref _latest,null);
     }
 
-    internal long Publish(byte[] jpeg, LabDisplaySnapshot? tiles = null)
+    internal long Publish(byte[] jpeg, LabDisplaySnapshot? tiles = null, Rectangle? desktopBounds = null)
     {
         if (jpeg is null || jpeg.Length < 4 ||
             jpeg.Length >= LabWire.MaxFrameBytes ||
@@ -146,11 +150,11 @@ internal sealed class LabSharedFrameStore
         // pixels, so don't make three Viewers re-download and decode them.
         // Manual Refresh still explicitly resends Latest when requested.
         var prior = Volatile.Read(ref _latest);
-        if (prior is not null && jpeg.AsSpan().SequenceEqual(prior.Jpeg) &&
+        if (prior is not null && prior.DesktopBounds == desktopBounds && jpeg.AsSpan().SequenceEqual(prior.Jpeg) &&
             (tiles is null ? prior.Tiles is null : tiles.SameTiles(prior.Tiles)))
             return prior.Sequence;
         var sequence = Interlocked.Increment(ref _sequence);
-        Volatile.Write(ref _latest, new LabSharedFrame(sequence, jpeg, tiles));
+        Volatile.Write(ref _latest, new LabSharedFrame(sequence, jpeg, tiles, desktopBounds));
         return sequence;
     }
 }

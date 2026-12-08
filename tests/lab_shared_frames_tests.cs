@@ -33,6 +33,21 @@ public sealed class LabSharedFrameStoreTests
     }
 
     [Fact]
+    public void IdenticalPixelsWithChangedDesktopGeometryPublishANewFrame()
+    {
+        var store = new LabSharedFrameStore();
+        var before = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+        var after = new System.Drawing.Rectangle(-1280, 0, 1920, 1080);
+        Assert.True(store.TryPublishDesktopFrame(store.DesktopGeneration, Jpeg(1), desktopBounds: before));
+        var first = store.Latest!;
+        Assert.True(store.TryPublishDesktopFrame(store.DesktopGeneration, Jpeg(1), desktopBounds: after));
+        Assert.Equal(first.Sequence + 1, store.Latest!.Sequence);
+        Assert.Equal(after, store.Latest.DesktopBounds);
+        Assert.True(store.TryPublishDesktopFrame(store.DesktopGeneration, Jpeg(1), desktopBounds: after));
+        Assert.Equal(first.Sequence + 1, store.Latest!.Sequence);
+    }
+
+    [Fact]
     public void OldViewerSnapshotRemainsValidWhenNewImageIsPublished()
     {
         var store = new LabSharedFrameStore();

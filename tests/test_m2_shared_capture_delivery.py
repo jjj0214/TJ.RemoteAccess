@@ -25,7 +25,11 @@ class LabSharedCaptureWiringTests(unittest.TestCase):
     def test_only_one_server_capture_loop_owns_copy_from_screen(self):
         source = (CORE / "LabServer.cs").read_text(encoding="utf-8")
         self.assertIn("CaptureFramesShared(frames, run)", source)
-        self.assertIn("frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles)", source)
+        self.assertIn("frames.TryPublishDesktopFrame(generation, captured.Jpeg, captured.Tiles, desktop)", source)
+        self.assertIn("var desktop = CurrentDesktop", source)
+        self.assertIn("CurrentDesktop == desktop", source)
+        self.assertNotIn("readonly Rectangle _desktop", source)
+        self.assertIn("Volatile.Read(ref sentFrame)?.DesktopBounds != inputDesktop", source)
         self.assertIn("SendFrames(tls, writeMutex, frames,", source)
         self.assertIn("var frame = frames.Latest", source)
         self.assertIn("frame.Sequence != lastSequence", source)

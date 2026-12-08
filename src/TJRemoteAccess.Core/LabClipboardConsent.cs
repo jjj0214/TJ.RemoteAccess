@@ -83,4 +83,36 @@ internal static class LabClipboardConsent
             or TimeoutException or OperationCanceledException)
         { return null; }
     }
+    // Automatic synchronization uses a separate locally enabled session policy.
+    // Only the normal-desktop STA may read or write the OS clipboard.
+    internal static async Task<T> OnSyncDesktopAsync<T>(Form owner, Func<bool> authorized,
+        Func<T> action, T unavailable, CancellationToken stop)
+    {
+        if (owner.IsDisposed || !owner.IsHandleCreated || !authorized() || stop.IsCancellationRequested)
+            return unavailable;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var signal = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            owner.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (owner.IsDisposed || token.IsCancellationRequested || !authorized())
+                    { signal.TrySetResult(unavailable); return; }
+                    signal.TrySetResult(action());
+                }
+                catch (Exception ex) when (ex is System.Runtime.InteropServices.ExternalException
+                    or InvalidOperationException or System.Threading.ThreadStateException or IOException
+                    or UnauthorizedAccessException or System.Security.Authentication.AuthenticationException)
+                { signal.TrySetResult(unavailable); }
+            }));
+            return await signal.Task.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
+        { return unavailable; }
+        finally { deadline.Cancel(); }
+    }
 }

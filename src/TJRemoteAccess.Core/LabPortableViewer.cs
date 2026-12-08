@@ -35,7 +35,7 @@ public sealed class ViewerSession : IAsyncDisposable
         this.tcp=tcp;this.tls=tls;
         DesktopWidth=welcome.Width;DesktopHeight=welcome.Height;
         CanControl=welcome.Role==LabRole.Controller;
-        SupportsLossless=tls.NegotiatedApplicationProtocol==LabWire.DisplayProtocol;
+        SupportsLossless=LabWire.HasDisplay(tls.NegotiatedApplicationProtocol);
         health=new LabSessionHealth(LabWire.HasHeartbeat(tls.NegotiatedApplicationProtocol));
         heartbeat=HeartbeatAsync();
     }

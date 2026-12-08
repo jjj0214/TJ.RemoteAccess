@@ -153,6 +153,17 @@ internal sealed partial class LabServerForm
                 Guid session=Guid.NewGuid();
                 bool registered=false;
                 byte previousWheel=0;
+                // Raw RFB uses a fixed ServerInit size; retire rather than map old coordinates.
+                Rectangle? rfbDesktop = null;
+                LabDisplaySnapshot? CurrentRfbFrame()
+                {
+                    var frame = lease.Frames.Latest;
+                    if (frame?.DesktopBounds is not Rectangle bounds || bounds != CurrentDesktop) return null;
+                    if (rfbDesktop is Rectangle established && established != bounds)
+                        throw new AuthenticationException("VNC desktop changed; reconnect with local approval.");
+                    rfbDesktop = bounds;
+                    return frame.Tiles;
+                }
                 void EnsureAuthorized()
                 {
                     token.ThrowIfCancellationRequested();
@@ -160,7 +171,8 @@ internal sealed partial class LabServerForm
                     {
                         if(!_running||!ReferenceEquals(_runningFrames,lease.Frames)||
                            !_sessions.Contains(session)||!lease.Frames.Settings.UsesTiles||
-                           !IsDesktopAvailable(lease.Frames,lease.Generation))
+                           !IsDesktopAvailable(lease.Frames,lease.Generation)||
+                           (rfbDesktop is Rectangle established && established != CurrentDesktop))
                             throw new AuthenticationException("VNC session is no longer authorized.");
                     }
                 }
@@ -185,7 +197,7 @@ internal sealed partial class LabServerForm
                         }
                     },token);
                     Log("VNC LAN local approval granted ("+role+"). Session="+session.ToString("N")[..8]);
-                    await LabRfbProtocol.RunAsync(stream,role,()=>lease.Frames.Latest?.Tiles,EnsureAuthorized,
+                    await LabRfbProtocol.RunAsync(stream,role,CurrentRfbFrame,EnsureAuthorized,
                         (key,down)=>
                         {
                             lock(_guard)
@@ -201,7 +213,8 @@ internal sealed partial class LabServerForm
                                 EnsureAuthorized();
                                 if(_controller!=session)return;
                                 byte native=(byte)((buttons&1)|((buttons&2)<<1)|((buttons&4)>>1));
-                                LabNativeInput.ApplyPointer(_desktop,x,y,native,ref _pressedMouse);
+                                LabNativeInput.ApplyPointer(rfbDesktop ?? throw new AuthenticationException("VNC desktop unavailable."),
+                                    x,y,native,ref _pressedMouse);
                                 byte wheel=(byte)(buttons&24);
                                 if((wheel&8)!=0&&(previousWheel&8)==0)LabNativeInput.ApplyWheel(120);
                                 if((wheel&16)!=0&&(previousWheel&16)==0)LabNativeInput.ApplyWheel(-120);

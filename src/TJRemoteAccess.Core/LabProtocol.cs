@@ -17,7 +17,9 @@ internal enum LabMessage : byte
     FileManagerRequest = 23, FileManagerReply = 24,
     FilePause = 25, FileResume = 26, FileAbort = 27,
     InteractiveStart = 28, InteractiveChallenge = 29, InteractiveResult = 30,
-    DisplayOptions = 31, DisplayTiles = 32
+    DisplayOptions = 31, DisplayTiles = 32,
+    ClipboardSyncStart = 33, ClipboardSyncDecision = 34, ClipboardSyncExchange = 35,
+    ClipboardSyncReply = 36, ClipboardSyncStop = 37
 }
 internal enum LabRole : byte { ViewOnly = 0, Controller = 1 }
 internal enum LabDisplayMode : byte { Performance = 0, Balanced = 1, SharpText = 2, Lossless = 3 }
@@ -142,11 +144,16 @@ internal static class LabWire
     internal static readonly System.Net.Security.SslApplicationProtocol HealthProtocol = new("tjra-health/1");
     internal static readonly System.Net.Security.SslApplicationProtocol DesktopStatusProtocol = new("tjra-health/2");
     internal static readonly System.Net.Security.SslApplicationProtocol DisplayProtocol = new("tjra-health/3");
-    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false) =>
+    internal static readonly System.Net.Security.SslApplicationProtocol ClipboardSyncProtocol = new("tjra-health/4");
+    internal static List<System.Net.Security.SslApplicationProtocol> HealthProtocols(bool desktopStatus = false, bool display = false, bool clipboardSync = false) =>
+        clipboardSync ? [ClipboardSyncProtocol, DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         display ? [DisplayProtocol, DesktopStatusProtocol, HealthProtocol] :
         desktopStatus ? [DesktopStatusProtocol, HealthProtocol] : [HealthProtocol];
+    internal static bool HasClipboardSync(System.Net.Security.SslApplicationProtocol protocol) => protocol == ClipboardSyncProtocol;
+    internal static bool HasDisplay(System.Net.Security.SslApplicationProtocol protocol) =>
+        protocol == DisplayProtocol || HasClipboardSync(protocol);
     internal static bool HasDesktopStatus(System.Net.Security.SslApplicationProtocol protocol) =>
-        protocol == DesktopStatusProtocol || protocol == DisplayProtocol;
+        protocol == DesktopStatusProtocol || HasDisplay(protocol);
     internal static bool HasHeartbeat(System.Net.Security.SslApplicationProtocol protocol) =>
         protocol == HealthProtocol || HasDesktopStatus(protocol);
 

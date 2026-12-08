@@ -63,4 +63,43 @@ public sealed class LabClipboardTransportTests
         Assert.Equal(LabMessage.ClipboardDecision, packet.Type);
         Assert.Equal((id, false), LabClipboardWire.ParseDecision(packet.Payload));
     }
+    [Fact]
+    public void AutomaticSyncWireIsBoundedAndRejectsMalformedStatus()
+    {
+        Guid id = Guid.NewGuid();
+        string value = "Unicode \uD55C\uAE00\r\nline";
+        var ready = LabClipboardWire.ParseSync(LabClipboardWire.Sync(id, LabClipboardWire.SyncStatus.Ready, value));
+        Assert.Equal(new LabClipboardWire.SyncPacket(id, LabClipboardWire.SyncStatus.Ready, value), ready);
+        foreach (var status in new[]{LabClipboardWire.SyncStatus.Ready, LabClipboardWire.SyncStatus.Busy, LabClipboardWire.SyncStatus.Revoked})
+            Assert.Equal(new LabClipboardWire.SyncPacket(id, status, null), LabClipboardWire.ParseSync(LabClipboardWire.Sync(id, status)));
+        Assert.Throws<InvalidDataException>(() => LabClipboardWire.Sync(id, LabClipboardWire.SyncStatus.Revoked, value));
+        Assert.Throws<InvalidDataException>(() => LabClipboardWire.Sync(Guid.Empty, LabClipboardWire.SyncStatus.Ready));
+        Assert.Throws<InvalidDataException>(() => LabClipboardWire.ParseSync(new byte[16]));
+        var invalid = LabClipboardWire.Sync(id, LabClipboardWire.SyncStatus.Ready, value);
+        invalid[0] = 255;
+        Assert.Throws<InvalidDataException>(() => LabClipboardWire.ParseSync(invalid));
+        invalid[0] = (byte)LabClipboardWire.SyncStatus.Busy;
+        Assert.Throws<InvalidDataException>(() => LabClipboardWire.ParseSync(invalid));
+        Assert.Null(LabClipboardWire.SyncValue(""));
+        Assert.Null(LabClipboardWire.SyncValue("bad\0text"));
+        Assert.Null(LabClipboardWire.SyncValue(new string('a', LabClipboardWire.MaxTextBytes + 1)));
+        Assert.Equal(value, LabClipboardWire.SyncValue(value));
+    }
+
+    [Fact]
+    public void AutomaticSyncStateNeverExportsInitialTextOrEchoesRemoteText()
+    {
+        var state = new LabClipboardSyncState("initial secret");
+        Assert.Null(state.Changed("initial secret"));
+        Assert.Equal("new local copy", state.Changed("new local copy"));
+        state.Commit("new local copy");
+        Assert.Null(state.Changed("new local copy"));
+        state.Commit("received remote copy");
+        Assert.Null(state.Changed("received remote copy"));
+        Assert.False(state.Matches("newer local copy", "received remote copy"));
+        Assert.Equal("newer local copy", state.Changed("newer local copy"));
+        Assert.Null(state.Changed(null));
+        state.Commit(null);
+        Assert.Equal("received remote copy", state.Changed("received remote copy"));
+    }
 }
