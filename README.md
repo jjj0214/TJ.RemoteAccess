@@ -1,6 +1,6 @@
 # TJ.RemoteAccess Native
 
-**설계 기준 Rev.1.0 · 2026-12-08 · development/native**
+**설계 기준 Rev.1.1 R3 후보 · 2026-12-09 · development/native**
 
 TightVNC의 검증된 원격 제어 기능을 최대한 보존하고, 필요한 접속·인증·보안·편의 기능만 C++ Native로 추가하는 독립 개발 브랜치이다. 기존 TJRA 0.5.x와 별개의 Git 최초 커밋으로 시작한다.
 
@@ -32,7 +32,7 @@ TightVNC의 검증된 원격 제어 기능을 최대한 보존하고, 필요한 
 
 ```powershell
 py -3 tools/native_review.py show
-py -3 tools/native_review.py record --reviewed-by "Developer" --task "Phase 0: upstream source review" --scope "REQ-001, REQ-002" --review-note "원본 보존, 출처 검증 및 미검증 상태 유지" --test "원본 ZIP 해시 및 빌드 재현성 확인" --ack REVIEWED_ALL_REQUIRED_DOCS
+py -3 tools/native_review.py record --reviewed-by "Developer" --task "Actual task" --scope REQ-005 --path docs/STATUS.md --review-note "실제 검토" --constraints "적용 제약" --uncertainties "미확인 사항" --test "실제 검증 계획" --ack REVIEWED_ALL_REQUIRED_DOCS
 py -3 tools/native_review.py check
 py -3 -m unittest discover -s tests -p "test_*.py" -v
 ```
@@ -43,3 +43,7 @@ Python 3는 개발 검증 도구에만 필요하며, 제품의 Windows 런타임
 ## 기존 개발과의 관계
 
 기존 `main`, 0.5.x 브랜치 및 작업 트리는 변경하지 않는다. Native의 개발 기준은 기존 제품의 기능과 검증 시나리오이며 C# 구현의 재사용은 요구하지 않는다. 기존 Oracle Cloud Directory 및 PIE.FileTransfer는 현재 기술 스택을 유지한다. Native 브랜치를 기존 main으로 병합하지 않는다. 향후 정식 전환 전략은 별도 승인한다.
+
+Rev.1.1: 후보 CI와 독립 exact-head 검증을 구분한다. 정책 변경은 ADR 및 별도 승인, 일반 작업은 최신 기준으로 자동 진행. `docs/DEVELOPMENT_GATE.md`와 `docs/ADR-0001.md` 참조. BOOTSTRAP에서는 제품 개발 미착수.
+
+R3 후보: Standalone/Portable 우선 완성 및 사용자 실환경 수용(STABLE), 이후 별도 승인으로 FileTransfer/Industrial 개발. 후속 검사 상태 연동(InspectionAwareModeEnabled)은 기본 OFF, 명시적 선택 시에만 ON. 일반 보안 및 R2 검증 정책은 유지. `docs/ADR-0002.md`, `docs/ADR-0003.md` 참조. 아직 독립 승인·통합되지 않음.

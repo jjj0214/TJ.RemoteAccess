@@ -1,4 +1,4 @@
-# 01 — 제품 기획 및 요구사항 Rev.1.0
+# 01 — 제품 기획 및 요구사항 Rev.1.1 R3 후보
 
 기준일 2026-12-08. 상태: 합의된 개발 방향 및 제안 설계, 구현 결과 아님.
 이 문서는 이전 31개 항목 상세 기획의 제품·범위·기능·목표를 보존한다.
@@ -6,8 +6,8 @@
 
 ## 1. 목적과 우선순위
 
-TJ.RemoteAccess를 TightVNC 기반 경량 독립 제품으로 개발한다. PIE.FileTransfer에도 동일한 Native 원격 엔진을 제공한다.
-우선순위는 검사 장비 안정성/보안, 원격 안정성, 화면 응답·선명도, UAC/잠금 화면, ID 접속 편의, 유지보수, 설치 크기이다.
+TJ.RemoteAccess를 TightVNC 기반 경량 독립 제품으로 먼저 완성한다. Standalone 실제 사용자 수용(STABLE) 이후 별도 승인으로 PIE.FileTransfer에 동일 Native 원격 엔진을 연동한다. ADR-0003 참조.
+우선순위는 기본 보안 및 원격 안정성, 화면 응답·선명도, UAC/잠금 화면, ID 접속 편의, 유지보수, 설치 크기이다. 검사 상태 연동은 선택 기능이며 기본 OFF이다.
 AnyDesk급 외부 연결 성공률이나 독자 영상 코덱은 목표가 아니다. TightVNC 수준 응답과 자원 사용을 기준으로 한다.
 Windows 클라이언트에는 .NET 런타임을 요구하지 않는다. 기존 Cloud Directory와 FileTransfer의 C# 코드는 계속 사용 가능하다.
 
@@ -22,14 +22,14 @@ Windows 클라이언트에는 .NET 런타임을 요구하지 않는다. 기존 C
 | 개발 브랜치 | development/native (독립 root commit) |
 | 개별 기능 | feature/chatgpt-tjra-native-* (개발 도구 허용 범위) |
 | 최초 버전 | 0.6.0-preview |
-| 목표 | 1.0.0 (실기 및 승인 후) |
+| 목표 | Standalone 1.0.0 (실기 및 승인 후), FileTransfer 연동 후속 |
 
 기존 main 및 0.5.x 개발 브랜치는 그대로 보존한다. `legacy/managed-0.5` 보존 참조 및 `vendor/tightvnc` 원본 관리 참조는 필요 시 별도 검토한다.
 독립 브랜치에서 기존 main을 무조건 병합하거나 기존 커밋을 재작성하지 않는다. 기존 C# 구현 재사용은 요구하지 않는다.
 
 ## 3. 운영 프로필
 
-| 기능 | Standalone | Industrial | Portable |
+| 기능 | Standalone (우선) | Industrial (후속) | Portable (우선) |
 |---|---|---|---|
 | IP | 사용 | 사용 | 사용 |
 | ID/QR | 사용 | 선택 | 사용 |
@@ -37,13 +37,13 @@ Windows 클라이언트에는 .NET 런타임을 요구하지 않는다. 기존 C
 | Service | 지원 | 지원 | Viewer만, 없음 |
 | 보호 화면 | 정책에 따라 | 정책에 따라 | Server 정책 |
 | 서버 목록/자동 접속 | 사용 | 사용 | 선택 |
-| Adaptive | 선택 | 기본 ON 목표 | Server 정책 |
+| 검사 상태 연동 (InspectionAwareModeEnabled) | 초기 미제공/OFF | 후속 제공, 기본 OFF / 선택 | Server 정책 |
 | 파일/클립보드 | 정책 | 정책 | 정책 |
 | 업데이트 | TJRA | FileTransfer Update Center | 수동 |
 | 관리자 설치 | Server 필요 | 필요 | Viewer 불필요 |
 
 Portable은 Viewer의 설치 형태이며 엔진을 별도로 개발하지 않는다.
-Industrial은 관리자 소유 정책, 사용자 변경으로 외부 제한을 해제하지 못하게 한다.
+Industrial은 Standalone 수용 후 개발하며 관리자 소유 정책을 사용한다. 사용자 변경으로 외부 제한을 해제하지 못하게 한다.
 
 ## 4. 요구 기능
 
@@ -81,16 +81,16 @@ Industrial은 관리자 소유 정책, 사용자 변경으로 외부 제한을 �
 - 양방향 Unicode 텍스트 자동 동기화(권한 및 양쪽 설정 기반), 한글·줄바꿈·반복 방지·크기 제한·연결 종료 시 중지.
 - 클립보드 이미지/파일은 초기 제외, Transfer Files 사용. 대용량/일괄 배포는 FileTransfer gRPC 엔진 유지.
 
-### 검사 장비 및 배포 (REQ-060~073)
-- 검사 상태 기반 Adaptive; 접속 없을 때 캡처/인코딩 최소화; 검사 중 화면·파일 부하 제한; 불명확할 때 저부하.
-- 검사 상태 인터페이스는 읽기 전용/신뢰 검증. 검사 프로세스를 직접 제어하지 않음. Industrial View Only 정책 선택.
-- 공통 Native 엔진을 FileTransfer Master/Slave와 연동하고 기존 TightVNC Provider를 롤백용 유지.
+### Standalone 성능·설치 및 후속 연동 (REQ-060~073)
+- 일반 Adaptive/성능 프로필은 Standalone의 REQ-071에서 검증한다. 접속 없을 때 캡처/인코딩 최소화. 검사 상태 연동은 후속 REQ-060/061이며 자동 제한은 제공 이후 InspectionAwareModeEnabled가 ON일 때만 적용한다.
+- 후속 검사 상태 연동은 관리자 선택 설정, 모든 프로필 기본 OFF. OFF에서는 상태 조회/의존성/자동 제한 없이 일반 인증·권한·성능 정책으로 동작한다. ON에서는 읽기 전용 신뢰 상태 확인, 검사 중/상태 불명확·만료 시 저부하 + View Only(입력/파일/클립보드 차단), 정지 확인 및 명시 승인된 유지보수에서만 일반 권한에 따라 제어 허용. 검사 프로그램/PLC 직접 제어 금지. ON 실장비 적용 전 별도 수용 시험; 일반 OFF 제품 출시는 실장비 검사 연동 시험에 의존하지 않는다. ADR-0002 참조.
+- Standalone 수용 후에만 공통 Native 엔진을 FileTransfer Master/Slave와 연동하고 기존 TightVNC Provider를 롤백용 유지(REQ-062/063).
 - Server/Viewer/Full/Portable 설치, 무결성·제작자 신원 확인, 롤백, GPL 대응 소스, SBOM.
 
 ## 5. 초기 범위 제외
 
 자체 캡처/압축/영상 코덱·암호 알고리즘·신뢰성 UDP, 별도 엔진 플러그인 프레임워크, 새 UI 프레임워크, C# 구현 이식, 새로운 Cloud 구축, TURN/Relay, 녹화, 영상/음성 통화, USB, 프린터, 웹 Viewer, 자체 Android 앱은 초기 제외.
-Android는 기존 VNC 앱과 안전한 호환을 후속 검토하되 자체 인증 규격 때문에 자동 호환되지 않는다. 암호화 없는 VNC 포트를 인터넷에 개방하지 않는다.
+초기 Standalone 범위에는 FileTransfer Provider/Configurator/Update Center 연동, 검사 상태 Provider, Industrial 전용 패키지가 포함되지 않는다. Android는 기존 VNC 앱과 안전한 호환을 후속 검토하되 자체 인증 규격 때문에 자동 호환되지 않는다. 암호화 없는 VNC 포트를 인터넷에 개방하지 않는다.
 
 ## 6. 기존 작업 참고 (보존, 신규 구현 아님)
 
