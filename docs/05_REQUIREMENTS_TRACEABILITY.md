@@ -1,6 +1,6 @@
-# 05 — 요구사항 추적표 Rev.1.0
+# 05 — 요구사항 추적표 Rev.1.1 R3 후보
 
-모든 요구사항은 최초 커밋에서 PLANNED 또는 TARGET 상태이다. 구현, 테스트 및 결과는 `STATUS.md` 및 실제 증거 파일과 연결한다. 요구사항 삭제/완화는 사용자 승인과 ADR 필요.
+모든 요구사항은 최초 커밋에서 PLANNED 또는 TARGET 상태이다. 구현/검증의 기계 판독 상태는 `.tjra/requirements.json`, 진행 요약은 `STATUS.md`, 실제 실행 증거는 별도로 연결한다. 요구사항 삭제/완화는 사용자 승인과 ADR 필요.
 
 | ID | 요구사항 | 기준 문서 | 단계 / 검증 |
 |---|---|---|---|
@@ -34,15 +34,15 @@
 | REQ-050 | 양방향 파일/폴더·권한·취소·진행·덮어쓰기 | 03 | UX / transfer |
 | REQ-051 | 전송 재개 및 SHA-256 목표 | 03 | UX / integrity |
 | REQ-052 | 자동 Unicode 텍스트 clipboard·반복/크기 제한 | 03 | UX / clipboard |
-| REQ-060 | Adaptive, 상태 불명 시 저부하 | 03,04 | Industrial / safety |
-| REQ-061 | 검사 부하 및 PLC 지연 게이트 | 04 | Industrial / performance |
-| REQ-062 | 동일 Native FileTransfer Provider·LAN 기본 | 03 | Industrial / integration |
-| REQ-063 | FileTransfer 기존 gRPC/WOL/업데이트 유지 | 03 | Industrial / regression |
-| REQ-064 | Standalone/Industrial/Portable 프로필 분리 | 01,03 | Package / policies |
+| REQ-060 | 선택적 검사 상태 연동 기본 OFF, ON에서 상태별 저부하·권한 제한 | 03,04,ADR-0002 | 후속 INDUSTRIAL / OFF·ON 격리 검증 |
+| REQ-061 | 후속 검사 연동의 성능 및 OFF 무의존 검증, ON 실장비 검사 부하/PLC 측정 별도 수용 | 04,ADR-0002 | 후속 INDUSTRIAL / 선택적 운영 적합성 |
+| REQ-062 | 동일 Native FileTransfer Provider·Industrial 프로필·LAN 기본 및 통합 수용 | 03,04 | 후속 INDUSTRIAL / integration |
+| REQ-063 | FileTransfer 기존 gRPC/WOL/업데이트 유지 및 통합 회귀 수용 | 03,04 | 후속 INDUSTRIAL / regression |
+| REQ-064 | 독립 Standalone/Portable 배포 및 정책; Industrial은 REQ-062 후속 | 01,03 | Package / policies |
 | REQ-070 | 독립 식별자, 설치·업데이트·롤백 | 03,04 | Package / installer |
-| REQ-071 | Native 용량 및 원본 대비 성능 목표 | 04 | RC / benchmark |
+| REQ-071 | Standalone Native 용량·일반 Adaptive·원본 대비 성능·검사 Provider 비의존 | 04 | RC / benchmark |
 | REQ-072 | 72h/1000회/보안·독립 검토 | 04 | RC / reliability |
-| REQ-073 | GPL 대응소스, SBOM, 서명·검증, 사용자 승인 | 04 | RC/Stable / release |
+| REQ-073 | GPL 대응소스, SBOM, 서명·검증 및 정확한 Standalone 산출물 사용자 실환경 수용 | 04,ADR-0003 | RC → STABLE / acceptance |
 
 ## 이전 설계 31개 항목 매핑
 
@@ -67,3 +67,5 @@
 | 30 제외 기능, 31 최종 사양 | 01 §1~5, 02~04 |
 
 추적표는 설계 내용을 축약하는 색인이지 전체 문서 열람을 대체하지 않는다.
+
+Standalone 35개 REQ를 먼저 완료하고 STABLE 진입 시 모두 ACCEPTED 및 실제 사용자 수용을 확인한다. REQ-060~063은 별도 승인된 INDUSTRIAL 진입 전에는 구현·증거·수용을 진행하지 않는다(PLANNED 또는 증거 없는 BLOCKED). 일반 Standalone 성능/Provider 비의존은 REQ-071에서 검증한다. 후속 REQ-060/061은 OFF 기본값/무의존, 성능 및 ON 격리 기능의 실제 검증과 독립 승인으로 판단한다. 선택적 ON 실장비 수용은 별도 증거. INTEGRATED 진입에는 전체 39개 REQ와 REQ-062/063의 실제 통합 수용·회귀 증거가 필요하다. 미실행을 PASS로 표시하지 않는다. 기본 보안·권한 조건은 유지한다. ADR-0003 참조.

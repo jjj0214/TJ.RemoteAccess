@@ -1,14 +1,14 @@
-# 02 — 기술 아키텍처·통신·보안 Rev.1.0
+# 02 — 기술 아키텍처·통신·보안 Rev.1.1 R3 후보
 
 ## 1. 전체 구조
 
 ```text
-Standalone UI / Industrial FileTransfer Provider
+Standalone UI (first) / Industrial FileTransfer Provider (after STABLE)
               |
 TJRA Application (Server/Viewer/Tray, settings, diagnostics, update)
               |
 TJRA Native Extensions
-  Connect / Security / Session / Adaptive / Integration
+  Connect / Security / Session / Adaptive / Integration (deferred)
               |
 Engine Adapter (최소 연결 경계)
               |
@@ -41,8 +41,8 @@ Oracle Cloud는 ID 등록 및 연결 협상/STUN만 담당하며 화면/파일 �
 | TJRA.Session | 허용 권한, 수명, Viewer 제한, Controller |
 | TJRA.EngineAdapter | 검증된 스트림과 엔진 경계 |
 | TJRA.Platform | 서비스, 세션, IPC, 권한 분리 |
-| TJRA.Adaptive | 검사 상태, 자원/전송 정책 |
-| TJRA.Integration | FileTransfer 독립 연동 |
+| TJRA.Adaptive | 일반 자원/전송 정책; 검사 상태 연동은 후속 INDUSTRIAL, 기본 OFF |
+| TJRA.Integration | FileTransfer 독립 연동 (STABLE 이후 승인된 INDUSTRIAL에서만) |
 | TJRA.Update | 릴리즈 검증, 전환, 롤백 |
 | TJRA.Server/Viewer/Tray | 사용자 및 실행 역할 |
 
@@ -61,7 +61,8 @@ src/TJRA.Session/
 src/TJRA.EngineAdapter/
 src/TJRA.Platform/
 src/TJRA.Adaptive/
-src/TJRA.Integration/
+src/TJRA.Integration/         # deferred until INDUSTRIAL
+src/TJRA.Adaptive/Inspection/ # deferred until INDUSTRIAL
 src/TJRA.Update/
 dependencies/                 # manifest, lock, license inventory
 tests/                        # Unit, Integration, Security, Performance, WindowsAcceptance, FileTransferIntegration
@@ -70,7 +71,7 @@ installer/                    # TJRA.Setup, component manifest
 docs/
 ```
 
-원본 Visual Studio 프로젝트/MSBuild 유지, 필요 외부 모듈에만 CMake. MSVC와 Windows SDK 버전 고정. 신규 모듈 C++20 후보. 생성 out/을 권위 있는 원본으로 사용 금지.
+Standalone에서 필요한 공통 모듈만 구현하고 위 후속 경로 및 FileTransfer 전용 테스트/설치 파일은 INDUSTRIAL 진입 이후 생성한다. 별도 제품인 PIE.FileTransfer 변경도 그 이후. 원본 Visual Studio 프로젝트/MSBuild 유지, 필요 외부 모듈에만 CMake. MSVC와 Windows SDK 버전 고정. 신규 모듈 C++20 후보. 생성 out/을 권위 있는 원본으로 사용 금지.
 원본 ZIP SHA-256, 공식 출처, 라이선스 및 수정 패치의 정확한 기준을 기록. 빌드 산출물은 별도 경로.
 
 ## 4. 기술 스택 및 선정 게이트
@@ -89,7 +90,7 @@ Desktop Worker(해당 화면 세션 권한): 화면 캡처, 승인된 입력, �
 Tray(일반 사용자): 상태, 설정 및 승인 UI.
 
 인증되고 접근 제한된 IPC로 연결한다. 상대 프로세스/세션 신원, 허용된 명령, 크기/시간 제한, 서비스 소유 설정 및 종료 처리를 검증한다. IPC는 신뢰되지 않는 요청으로 취급한다. Worker 장애 시 권한 회수 및 안전한 종료.
-네트워크·RFB 데이터 처리 코드가 필요 이상의 관리자 권한을 갖지 않도록 설계·검증한다.
+네트워크·RFB 데이터 파서는 제한된 권한으로 실행한다. Service Supervisor 및 보호 Desktop Worker에는 세션에 바인딩된 허용 목록의 좁은 typed command만 전달하고 실제 입력 경계에서 재검증한다. 원본 수정이 더 필요하더라도 권한 격리를 우선한다.
 
 | 상태 | Service | Network | Capture/Encode |
 |---|---|---|---|
@@ -157,6 +158,8 @@ DPAPI/Credential Manager 사용자별 보관 및 신원에 바인딩. 로그에 
 Normal=1, Maintenance=3 Viewer, 동시에 1 Controller. 새 세션 예약/승인/정리 원자적. 연결 취소/실패/회수 시 이전 권한과 입력 상태가 정리된 후 제어권 전환. 미승인/오래된 세션·잘못된 권한·재사용·종료 상태는 fail closed.
 네트워크/IPC/파일/클립보드와 입력 권한은 UI 표시뿐 아니라 실제 처리 경계에서 검증한다. 파일 경로/재분석점/권한 정책 및 임시파일, 무결성 검증; 크기·시간·동시 작업 제한.
 오류 시 안전하게 정지·차단한다. 보안 제한을 성능 목표와 교환하지 않는다.
+
+후속 INDUSTRIAL에서 제공할 검사 상태 연동은 일반 권한과 별도인 관리자 소유 설정 `InspectionAwareModeEnabled`(기본 false)로 선택한다. OFF에서는 검사 Provider를 초기화/조회하지 않고 일반 정책만 적용한다. ON에서는 신뢰 상태에 따라 추가 제한하며 상태 변경 시 기존 권한을 회수한다. 설정 변경으로 기존 세션의 권한을 자동 확대하지 않는다. 세부 계약은 03 §3 및 ADR-0002. 기본 TLS·신원·인증·파일/클립보드·보호 화면 권한과 프로세스 격리는 설정과 독립적이다.
 
 ## 9. 원본 수정 범위
 
