@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(git rev-parse --show-toplevel)"
+# Local candidate verification only; policy integration needs independent approval.
 if command -v python3 >/dev/null 2>&1; then
-  exec python3 tools/native_review.py check --staged
+  exec python3 tools/native_review.py check --staged --proposal
 elif command -v py >/dev/null 2>&1; then
-  exec py -3 tools/native_review.py check --staged
+  exec py -3 tools/native_review.py check --staged --proposal
 elif command -v python >/dev/null 2>&1; then
-  exec python tools/native_review.py check --staged
+  exec python tools/native_review.py check --staged --proposal
 else
   echo "Python 3 required for TJRA design gate." >&2
   exit 1
